@@ -1,0 +1,1214 @@
+package com.example.voice
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaPlayer
+import android.os.Build
+import android.speech.tts.Voice
+import android.util.Base64
+import android.util.Log
+import com.example.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentLinkedDeque
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.TimeUnit
+import kotlin.math.sqrt
+
+private const val TAG = "CartesiaTtsClient"
+private const val CARTESIA_BASE_URL = "https://api.cartesia.ai"
+private const val CARTESIA_API_VERSION = "2025-04-16"
+private const val CARTESIA_SAMPLE_RATE = 24000
+private const val MAX_CLONE_FILE_BYTES = 16L * 1024L * 1024L
+
+data class CartesiaVoiceInfo(
+    val voiceId: String,
+    val name: String,
+    val gender: String,
+    val language: String,
+    val description: String = "",
+    val isOwner: Boolean = false
+)
+
+sealed interface CartesiaStatus {
+    data object Unconfigured : CartesiaStatus
+    data object Connecting : CartesiaStatus
+    data class Connected(val voiceName: String, val voiceId: String, val isCustom: Boolean = false) : CartesiaStatus
+    data class Error(val message: String) : CartesiaStatus
+}
+
+enum class VoiceGenderClassification {
+    FEMALE,
+    MALE,
+    UNKNOWN
+}
+
+object FemaleVoicePolicy {
+    private val KNOWN_MALE_TOKENS = setOf(
+        "male", "masculine", "man", "boy", "adam", "antoni", "arnold", "bill", "brian", "callum",
+        "charlie", "chris", "clyde", "daniel", "dave", "drew", "ethan", "fin",
+        "george", "harry", "james", "jeremy", "josh", "liam", "marcus", "michael",
+        "patrick", "paul", "sam", "thomas", "will", "ronald", "barbershop", "clyde",
+        // Google TTS male markers
+        "bnm", "bdm", "smg", "tpd", "iom", "rjs", "esd", "inm", "eng-m"
+    )
+
+    private val KNOWN_FEMALE_TOKENS = setOf(
+        "female", "feminine", "woman", "girl", "rachel", "aria", "sarah", "bella", "charlotte",
+        "domi", "elli", "emily", "grace", "jessica", "laura", "lily", "matilda",
+        "mimi", "nicole", "freya", "gigi", "glinda", "dorothy", "serena", "alice",
+        "ananya", "aditi", "meera", "priya", "tanisha", "kobita", "tessa", "maya", "paloma",
+        "jacqueline", "daniela", "noor", "anushka", "katie", "claire",
+        // Google TTS Bengali & multilingual female voice IDs
+        "bnf", "bdf", "ban", "bin", "sfg", "tpf", "gba", "ene", "eng-f", "bn-f"
+    )
+
+    fun classifyGenderLabel(rawGender: String?, voiceName: String = "", description: String = ""): VoiceGenderClassification {
+        val g = rawGender.orEmpty().trim().lowercase()
+        if (g == "female" || g == "feminine" || g == "woman") return VoiceGenderClassification.FEMALE
+        if (g == "male" || g == "masculine" || g == "man") return VoiceGenderClassification.MALE
+
+        val tokens = "$voiceName $description"
+            .lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotBlank() }
+
+        if (tokens.any { it == "male" || it == "masculine" || it == "man" || it == "m" || it in KNOWN_MALE_TOKENS }) {
+            return VoiceGenderClassification.MALE
+        }
+        if (tokens.any { it == "female" || it == "feminine" || it == "woman" || it == "f" || it in KNOWN_FEMALE_TOKENS }) {
+            return VoiceGenderClassification.FEMALE
+        }
+        return VoiceGenderClassification.UNKNOWN
+    }
+
+    fun selectBestCartesiaFemaleVoice(voices: List<CartesiaVoiceInfo>): CartesiaVoiceInfo? {
+        val femaleOnly = voices.filter {
+            classifyGenderLabel(it.gender, it.name, "${it.language} ${it.description}") == VoiceGenderClassification.FEMALE
+        }
+        if (femaleOnly.isEmpty()) return null
+
+        val preferredNames = listOf("ananya", "anushka", "priya", "aria", "tessa", "maya", "katie", "claire", "sarah")
+        return femaleOnly.maxByOrNull { v ->
+            var score = 0
+            val nameLower = v.name.lowercase()
+            val metaLower = "${v.language} ${v.description}".lowercase()
+            if (v.language.equals("bn", ignoreCase = true) || "bengali" in metaLower || "bangla" in metaLower) score += 120
+            if (v.language.equals("hi", ignoreCase = true) || "indian" in metaLower || "south asian" in metaLower) score += 50
+            if ("multilingual" in metaLower || "natural" in metaLower || "warm" in metaLower) score += 25
+            val prefIdx = preferredNames.indexOfFirst { it in nameLower }
+            if (prefIdx >= 0) score += (25 - prefIdx * 2)
+            score
+        }
+    }
+
+    fun isAndroidTtsVoiceConfirmedFemale(voiceName: String, localeLanguage: String): Boolean {
+        val classification = classifyGenderLabel(null, voiceName)
+        if (classification == VoiceGenderClassification.MALE) return false
+        if (classification == VoiceGenderClassification.FEMALE) return true
+        val lower = voiceName.lowercase()
+        return localeLanguage == "bn" && ("ban" in lower || "bnf" in lower || "bdf" in lower || "bin" in lower)
+    }
+
+    fun selectBestNativeFemaleVoice(voices: Collection<Voice>?, preferredVoiceName: String): Voice? {
+        if (voices.isNullOrEmpty()) return null
+        val confirmedFemales = voices.filter { voice ->
+            val lang = voice.locale.language.lowercase()
+            (lang == "bn" || lang == "en") &&
+                isAndroidTtsVoiceConfirmedFemale(voice.name, lang)
+        }
+        if (confirmedFemales.isEmpty()) return null
+
+        if (preferredVoiceName.isNotBlank()) {
+            confirmedFemales.firstOrNull { it.name == preferredVoiceName && it.locale.language == "bn" }
+                ?.let { return it }
+            confirmedFemales.firstOrNull { it.name == preferredVoiceName }
+                ?.let { return it }
+        }
+
+        return confirmedFemales.maxByOrNull { voice ->
+            var score = 0
+            if (voice.locale.language == "bn") score += 100
+            if (voice.locale.country.equals("BD", ignoreCase = true)) score += 20
+            if (!voice.isNetworkConnectionRequired) score += 15
+            if ("female" in voice.name.lowercase()) score += 10
+            score
+        }
+    }
+}
+
+class CartesiaTtsClient(private val context: Context) {
+
+    private val client = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val _status = MutableStateFlow<CartesiaStatus>(CartesiaStatus.Unconfigured)
+    val status: StateFlow<CartesiaStatus> = _status.asStateFlow()
+
+    private val _femaleVoices = MutableStateFlow<List<CartesiaVoiceInfo>>(emptyList())
+    val femaleVoices: StateFlow<List<CartesiaVoiceInfo>> = _femaleVoices.asStateFlow()
+
+    @Volatile
+    private var activeCall: Call? = null
+
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
+
+    @Volatile
+    private var activeMediaPlayer: MediaPlayer? = null
+
+    @Volatile
+    private var activeFocusRequest: AudioFocusRequest? = null
+
+    @Volatile
+    private var stopRequested: Boolean = false
+
+    @Volatile
+    private var activeLipSyncTracker: PlaybackLipSyncTracker? = null
+
+    private val audioManager: AudioManager?
+        get() = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    fun configuredApiKey(): String {
+        val raw = runCatching { BuildConfig.CARTESIA_API_KEY }.getOrDefault("").trim()
+        return if (raw.isBlank() || raw == "CARTESIA_API_KEY_DEFAULT_VALUE") "" else raw
+    }
+
+    fun isConfigured(): Boolean = configuredApiKey().isNotBlank()
+
+    fun beginStreamingAudioSession(
+        onEnergyPulse: (Float) -> Unit = {},
+        onLipSyncFrame: (LipSyncFrame) -> Unit = {}
+    ): AudioTrack? {
+        stopRequested = false
+        requestSpeechAudioFocus()
+        val track = createStreamingAudioTrack() ?: run {
+            abandonSpeechAudioFocus()
+            return null
+        }
+        activeAudioTrack = track
+        runCatching { track.play() }.onFailure {
+            releaseAudioTrack(track)
+            abandonSpeechAudioFocus()
+            return null
+        }
+        activeLipSyncTracker?.stopImmediate()
+        activeLipSyncTracker = PlaybackLipSyncTracker(
+            track = track,
+            onEnergyPulse = onEnergyPulse,
+            onLipSyncFrame = onLipSyncFrame
+        ).also { it.start() }
+        return track
+    }
+
+    suspend fun streamChunkIntoOpenTrack(
+        track: AudioTrack,
+        text: String,
+        voiceId: String,
+        speed: Float = 1.0f,
+        languageCode: String = "bn",
+        isCustomVoice: Boolean = false,
+        onEnergyPulse: (Float) -> Unit,
+        onLipSyncFrame: (LipSyncFrame) -> Unit = {}
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val apiKey = configuredApiKey()
+        if (apiKey.isBlank()) return@withContext Result.failure(IllegalStateException("Cartesia API key missing"))
+        val cleanVoiceId = voiceId.trim()
+        if (cleanVoiceId.isBlank()) return@withContext Result.failure(IllegalStateException("No Cartesia voice ID selected"))
+        val chunks = splitIntoSpeechChunks(text)
+        if (chunks.isEmpty()) return@withContext Result.success(Unit)
+
+        val tracker = activeLipSyncTracker ?: PlaybackLipSyncTracker(
+            track = track,
+            onEnergyPulse = onEnergyPulse,
+            onLipSyncFrame = onLipSyncFrame
+        ).also {
+            activeLipSyncTracker = it
+            it.start()
+        }
+
+        try {
+            val models = listOf("sonic-3", "sonic-2")
+            for (chunk in chunks) {
+                if (stopRequested || !currentCoroutineContext().isActive) {
+                    throw CancellationException("Speech interrupted by user")
+                }
+                var streamed = false
+                var lastErr: Exception? = null
+                for (modelId in models) {
+                    if (stopRequested || !currentCoroutineContext().isActive) {
+                        throw CancellationException("Speech interrupted by user")
+                    }
+                    val res = streamSingleChunkViaSse(
+                        chunk = chunk,
+                        voiceId = cleanVoiceId,
+                        modelId = modelId,
+                        speed = speed,
+                        languageCode = languageCode,
+                        apiKey = apiKey,
+                        track = track,
+                        tracker = tracker
+                    )
+                    if (res.isSuccess) {
+                        streamed = true
+                        break
+                    } else {
+                        lastErr = res.exceptionOrNull() as? Exception
+                        val msg = lastErr?.message.orEmpty()
+                        if ("HTTP 401" in msg || "HTTP 403" in msg) throw lastErr!!
+                    }
+                }
+                if (!streamed) {
+                    val bytesRes = streamSingleChunkViaBytesFallback(
+                        chunk = chunk,
+                        voiceId = cleanVoiceId,
+                        speed = speed,
+                        languageCode = languageCode,
+                        apiKey = apiKey,
+                        track = track,
+                        tracker = tracker
+                    )
+                    if (bytesRes.isFailure) {
+                        throw (bytesRes.exceptionOrNull() ?: lastErr ?: IllegalStateException("Cartesia chunk TTS ব্যর্থ"))
+                    }
+                }
+            }
+            _status.value = CartesiaStatus.Connected(
+                voiceName = (_status.value as? CartesiaStatus.Connected)?.voiceName ?: "Cartesia Sonic",
+                voiceId = cleanVoiceId,
+                isCustom = isCustomVoice
+            )
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "Cartesia chunk stream failed", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun finishStreamingAudioSession(track: AudioTrack?) {
+        val tracker = activeLipSyncTracker
+        if (track != null && tracker != null && !stopRequested) {
+            tracker.awaitDrainAndStop()
+        } else {
+            tracker?.stopImmediate()
+        }
+        activeLipSyncTracker = null
+        if (track != null) {
+            if (!stopRequested) {
+                runCatching { track.stop() }
+            }
+            releaseAudioTrack(track)
+        }
+        abandonSpeechAudioFocus()
+    }
+
+    suspend fun verifyConnectionAndFetchFemaleVoices(preferredVoiceId: String = ""): Result<CartesiaVoiceInfo> =
+        withContext(Dispatchers.IO) {
+            val apiKey = configuredApiKey()
+            if (apiKey.isBlank()) {
+                val msg = "Cartesia API কী সেট করা নেই। AI Studio Secrets প্যানেলে CARTESIA_API_KEY যোগ করুন।"
+                _status.value = CartesiaStatus.Unconfigured
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+
+            _status.value = CartesiaStatus.Connecting
+            try {
+                // First request feminine voices catalog; fallback to full catalog filtered strictly by FemaleVoicePolicy
+                var parsed = fetchVoiceCatalog("$CARTESIA_BASE_URL/voices?gender=feminine&limit=50", apiKey)
+                    .getOrElse { err ->
+                        _status.value = CartesiaStatus.Error(err.message ?: "Cartesia সংযোগ ব্যর্থ।")
+                        return@withContext Result.failure(err)
+                    }
+
+                if (parsed.isEmpty()) {
+                    parsed = fetchVoiceCatalog("$CARTESIA_BASE_URL/voices?limit=100", apiKey)
+                        .getOrElse { emptyList() }
+                }
+
+                val femaleOnly = parsed.filter {
+                    FemaleVoicePolicy.classifyGenderLabel(
+                        it.gender,
+                        it.name,
+                        "${it.language} ${it.description}"
+                    ) == VoiceGenderClassification.FEMALE
+                }
+                _femaleVoices.value = femaleOnly
+
+                val selected = femaleOnly.firstOrNull { it.voiceId == preferredVoiceId }
+                    ?: FemaleVoicePolicy.selectBestCartesiaFemaleVoice(femaleOnly)
+
+                if (selected == null) {
+                    val msg = "Cartesia অ্যাকাউন্টে কোনো ফিমেল ভয়েস পাওয়া যায়নি।"
+                    _status.value = CartesiaStatus.Error(msg)
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+
+                _status.value = CartesiaStatus.Connected(
+                    voiceName = selected.name,
+                    voiceId = selected.voiceId,
+                    isCustom = false
+                )
+                Result.success(selected)
+            } catch (e: Exception) {
+                val msg = "Cartesia সার্ভারে সংযোগ করা যায়নি: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"
+                Log.w(TAG, msg, e)
+                _status.value = CartesiaStatus.Error(msg)
+                Result.failure(e)
+            }
+        }
+
+    suspend fun verifyVoiceById(voiceId: String): Result<CartesiaVoiceInfo> = withContext(Dispatchers.IO) {
+        val cleanId = voiceId.trim()
+        if (cleanId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("একটি বৈধ Private Voice ID লিখুন।"))
+        }
+        val apiKey = configuredApiKey()
+        if (apiKey.isBlank()) {
+            val msg = "Cartesia API কী সেট করা নেই। AI Studio Secrets প্যানেলে CARTESIA_API_KEY যোগ করুন।"
+            _status.value = CartesiaStatus.Unconfigured
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        _status.value = CartesiaStatus.Connecting
+        try {
+            val request = Request.Builder()
+                .url("$CARTESIA_BASE_URL/voices/$cleanId")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+                .addHeader("Accept", "application/json")
+                .get()
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val errMsg = mapHttpError(response.code, "ভয়েস আইডি পাওয়া যায়নি বা যাচাই ব্যর্থ হয়েছে")
+                    _status.value = CartesiaStatus.Error(errMsg)
+                    return@withContext Result.failure(IllegalStateException(errMsg))
+                }
+                val info = parseSingleVoiceJson(body)
+                    ?: return@withContext Result.failure(IllegalStateException("Cartesia থেকে ভয়েস তথ্য পড়া যায়নি।"))
+                _status.value = CartesiaStatus.Connected(
+                    voiceName = info.name,
+                    voiceId = info.voiceId,
+                    isCustom = true
+                )
+                Result.success(info)
+            }
+        } catch (e: Exception) {
+            val msg = "ভয়েস যাচাই করা যায়নি: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"
+            _status.value = CartesiaStatus.Error(msg)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cloneVoiceFromFile(
+        audioFile: File,
+        voiceName: String,
+        description: String = "AYRA AI custom voice clone",
+        language: String = "bn"
+    ): Result<CartesiaVoiceInfo> = withContext(Dispatchers.IO) {
+        val apiKey = configuredApiKey()
+        if (apiKey.isBlank()) {
+            val msg = "Cartesia API কী সেট করা নেই। AI Studio Secrets প্যানেলে CARTESIA_API_KEY যোগ করুন।"
+            _status.value = CartesiaStatus.Unconfigured
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        val cleanName = voiceName.trim().ifBlank { "AYRA Custom Voice" }
+        if (!audioFile.exists() || audioFile.length() <= 0L) {
+            return@withContext Result.failure(IllegalArgumentException("অডিও ফাইল পাওয়া যায়নি বা খালি।"))
+        }
+        if (audioFile.length() > MAX_CLONE_FILE_BYTES) {
+            return@withContext Result.failure(IllegalArgumentException("অডিও ফাইল ১৬ মেগাবাইটের কম হতে হবে।"))
+        }
+        val wavDuration = readWavDurationSeconds(audioFile)
+        if (wavDuration != null && wavDuration < 5.0f) {
+            val formatted = String.format(java.util.Locale.US, "%.1f", wavDuration)
+            return@withContext Result.failure(
+                IllegalArgumentException("ভয়েস ক্লোন করার জন্য অন্তত ৫ সেকেন্ড পরিষ্কার অডিও প্রয়োজন (বর্তমান: $formatted সেকেন্ড)।")
+            )
+        }
+
+        _status.value = CartesiaStatus.Connecting
+        try {
+            val mimeType = when (audioFile.extension.lowercase()) {
+                "mp3" -> "audio/mpeg"
+                "m4a", "mp4" -> "audio/mp4"
+                "ogg" -> "audio/ogg"
+                else -> "audio/wav"
+            }
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("clip", audioFile.name, audioFile.asRequestBody(mimeType.toMediaType()))
+                .addFormDataPart("name", cleanName)
+                .addFormDataPart("language", language)
+                .apply {
+                    if (description.isNotBlank()) {
+                        addFormDataPart("description", description.trim())
+                    }
+                }
+                .build()
+
+            val request = Request.Builder()
+                .url("$CARTESIA_BASE_URL/voices/clone")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+                .addHeader("Accept", "application/json")
+                .post(multipart)
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val detail = runCatching {
+                        JSONObject(body).optString("error").ifBlank { JSONObject(body).optString("message") }
+                    }.getOrDefault("")
+                    val errMsg = mapHttpError(response.code, detail.ifBlank { "ভয়েস ক্লোন তৈরি করা যায়নি" })
+                    _status.value = CartesiaStatus.Error(errMsg)
+                    return@withContext Result.failure(IllegalStateException(errMsg))
+                }
+                val created = parseSingleVoiceJson(body)
+                    ?: return@withContext Result.failure(IllegalStateException("ভয়েস ক্লোন তৈরি হয়েছে কিন্তু আইডি পড়া যায়নি।"))
+                _status.value = CartesiaStatus.Connected(
+                    voiceName = created.name,
+                    voiceId = created.voiceId,
+                    isCustom = true
+                )
+                Result.success(created)
+            }
+        } catch (e: Exception) {
+            val msg = "ভয়েস ক্লোনিং ব্যর্থ হয়েছে: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"
+            _status.value = CartesiaStatus.Error(msg)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun streamSpeak(
+        text: String,
+        voiceId: String,
+        speed: Float = 1.0f,
+        languageCode: String = "bn",
+        isCustomVoice: Boolean = false,
+        onEnergyPulse: (Float) -> Unit,
+        onLipSyncFrame: (LipSyncFrame) -> Unit = {}
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val apiKey = configuredApiKey()
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Cartesia API key missing"))
+        }
+        val cleanVoiceId = voiceId.trim()
+        if (cleanVoiceId.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No Cartesia voice ID selected"))
+        }
+
+        val chunks = splitIntoSpeechChunks(text)
+        if (chunks.isEmpty()) return@withContext Result.success(Unit)
+
+        stopRequested = false
+        requestSpeechAudioFocus()
+        val track = createStreamingAudioTrack()
+            ?: run {
+                abandonSpeechAudioFocus()
+                return@withContext Result.failure(IllegalStateException("AudioTrack তৈরি করা যায়নি।"))
+            }
+        activeAudioTrack = track
+        val tracker = PlaybackLipSyncTracker(
+            track = track,
+            onEnergyPulse = onEnergyPulse,
+            onLipSyncFrame = onLipSyncFrame
+        )
+        activeLipSyncTracker = tracker
+
+        try {
+            track.play()
+            tracker.start()
+            val models = listOf("sonic-3", "sonic-2")
+
+            for (chunk in chunks) {
+                if (stopRequested || !currentCoroutineContext().isActive) {
+                    throw CancellationException("Speech interrupted by user")
+                }
+
+                var chunkStreamed = false
+                var lastChunkError: Exception? = null
+
+                for (modelId in models) {
+                    if (stopRequested || !currentCoroutineContext().isActive) {
+                        throw CancellationException("Speech interrupted by user")
+                    }
+
+                    val sseResult = streamSingleChunkViaSse(
+                        chunk = chunk,
+                        voiceId = cleanVoiceId,
+                        modelId = modelId,
+                        speed = speed,
+                        languageCode = languageCode,
+                        apiKey = apiKey,
+                        track = track,
+                        tracker = tracker
+                    )
+                    if (sseResult.isSuccess) {
+                        chunkStreamed = true
+                        break
+                    } else {
+                        lastChunkError = sseResult.exceptionOrNull() as? Exception
+                        val msg = lastChunkError?.message.orEmpty()
+                        if ("HTTP 401" in msg || "HTTP 403" in msg) {
+                            throw lastChunkError!!
+                        }
+                    }
+                }
+
+                if (!chunkStreamed) {
+                    // Fallback to WAV /tts/bytes endpoint for reliability on strict proxies
+                    val bytesResult = streamSingleChunkViaBytesFallback(
+                        chunk = chunk,
+                        voiceId = cleanVoiceId,
+                        speed = speed,
+                        languageCode = languageCode,
+                        apiKey = apiKey,
+                        track = track,
+                        tracker = tracker
+                    )
+                    if (bytesResult.isFailure) {
+                        throw (bytesResult.exceptionOrNull() ?: lastChunkError ?: IllegalStateException("Cartesia TTS ব্যর্থ"))
+                    }
+                }
+            }
+
+            if (!stopRequested) {
+                tracker.awaitDrainAndStop()
+                runCatching {
+                    track.stop()
+                }
+                _status.value = CartesiaStatus.Connected(
+                    voiceName = (_status.value as? CartesiaStatus.Connected)?.voiceName ?: "Cartesia Sonic",
+                    voiceId = cleanVoiceId,
+                    isCustom = isCustomVoice
+                )
+            }
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "Cartesia streaming failed", e)
+            _status.value = CartesiaStatus.Error(e.localizedMessage ?: "Cartesia ভয়েস প্লেব্যাক ব্যর্থ হয়েছে।")
+            Result.failure(e)
+        } finally {
+            tracker.stopImmediate()
+            if (activeLipSyncTracker === tracker) activeLipSyncTracker = null
+            releaseAudioTrack(track)
+            abandonSpeechAudioFocus()
+        }
+    }
+
+    private suspend fun streamSingleChunkViaSse(
+        chunk: String,
+        voiceId: String,
+        modelId: String,
+        speed: Float,
+        languageCode: String,
+        apiKey: String,
+        track: AudioTrack,
+        tracker: PlaybackLipSyncTracker
+    ): Result<Unit> {
+        val payload = buildTtsJsonPayload(
+            chunk = chunk,
+            voiceId = voiceId,
+            modelId = modelId,
+            speed = speed,
+            languageCode = languageCode,
+            container = "raw"
+        )
+
+        val request = Request.Builder()
+            .url("$CARTESIA_BASE_URL/tts/sse")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+            .addHeader("Accept", "text/event-stream")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val call = client.newCall(request)
+        activeCall = call
+        tracker.prepareUtteranceVisemes(chunk)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val msg = mapHttpError(response.code, "Cartesia SSE ত্রুটি ($modelId)")
+                    return Result.failure(IllegalStateException(msg))
+                }
+                val stream = response.body?.byteStream()
+                    ?: return Result.failure(IllegalStateException("Cartesia SSE স্ট্রিম খালি।"))
+
+                var receivedAudioBytes = 0
+                stream.bufferedReader().use { reader ->
+                    while (!stopRequested && currentCoroutineContext().isActive) {
+                        val line = reader.readLine() ?: break
+                        if (!line.startsWith("data:")) continue
+                        val b64 = extractSseAudioBase64(line)
+                        if (!b64.isNullOrBlank()) {
+                            val pcm = Base64.decode(b64, Base64.DEFAULT)
+                            if (pcm.isNotEmpty() && !stopRequested) {
+                                receivedAudioBytes += pcm.size
+                                tracker.registerPcmChunk(pcm)
+                                writePcmToAudioTrack(track, pcm)
+                            }
+                        }
+                    }
+                }
+                if (receivedAudioBytes == 0 && !stopRequested) {
+                    Result.failure(IllegalStateException("Cartesia SSE কোনো অডিও চাঙ্ক পাঠায়নি।"))
+                } else {
+                    Result.success(Unit)
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            if (activeCall === call) activeCall = null
+        }
+    }
+
+    private suspend fun streamSingleChunkViaBytesFallback(
+        chunk: String,
+        voiceId: String,
+        speed: Float,
+        languageCode: String,
+        apiKey: String,
+        track: AudioTrack,
+        tracker: PlaybackLipSyncTracker
+    ): Result<Unit> {
+        val payload = buildTtsJsonPayload(
+            chunk = chunk,
+            voiceId = voiceId,
+            modelId = "sonic-3",
+            speed = speed,
+            languageCode = languageCode,
+            container = "wav"
+        )
+        val request = Request.Builder()
+            .url("$CARTESIA_BASE_URL/tts/bytes")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+            .addHeader("Accept", "audio/wav")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val call = client.newCall(request)
+        activeCall = call
+        tracker.prepareUtteranceVisemes(chunk)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Result.failure(IllegalStateException(mapHttpError(response.code, "Cartesia অডিও তৈরি ব্যর্থ")))
+                }
+                val wavBytes = response.body?.bytes()
+                    ?: return Result.failure(IllegalStateException("Cartesia অডিও খালি।"))
+                val pcmOffset = findWavDataOffset(wavBytes)
+                if (pcmOffset >= wavBytes.size) {
+                    return Result.failure(IllegalStateException("অকার্যকর WAV অডিও ডেটা।"))
+                }
+                var cursor = pcmOffset
+                val step = 2400 // ~50ms slices at 24kHz mono 16-bit for crisp lip-sync granularity
+                while (cursor < wavBytes.size && !stopRequested && currentCoroutineContext().isActive) {
+                    val end = minOf(cursor + step, wavBytes.size)
+                    val slice = wavBytes.copyOfRange(cursor, end)
+                    tracker.registerPcmChunk(slice)
+                    writePcmToAudioTrack(track, slice)
+                    cursor = end
+                }
+                Result.success(Unit)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            if (activeCall === call) activeCall = null
+        }
+    }
+
+    private fun fetchVoiceCatalog(url: String, apiKey: String): Result<List<CartesiaVoiceInfo>> {
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+            .addHeader("Accept", "application/json")
+            .get()
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val errMsg = mapHttpError(response.code, "Cartesia সংযোগ ব্যর্থ")
+                return Result.failure(IllegalStateException(errMsg))
+            }
+            return Result.success(parseVoicesJson(bodyStr))
+        }
+    }
+
+    private fun createStreamingAudioTrack(): AudioTrack? {
+        val minBuf = AudioTrack.getMinBufferSize(
+            CARTESIA_SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(8192)
+        return runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(CARTESIA_SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull()
+    }
+
+    private fun writePcmToAudioTrack(track: AudioTrack, pcm: ByteArray) {
+        var offset = 0
+        while (offset < pcm.size && !stopRequested) {
+            val written = runCatching {
+                track.write(pcm, offset, pcm.size - offset)
+            }.getOrDefault(-1)
+            if (written <= 0) break
+            offset += written
+        }
+    }
+
+    private fun releaseAudioTrack(track: AudioTrack) {
+        if (activeAudioTrack === track) activeAudioTrack = null
+        runCatching {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                track.pause()
+                track.flush()
+            }
+            track.release()
+        }
+    }
+
+    fun stopPlayback() {
+        stopRequested = true
+        activeLipSyncTracker?.stopImmediate()
+        activeLipSyncTracker = null
+        runCatching { activeCall?.cancel() }
+        activeCall = null
+
+        activeAudioTrack?.let { releaseAudioTrack(it) }
+
+        val player = activeMediaPlayer
+        activeMediaPlayer = null
+        if (player != null) {
+            runCatching {
+                if (player.isPlaying) player.stop()
+                player.reset()
+                player.release()
+            }
+        }
+        abandonSpeechAudioFocus()
+    }
+
+    fun isPlaying(): Boolean {
+        val trackPlaying = runCatching { activeAudioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(false)
+        val mpPlaying = runCatching { activeMediaPlayer?.isPlaying == true }.getOrDefault(false)
+        return trackPlaying || mpPlaying
+    }
+
+    private fun requestSpeechAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    ) {
+                        stopPlayback()
+                    }
+                }
+                .build()
+            activeFocusRequest = req
+            am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(
+                null,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun abandonSpeechAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            activeFocusRequest?.let { req ->
+                runCatching { am.abandonAudioFocusRequest(req) }
+            }
+            activeFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(null)
+        }
+    }
+
+    private inner class PlaybackLipSyncTracker(
+        private val track: AudioTrack,
+        private val onEnergyPulse: (Float) -> Unit,
+        private val onLipSyncFrame: (LipSyncFrame) -> Unit
+    ) {
+        private val windows = ConcurrentLinkedDeque<TimedLipSyncWindow>()
+        private val trackerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private var pollJob: Job? = null
+
+        @Volatile
+        private var totalFramesWritten: Long = 0L
+
+        @Volatile
+        private var currentVisemes: List<Viseme> = emptyList()
+
+        @Volatile
+        private var visemeCursor: Int = 0
+
+        @Volatile
+        private var stopped: Boolean = false
+
+        fun prepareUtteranceVisemes(chunkText: String) {
+            currentVisemes = LipSyncEngine.textToVisemeSequence(chunkText)
+            visemeCursor = 0
+        }
+
+        fun registerPcmChunk(pcmBytes: ByteArray) {
+            val frames = (pcmBytes.size / 2).toLong()
+            if (frames <= 0L) return
+            val startFrame = totalFramesWritten
+            val endFrame = startFrame + frames
+            totalFramesWritten = endFrame
+
+            // Split large PCM chunks (~2400+ frames = 100ms+) into 1600-byte (~33ms) acoustic windows
+            val sliceBytes = 1600
+            if (pcmBytes.size <= sliceBytes * 2) {
+                val sample = LipSyncEngine.analyzePcm16Mono(pcmBytes)
+                val v = nextViseme(sample.isVoicedSpeech)
+                windows.addLast(TimedLipSyncWindow(startFrame, endFrame, sample, v))
+            } else {
+                var offset = 0
+                var cursorFrame = startFrame
+                while (offset < pcmBytes.size) {
+                    val endOffset = minOf(offset + sliceBytes, pcmBytes.size)
+                    val slice = pcmBytes.copyOfRange(offset, endOffset)
+                    val sliceFrames = (slice.size / 2).toLong().coerceAtLeast(1L)
+                    val sample = LipSyncEngine.analyzePcm16Mono(slice)
+                    val v = nextViseme(sample.isVoicedSpeech)
+                    windows.addLast(TimedLipSyncWindow(cursorFrame, cursorFrame + sliceFrames, sample, v))
+                    cursorFrame += sliceFrames
+                    offset = endOffset
+                }
+            }
+
+            // Cap backlog cleanly for low-RAM safety
+            while (windows.size > 400) {
+                windows.pollFirst()
+            }
+        }
+
+        private fun nextViseme(isVoiced: Boolean): Viseme {
+            val list = currentVisemes
+            if (list.isEmpty()) return if (isVoiced) Viseme.CONSONANT_OPEN else Viseme.REST
+            if (!isVoiced) return Viseme.REST
+            val v = list[visemeCursor % list.size]
+            visemeCursor++
+            return v
+        }
+
+        fun start() {
+            if (pollJob != null) return
+            stopped = false
+            pollJob = trackerScope.launch {
+                var lastIdleSent = false
+                while (isActive && !stopped && !stopRequested) {
+                    val headFrame = runCatching {
+                        track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    }.getOrDefault(0L)
+
+                    while (true) {
+                        val first = windows.peekFirst() ?: break
+                        if (first.endFrame < headFrame) {
+                            windows.pollFirst()
+                        } else {
+                            break
+                        }
+                    }
+
+                    val active = windows.peekFirst()
+                    if (active != null && headFrame >= active.startFrame - 480L) {
+                        val frame = LipSyncEngine.buildLipSyncFrame(active.sample, active.viseme)
+                        onLipSyncFrame(frame)
+                        onEnergyPulse(frame.energy)
+                        lastIdleSent = false
+                    } else if (!lastIdleSent && totalFramesWritten > 0L && headFrame >= totalFramesWritten) {
+                        onLipSyncFrame(LipSyncFrame())
+                        onEnergyPulse(0f)
+                        lastIdleSent = true
+                    }
+                    delay(40L)
+                }
+            }
+        }
+
+        suspend fun awaitDrainAndStop() {
+            val deadlineMs = System.currentTimeMillis() + 3600L
+            while (!stopRequested && !stopped && System.currentTimeMillis() < deadlineMs) {
+                val headFrame = runCatching {
+                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                }.getOrDefault(totalFramesWritten)
+                if (headFrame >= totalFramesWritten || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    break
+                }
+                delay(40L)
+            }
+            stopImmediate()
+        }
+
+        fun stopImmediate() {
+            stopped = true
+            pollJob?.cancel()
+            pollJob = null
+            windows.clear()
+            onLipSyncFrame(LipSyncFrame())
+            onEnergyPulse(0f)
+        }
+    }
+
+    private fun mapHttpError(code: Int, fallbackLabel: String): String {
+        return when (code) {
+            401, 403 -> "Cartesia API কী সঠিক নয় বা অনুমতি নেই (HTTP $code)।"
+            404 -> "উক্ত Voice ID-টি Cartesia অ্যাকাউন্টে পাওয়া যায়নি (HTTP 404)।"
+            422 -> "ভয়েস ক্লোন/অডিও ফরম্যাট উপযুক্ত নয়। পরিষ্কার ৫-৩০ সেকেন্ডের WAV/MP3 ব্যবহার করুন (HTTP 422)।"
+            429 -> "Cartesia অনুরোধ সীমা পূর্ণ হয়েছে, কিছুক্ষণ পর চেষ্টা করুন (HTTP 429)।"
+            else -> "$fallbackLabel (HTTP $code)।"
+        }
+    }
+
+    companion object {
+        fun buildTtsJsonPayload(
+            chunk: String,
+            voiceId: String,
+            modelId: String = "sonic-3",
+            speed: Float = 1.0f,
+            languageCode: String = "bn",
+            container: String = "raw"
+        ): String {
+            return JSONObject().apply {
+                put("model_id", modelId)
+                put("transcript", chunk)
+                put("voice", JSONObject().apply {
+                    put("mode", "id")
+                    put("id", voiceId)
+                })
+                put("output_format", JSONObject().apply {
+                    put("container", container)
+                    put("encoding", "pcm_s16le")
+                    put("sample_rate", CARTESIA_SAMPLE_RATE)
+                })
+                put("language", languageCode)
+                put("generation_config", JSONObject().apply {
+                    put("speed", speed.coerceIn(0.75f, 1.25f).toDouble())
+                    put("volume", 1.0)
+                })
+            }.toString()
+        }
+
+        fun extractSseAudioBase64(sseLine: String): String? {
+            val raw = sseLine.removePrefix("data:").trim()
+            if (raw.isBlank() || raw == "[DONE]" || !raw.startsWith("{")) return null
+            // Lightweight pure-Kotlin JSON lookup avoids heavy allocations per SSE chunk
+            val typeMatch = Regex("\"type\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
+            if (typeMatch == "done" || typeMatch == "error") return null
+            val dataMatch = Regex("\"data\"\\s*:\\s*\"([A-Za-z0-9+/=\\r\\n]+)\"").find(raw)
+            return dataMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        }
+
+        fun splitIntoSpeechChunks(text: String, maxChunkChars: Int = 260): List<String> {
+            val clean = text.trim()
+            if (clean.isEmpty()) return emptyList()
+            if (clean.length <= maxChunkChars) return listOf(clean)
+
+            val sentenceParts = clean.split(Regex("(?<=[।.!?\\n])\\s+"))
+            val result = mutableListOf<String>()
+            val current = StringBuilder()
+
+            for (part in sentenceParts) {
+                val trimmed = part.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.length > maxChunkChars) {
+                    if (current.isNotEmpty()) {
+                        result.add(current.toString().trim())
+                        current.clear()
+                    }
+                    var idx = 0
+                    while (idx < trimmed.length) {
+                        val end = minOf(idx + maxChunkChars, trimmed.length)
+                        val splitEnd = if (end < trimmed.length) {
+                            val lastSpace = trimmed.lastIndexOf(' ', end)
+                            if (lastSpace > idx + 40) lastSpace else end
+                        } else end
+                        result.add(trimmed.substring(idx, splitEnd).trim())
+                        idx = splitEnd + if (splitEnd < trimmed.length && trimmed[splitEnd] == ' ') 1 else 0
+                    }
+                } else if (current.length + trimmed.length + 1 > maxChunkChars) {
+                    if (current.isNotEmpty()) result.add(current.toString().trim())
+                    current.clear()
+                    current.append(trimmed)
+                } else {
+                    if (current.isNotEmpty()) current.append(' ')
+                    current.append(trimmed)
+                }
+            }
+            if (current.isNotEmpty()) result.add(current.toString().trim())
+            return result
+        }
+
+        fun computePcmRmsEnergy(pcmBytes: ByteArray): Float {
+            if (pcmBytes.size < 2) return 0.3f
+            var sumSq = 0.0
+            var count = 0
+            var i = 0
+            while (i + 1 < pcmBytes.size) {
+                val lo = pcmBytes[i].toInt() and 0xFF
+                val hi = pcmBytes[i + 1].toInt()
+                val sample = ((hi shl 8) or lo).toShort().toDouble() / 32768.0
+                sumSq += sample * sample
+                count++
+                i += 4 // downsample 2x for ultra-low CPU on Nokia C30
+            }
+            if (count == 0) return 0.35f
+            val rms = sqrt(sumSq / count).toFloat()
+            return (0.28f + rms * 2.4f).coerceIn(0.28f, 1.0f)
+        }
+
+        fun findWavDataOffset(wavBytes: ByteArray): Int {
+            if (wavBytes.size < 44) return 0
+            if (wavBytes[0].toInt() != 'R'.code || wavBytes[1].toInt() != 'I'.code) return 0
+            var pos = 12
+            while (pos + 8 <= wavBytes.size) {
+                val chunkId = String(wavBytes, pos, 4, Charsets.US_ASCII)
+                val chunkSize = ((wavBytes[pos + 4].toInt() and 0xFF)) or
+                    ((wavBytes[pos + 5].toInt() and 0xFF) shl 8) or
+                    ((wavBytes[pos + 6].toInt() and 0xFF) shl 16) or
+                    ((wavBytes[pos + 7].toInt() and 0xFF) shl 24)
+                if (chunkId == "data") return pos + 8
+                pos += 8 + chunkSize.coerceAtLeast(0)
+            }
+            return 44
+        }
+
+        fun readWavDurationSeconds(file: File): Float? {
+            if (!file.name.endsWith(".wav", ignoreCase = true) || file.length() < 44L) return null
+            return runCatching {
+                RandomAccessFile(file, "r").use { raf ->
+                    val header = ByteArray(44)
+                    raf.readFully(header)
+                    if (String(header, 0, 4, Charsets.US_ASCII) != "RIFF") return null
+                    val byteRate = ((header[28].toInt() and 0xFF)) or
+                        ((header[29].toInt() and 0xFF) shl 8) or
+                        ((header[30].toInt() and 0xFF) shl 16) or
+                        ((header[31].toInt() and 0xFF) shl 24)
+                    if (byteRate <= 0) return null
+                    val audioBytes = (file.length() - 44L).coerceAtLeast(0L)
+                    audioBytes.toFloat() / byteRate.toFloat()
+                }
+            }.getOrNull()
+        }
+
+        fun parseVoicesJson(rawJson: String): List<CartesiaVoiceInfo> {
+            return runCatching {
+                val trimmed = rawJson.trim()
+                val arr: JSONArray = when {
+                    trimmed.startsWith("[") -> JSONArray(trimmed)
+                    else -> {
+                        val root = JSONObject(trimmed)
+                        root.optJSONArray("data")
+                            ?: root.optJSONArray("voices")
+                            ?: JSONArray()
+                    }
+                }
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        parseVoiceObject(obj)?.let { add(it) }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        fun parseSingleVoiceJson(rawJson: String): CartesiaVoiceInfo? {
+            return runCatching {
+                parseVoiceObject(JSONObject(rawJson))
+            }.getOrNull()
+        }
+
+        private fun parseVoiceObject(obj: JSONObject): CartesiaVoiceInfo? {
+            val voiceId = obj.optString("id").ifBlank { obj.optString("voice_id") }.trim()
+            val name = obj.optString("name").trim()
+            if (voiceId.isBlank() || name.isBlank()) return null
+            val gender = obj.optString("gender").trim()
+            val language = obj.optString("language").trim()
+            val description = obj.optString("description").trim()
+            val isOwner = obj.optBoolean("is_owner", false)
+            return CartesiaVoiceInfo(
+                voiceId = voiceId,
+                name = name,
+                gender = gender,
+                language = language,
+                description = description,
+                isOwner = isOwner
+            )
+        }
+    }
+}

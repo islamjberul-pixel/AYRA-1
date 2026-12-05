@@ -1,0 +1,384 @@
+package com.example.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+
+class AYRAAccessibilityService : AccessibilityService() {
+
+    @Volatile
+    private var lastSignalAtMs: Long = 0L
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        ScreenEngine.attachService(this)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Privacy-by-design: NEVER harvest, record, or store screen contents passively.
+        // Only emit lightweight throttled window-change metadata for opt-in proactive awareness.
+        if (event == null) return
+        val type = event.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            return
+        }
+        val pkg = event.packageName?.toString()?.trim().orEmpty()
+        if (pkg.isBlank() || pkg == packageName) return
+        if (com.example.screen.SecureScreenGuard.isSensitivePackage(pkg)) return
+
+        val now = System.currentTimeMillis()
+        val minInterval = if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) 900L else 1800L
+        if (now - lastSignalAtMs >= minInterval) {
+            lastSignalAtMs = now
+            ScreenEngine.emitScreenChangeSignal(pkg, type)
+        }
+    }
+
+    override fun onInterrupt() {
+        // No continuous stream to interrupt
+    }
+
+    override fun onDestroy() {
+        ScreenEngine.detachService()
+        super.onDestroy()
+    }
+
+    fun currentForegroundPackageName(): String? {
+        return rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
+    }
+
+    fun captureAccessibleScreenSnapshot(): ScreenReadResult {
+        val root = rootInActiveWindow
+            ?: return ScreenReadResult.Unavailable(
+                "এই মুহূর্তে কোনো অ্যাক্সেসিবল স্ক্রিন পাওয়া যায়নি। কিছু সুরক্ষিত অ্যাপ স্ক্রিন পড়া সীমিত রাখে।"
+            )
+
+        val pkg = root.packageName?.toString().orEmpty().ifBlank { "অজানা অ্যাপ" }
+        val visibleTexts = LinkedHashSet<String>()
+        val clickableItems = LinkedHashSet<String>()
+        var editableCount = 0
+
+        fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 20 || visibleTexts.size > 80) return
+
+            // Skip password/sensitive fields
+            if (!node.isPassword) {
+                val label = listOfNotNull(
+                    node.text?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                    node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                ).firstOrNull()
+
+                if (!label.isNullOrBlank()) {
+                    visibleTexts.add(label)
+                    if (node.isClickable) {
+                        clickableItems.add(label)
+                    }
+                }
+                if (node.isEditable) {
+                    editableCount++
+                }
+            }
+
+            for (i in 0 until node.childCount) {
+                traverse(node.getChild(i), depth + 1)
+            }
+        }
+
+        traverse(root, 0)
+
+        return if (visibleTexts.isEmpty() && clickableItems.isEmpty() && editableCount == 0) {
+            ScreenReadResult.Unavailable(
+                "এই স্ক্রিন ($pkg) অ্যাক্সেসিবিলিটি তথ্য দেয়নি।"
+            )
+        } else {
+            ScreenReadResult.Success(
+                ScreenSnapshot(
+                    packageName = pkg,
+                    visibleTexts = visibleTexts.toList(),
+                    clickableItems = clickableItems.toList(),
+                    editableFieldCount = editableCount
+                )
+            )
+        }
+    }
+
+    fun clickNodeMatching(targetText: String): ScreenActionResult {
+        val query = targetText.trim()
+        if (query.isBlank()) {
+            return ScreenActionResult.Failed("স্ক্রিনের কোন বাটনে ট্যাপ করতে হবে তা বলো।")
+        }
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+
+        val matchingNodes = root.findAccessibilityNodeInfosByText(query)
+        val candidate = matchingNodes?.firstOrNull { node ->
+            !node.isPassword && (node.isClickable || findClickableParent(node) != null)
+        }
+
+        val targetToClick = if (candidate?.isClickable == true) {
+            candidate
+        } else {
+            candidate?.let { findClickableParent(it) }
+        }
+
+        return if (targetToClick != null && targetToClick.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            ScreenActionResult.Success("\"$query\" বাটনে ট্যাপ করা হয়েছে।")
+        } else {
+            ScreenActionResult.Failed("এই স্ক্রিনে \"$query\" বাটনটি খুঁজে পাওয়া যায়নি।")
+        }
+    }
+
+    private fun findClickableParent(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var current = node.parent
+        var hops = 0
+        while (current != null && hops < 5) {
+            if (current.isClickable) return current
+            current = current.parent
+            hops++
+        }
+        return null
+    }
+
+    fun scrollActiveWindow(forward: Boolean): ScreenActionResult {
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val action = if (forward) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        val scrollable = findScrollableNode(root)
+            ?: return ScreenActionResult.Failed("এই স্ক্রিনে স্ক্রল করার মতো অংশ পাওয়া যায়নি।")
+        return if (scrollable.performAction(action)) {
+            ScreenActionResult.Success(if (forward) "নিচে স্ক্রল করা হয়েছে।" else "উপরে স্ক্রল করা হয়েছে।")
+        } else {
+            ScreenActionResult.Failed("এই স্ক্রিনে আর স্ক্রল করা যাচ্ছে না।")
+        }
+    }
+
+    private fun findScrollableNode(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 16) return null
+        if (node.isScrollable) return node
+        for (i in 0 until node.childCount) {
+            val found = findScrollableNode(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun typeIntoEditableNode(text: String): ScreenActionResult {
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?.takeIf { it.isEditable && !it.isPassword }
+            ?: findFirstEditableNode(root)
+            ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিনে কোনো লেখার ঘর পাওয়া যায়নি।")
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            ScreenActionResult.Success("সক্রিয় লেখার ঘরে টেক্সট লেখা হয়েছে।")
+        } else {
+            ScreenActionResult.Failed("বর্তমান অ্যাপ স্বয়ংক্রিয় লেখা আটকে দিয়েছে।")
+        }
+    }
+
+    private fun findFirstEditableNode(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 16) return null
+        if (node.isEditable && !node.isPassword) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstEditableNode(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun performBackNavigation(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
+    fun inspectWhatsAppChatWindow(expectedRecipient: String): WhatsAppUiCheck {
+        val root = rootInActiveWindow
+            ?: return WhatsAppUiCheck(false, false, "", "", false, "সক্রিয় স্ক্রিন অ্যাক্সেসযোগ্য নয়।")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") {
+            return WhatsAppUiCheck(false, false, "", "", false, "হোয়াটসঅ্যাপ এখন সামনে খোলা নেই ($pkg)।")
+        }
+
+        val texts = collectShallowTexts(root, maxNodes = 40)
+        val headerMatch = if (expectedRecipient.isNotBlank()) {
+            texts.firstOrNull { it.contains(expectedRecipient, ignoreCase = true) }.orEmpty()
+        } else {
+            texts.firstOrNull().orEmpty()
+        }
+        val editNode = findFirstEditableNode(root)
+        val composerText = editNode?.text?.toString().orEmpty()
+        val sendNode = findWhatsAppSendButton(root)
+
+        return WhatsAppUiCheck(
+            isWhatsAppForeground = true,
+            headerMatched = expectedRecipient.isBlank() || headerMatch.isNotBlank(),
+            detectedHeader = headerMatch.ifBlank { texts.firstOrNull().orEmpty() },
+            composerText = composerText,
+            hasSendButton = sendNode != null,
+            detail = "হোয়াটসঅ্যাপ স্ক্রিন যাচাই হয়েছে।"
+        )
+    }
+
+    fun automateWhatsAppSearchAndOpen(targetName: String): ScreenActionResult {
+        val query = targetName.trim()
+        if (query.isBlank()) {
+            return ScreenActionResult.Failed("হোয়াটসঅ্যাপে কার চ্যাট বা গ্রুপ খুলতে হবে তা বলো।")
+        }
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("হোয়াটসঅ্যাপ স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") {
+            return ScreenActionResult.Failed("হোয়াটসঅ্যাপ এখনো স্ক্রিনে খোলেনি।")
+        }
+
+        val directMatches = root.findAccessibilityNodeInfosByText(query)
+            ?.filter { node ->
+                !node.isPassword && (node.isClickable || findClickableParent(node) != null)
+            }.orEmpty()
+
+        val distinctTitles = directMatches
+            .mapNotNull { it.text?.toString()?.trim()?.takeIf { t -> t.isNotBlank() } }
+            .distinctBy { it.lowercase() }
+
+        if (distinctTitles.size > 1 && distinctTitles.none { it.equals(query, ignoreCase = true) }) {
+            return ScreenActionResult.Failed(
+                "\"$query\" নামে একাধিক চ্যাট পাওয়া গেছে (${distinctTitles.take(3).joinToString(", ")})। অনুগ্রহ করে পূর্ণ নাম বলো।"
+            )
+        }
+
+        val exactOrSingle = directMatches.firstOrNull {
+            it.text?.toString()?.trim()?.equals(query, ignoreCase = true) == true
+        } ?: directMatches.firstOrNull()
+
+        if (exactOrSingle != null) {
+            val clickable = if (exactOrSingle.isClickable) exactOrSingle else findClickableParent(exactOrSingle)
+            if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return ScreenActionResult.Success("\"$query\"-এর হোয়াটসঅ্যাপ চ্যাট খোলা হয়েছে।")
+            }
+        }
+
+        val searchNode = findNodeByDescriptionOrId(root, listOf("search"), "menuitem_search")
+        if (searchNode != null) {
+            val clickableSearch = if (searchNode.isClickable) searchNode else findClickableParent(searchNode)
+            clickableSearch?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            val refreshed = rootInActiveWindow ?: root
+            val editable = findFirstEditableNode(refreshed)
+            if (editable != null) {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query)
+                }
+                editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                return ScreenActionResult.Success("হোয়াটসঅ্যাপ সার্চে \"$query\" লেখা হয়েছে। তালিকা থেকে সঠিক চ্যাটটি বাছাই করো।")
+            }
+        }
+
+        return ScreenActionResult.Failed("হোয়াটসঅ্যাপের ভেতর \"$query\" স্বয়ংক্রিয়ভাবে খুঁজে পাওয়া যায়নি।")
+    }
+
+    fun verifyAndSendWhatsAppMessage(expectedRecipient: String, messageBody: String): ScreenActionResult {
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("হোয়াটসঅ্যাপ স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") {
+            return ScreenActionResult.Failed("হোয়াটসঅ্যাপ এখন স্ক্রিনে খোলা নেই।")
+        }
+
+        val check = inspectWhatsAppChatWindow(expectedRecipient)
+        if (!check.headerMatched) {
+            return ScreenActionResult.Failed(
+                "সক্রিয় চ্যাটের নাম (${check.detectedHeader.ifBlank { "অজানা" }}) \"$expectedRecipient\"-এর সাথে মেলেনি। নিরাপত্তার জন্য পাঠানো বাতিল করা হয়েছে।"
+            )
+        }
+
+        val editNode = findFirstEditableNode(root)
+            ?: return ScreenActionResult.Failed("হোয়াটসঅ্যাপে মেসেজ লেখার ঘর পাওয়া যায়নি।")
+
+        val currentInput = editNode.text?.toString().orEmpty().trim()
+        if (currentInput != messageBody.trim()) {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, messageBody)
+            }
+            if (!editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return ScreenActionResult.Failed("হোয়াটসঅ্যাপে মেসেজ টাইপ করা যায়নি।")
+            }
+        }
+
+        val updatedRoot = rootInActiveWindow ?: root
+        val sendBtn = findWhatsAppSendButton(updatedRoot)
+            ?: return ScreenActionResult.Failed("${check.detectedHeader.ifBlank { expectedRecipient }}-এর জন্য মেসেজ লেখা হয়েছে, তবে Send বাটন যাচাই করা যায়নি।")
+
+        val clickableSend = if (sendBtn.isClickable) sendBtn else findClickableParent(sendBtn)
+        return if (clickableSend != null && clickableSend.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            ScreenActionResult.Success("${check.detectedHeader.ifBlank { expectedRecipient }}-কে হোয়াটসঅ্যাপ মেসেজ পাঠানো হয়েছে।")
+        } else {
+            ScreenActionResult.Failed("মেসেজ প্রস্তুত হয়েছে, তবে Send বাটনে ক্লিক করা যায়নি। অনুগ্রহ করে নিজে Send ট্যাপ করো।")
+        }
+    }
+
+    fun triggerWhatsAppVoiceCallButton(): ScreenActionResult {
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("হোয়াটসঅ্যাপ স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "com.whatsapp" && pkg != "com.whatsapp.w4b") {
+            return ScreenActionResult.Failed("হোয়াটসঅ্যাপ এখন সামনে খোলা নেই।")
+        }
+        val callNode = findNodeByDescriptionOrId(root, listOf("voice call", "call"), "voice_call_btn")
+            ?: return ScreenActionResult.Failed("এই স্ক্রিনে হোয়াটসঅ্যাপ ভয়েস কল বাটন পাওয়া যায়নি।")
+        val clickable = if (callNode.isClickable) callNode else findClickableParent(callNode)
+        return if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            ScreenActionResult.Success("হোয়াটসঅ্যাপ ভয়েস কল শুরু করা হয়েছে।")
+        } else {
+            ScreenActionResult.Failed("হোয়াটসঅ্যাপ ভয়েস কল বাটনে ট্যাপ করা যায়নি।")
+        }
+    }
+
+    private fun collectShallowTexts(node: AccessibilityNodeInfo?, maxNodes: Int, depth: Int = 0): List<String> {
+        val out = mutableListOf<String>()
+        fun walk(n: AccessibilityNodeInfo?, d: Int) {
+            if (n == null || d > 12 || out.size >= maxNodes) return
+            if (!n.isPassword) {
+                val txt = n.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: n.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                if (!txt.isNullOrBlank()) out.add(txt)
+            }
+            for (i in 0 until n.childCount) {
+                walk(n.getChild(i), d + 1)
+            }
+        }
+        walk(node, depth)
+        return out
+    }
+
+    private fun findWhatsAppSendButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findNodeByDescriptionOrId(root, listOf("send"), "send")
+    }
+
+    private fun findNodeByDescriptionOrId(
+        node: AccessibilityNodeInfo?,
+        descKeywords: List<String>,
+        viewIdSuffix: String,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        if (node == null || depth > 18) return null
+        val viewId = node.viewIdResourceName.orEmpty().lowercase()
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        if (viewId.endsWith(":id/$viewIdSuffix") || descKeywords.any { desc == it || desc.startsWith("$it ") }) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findNodeByDescriptionOrId(node.getChild(i), descKeywords, viewIdSuffix, depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+}

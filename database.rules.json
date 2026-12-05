@@ -1,0 +1,41 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "users": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "profile": {
+          ".validate": "newData.hasChildren(['deviceModel', 'updatedAt'])"
+        },
+        "memories": {
+          "$memoryId": {
+            ".validate": "newData.hasChildren(['content', 'category', 'createdAt']) && newData.child('content').isString() && newData.child('content').val().length <= 2000"
+          }
+        },
+        "chat_history": {
+          "$messageId": {
+            ".validate": "newData.hasChildren(['role', 'text', 'timestamp']) && newData.child('text').isString() && newData.child('text').val().length <= 16000"
+          }
+        },
+        "notes": {
+          "$noteId": {
+            ".validate": "newData.hasChildren(['title', 'content', 'updatedAt'])"
+          }
+        },
+        "reminders": {
+          "$reminderId": {
+            ".validate": "newData.hasChildren(['title', 'triggerAtMillis', 'isCompleted'])"
+          }
+        },
+        "settings": {
+          ".validate": "newData.isObject() || newData.hasChildren([])"
+        },
+        "device_info": {
+          ".validate": "newData.isObject() || newData.hasChildren([])"
+        }
+      }
+    }
+  }
+}

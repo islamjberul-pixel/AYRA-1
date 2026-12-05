@@ -1,0 +1,1318 @@
+package com.example.action
+
+import android.Manifest
+import android.app.ActivityManager
+import android.app.SearchManager
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.provider.AlarmClock
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import com.example.accessibility.ScreenActionResult
+import com.example.accessibility.ScreenEngine
+import com.example.ai.AyraIntentType
+import com.example.ai.AyraTurnPlan
+import kotlinx.coroutines.delay
+import java.net.URLEncoder
+
+data class ContactMatch(
+    val displayName: String,
+    val phoneNumber: String,
+    val normalizedDigits: String = phoneNumber.filter { it.isDigit() }
+)
+
+enum class DisambiguationActionKind {
+    PHONE_CALL,
+    SMS,
+    WHATSAPP_MESSAGE,
+    WHATSAPP_CALL,
+    SHARE_LOCATION_WHATSAPP,
+    SHARE_LOCATION_SMS
+}
+
+sealed interface ContactResolutionResult {
+    data object Empty : ContactResolutionResult
+    data class Resolved(val contact: ContactMatch) : ContactResolutionResult
+    data class Ambiguous(val matches: List<ContactMatch>) : ContactResolutionResult
+}
+
+sealed interface PendingSensitiveAction {
+    val title: String
+    val summary: String
+
+    data class PhoneCall(
+        val contactName: String,
+        val phoneNumber: String,
+        val directCall: Boolean
+    ) : PendingSensitiveAction {
+        override val title = "ফোন কল নিশ্চিত করুন"
+        override val summary = if (directCall) {
+            "$contactName ($phoneNumber)-কে সরাসরি কল করা হবে"
+        } else {
+            "$contactName ($phoneNumber)-এর জন্য ডায়ালার খোলা হবে"
+        }
+    }
+
+    data class SmsCompose(
+        val recipientName: String,
+        val phoneNumber: String,
+        val messageBody: String
+    ) : PendingSensitiveAction {
+        override val title = "SMS নিশ্চিত করুন"
+        override val summary = "$recipientName ($phoneNumber)-কে SMS প্রস্তুত: \"$messageBody\""
+    }
+
+    data class WhatsAppPrepare(
+        val recipientName: String,
+        val phoneNumber: String,
+        val messageBody: String,
+        val packageName: String,
+        val isGroupChat: Boolean = false,
+        val trustedAutoSend: Boolean = false
+    ) : PendingSensitiveAction {
+        override val title = if (messageBody.isBlank()) "হোয়াটসঅ্যাপ চ্যাট নিশ্চিত করুন" else "হোয়াটসঅ্যাপ মেসেজ নিশ্চিত করুন"
+        override val summary = when {
+            isGroupChat && messageBody.isBlank() ->
+                "\"$recipientName\" হোয়াটসঅ্যাপ গ্রুপ খোলা হবে"
+            isGroupChat ->
+                "\"$recipientName\" গ্রুপ খুলে মেসেজ লেখা হবে: \"$messageBody\""
+            messageBody.isBlank() ->
+                "$recipientName ($phoneNumber)-এর হোয়াটসঅ্যাপ চ্যাট খোলা হবে"
+            trustedAutoSend ->
+                "$recipientName ($phoneNumber)-কে মেসেজ পাঠানো হবে: \"$messageBody\""
+            else ->
+                "$recipientName ($phoneNumber)-এর চ্যাটে মেসেজ প্রস্তুত করা হবে: \"$messageBody\""
+        }
+    }
+
+    data class WhatsAppCall(
+        val recipientName: String,
+        val phoneNumber: String,
+        val packageName: String,
+        val voipDataUri: Uri? = null
+    ) : PendingSensitiveAction {
+        override val title = "হোয়াটসঅ্যাপ কল নিশ্চিত করুন"
+        override val summary = "$recipientName ($phoneNumber)-কে হোয়াটসঅ্যাপ ভয়েস কল করা হবে"
+    }
+
+    data class LocationShare(
+        val recipientName: String,
+        val phoneNumber: String,
+        val mapsUrl: String,
+        val messageBody: String,
+        val viaWhatsApp: Boolean,
+        val whatsappPackageName: String? = null
+    ) : PendingSensitiveAction {
+        override val title = "লোকেশন শেয়ার নিশ্চিত করুন"
+        override val summary = "$recipientName ($phoneNumber)-কে ${if (viaWhatsApp) "হোয়াটসঅ্যাপে" else "SMS-এ"} পাঠানো হবে:\n\"$messageBody\""
+    }
+}
+
+sealed interface ActionOutcome {
+    data class Executed(val message: String) : ActionOutcome
+    data class Failed(val reason: String) : ActionOutcome
+    data class NeedsConfirmation(val pending: PendingSensitiveAction, val message: String) : ActionOutcome
+    data class NeedsDisambiguation(
+        val query: String,
+        val matches: List<ContactMatch>,
+        val kind: DisambiguationActionKind,
+        val messageBody: String,
+        val message: String
+    ) : ActionOutcome
+    data class MissingPermission(val permission: String, val reason: String) : ActionOutcome
+}
+
+class ActionEngine(private val context: Context) {
+
+    fun hasPermission(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isPackageInstalled(packageName: String): Boolean {
+        return try {
+            context.packageManager.getPackageInfo(packageName, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun resolveWhatsAppPackage(): String? {
+        return when {
+            isPackageInstalled("com.whatsapp") -> "com.whatsapp"
+            isPackageInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
+            else -> null
+        }
+    }
+
+    fun findLaunchableApp(queryName: String): Pair<String, String>? {
+        val clean = queryName.trim().lowercase()
+        if (clean.isBlank()) return null
+
+        val aliasPackage = when {
+            "facebook" in clean || "ফেসবুক" in clean || "fb" == clean -> listOf("com.facebook.katana", "com.facebook.lite")
+            "youtube" in clean || "ইউটিউব" in clean -> listOf("com.google.android.youtube")
+            "tiktok" in clean || "টিকটক" in clean -> listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+            "instagram" in clean || "ইনস্টাগ্রাম" in clean || "insta" == clean -> listOf("com.instagram.android")
+            "whatsapp" in clean || "হোয়াটসঅ্যাপ" in clean || "হোয়াটসঅ্যাপ" in clean -> listOf("com.whatsapp", "com.whatsapp.w4b")
+            "chrome" in clean || "ক্রোম" in clean -> listOf("com.android.chrome")
+            else -> emptyList()
+        }
+        for (pkg in aliasPackage) {
+            if (isPackageInstalled(pkg)) {
+                val appLabel = runCatching {
+                    val info = context.packageManager.getApplicationInfo(pkg, 0)
+                    context.packageManager.getApplicationLabel(info).toString()
+                }.getOrDefault(queryName)
+                return appLabel to pkg
+            }
+        }
+
+        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val activities = context.packageManager.queryIntentActivities(launcherIntent, 0)
+
+        var bestPartial: Pair<String, String>? = null
+        for (resolveInfo in activities) {
+            val label = resolveInfo.loadLabel(context.packageManager).toString()
+            val pkg = resolveInfo.activityInfo.packageName
+            val lowerLabel = label.lowercase()
+            if (lowerLabel == clean || pkg.lowercase() == clean) {
+                return label to pkg
+            }
+            if (bestPartial == null && (lowerLabel.contains(clean) || clean.contains(lowerLabel))) {
+                bestPartial = label to pkg
+            }
+        }
+        return bestPartial
+    }
+
+    fun launchAppByName(appName: String): ActionOutcome {
+        val clean = appName.trim().lowercase()
+        val match = findLaunchableApp(appName)
+        if (match == null) {
+            // Special web fallback if Facebook app is not installed
+            if ("facebook" in clean || "ফেসবুক" in clean) {
+                return openBrowser("https://www.facebook.com")
+            }
+            return ActionOutcome.Failed("\"$appName\" অ্যাপটি ফোনে খুঁজে পাওয়া যায়নি।")
+        }
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(match.second)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: return ActionOutcome.Failed("${match.first} সরাসরি খোলা যাচ্ছে না।")
+
+        return try {
+            context.startActivity(launchIntent)
+            ActionOutcome.Executed("${match.first} খোলা হয়েছে।")
+        } catch (e: Exception) {
+            ActionOutcome.Failed("${match.first} খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+        }
+    }
+
+    fun openWhatsAppApp(): ActionOutcome {
+        val pkg = resolveWhatsAppPackage()
+            ?: return ActionOutcome.Failed("এই ফোনে হোয়াটসঅ্যাপ ইনস্টল করা নেই।")
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: return ActionOutcome.Failed("হোয়াটসঅ্যাপ সরাসরি খোলা যাচ্ছে না।")
+        return try {
+            context.startActivity(intent)
+            ActionOutcome.Executed("হোয়াটসঅ্যাপ খোলা হয়েছে।")
+        } catch (e: Exception) {
+            ActionOutcome.Failed("হোয়াটসঅ্যাপ খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+        }
+    }
+
+    fun openTikTok(): ActionOutcome {
+        val pkg = listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+            .firstOrNull { isPackageInstalled(it) }
+        if (pkg != null) {
+            val intent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (intent != null) {
+                return try {
+                    context.startActivity(intent)
+                    ActionOutcome.Executed("টিকটক খোলা হয়েছে।")
+                } catch (e: Exception) {
+                    ActionOutcome.Failed("টিকটক খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+                }
+            }
+        }
+        return ActionOutcome.Failed("এই ফোনে TikTok অ্যাপ ইনস্টল করা নেই।")
+    }
+
+    fun openDeveloperWhatsApp(phoneNumber: String = "+8801796103936"): ActionOutcome {
+        val pkg = resolveWhatsAppPackage()
+            ?: return ActionOutcome.Failed("হোয়াটসঅ্যাপ ইনস্টল করা নেই। ডেভেলপার নম্বর: 01796103936")
+        val digits = phoneNumber.filter { it.isDigit() }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=$digits")).apply {
+            setPackage(pkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionOutcome.Executed("ডেভেলপার শাহীর হোয়াটসঅ্যাপ চ্যাট (01796103936) খোলা হয়েছে।")
+        } catch (e: Exception) {
+            ActionOutcome.Failed("ডেভেলপারের হোয়াটসঅ্যাপ খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+        }
+    }
+
+    suspend fun openYouTube(searchQuery: String = ""): ActionOutcome {
+        val trimmed = searchQuery.trim()
+        val ytInstalled = isPackageInstalled("com.google.android.youtube")
+
+        if (trimmed.isNotBlank()) {
+            // Try direct YouTube app search Intent first if installed, else web URL search
+            if (ytInstalled) {
+                val appSearchIntent = Intent(Intent.ACTION_SEARCH).apply {
+                    setPackage("com.google.android.youtube")
+                    putExtra(SearchManager.QUERY, trimmed)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val canHandleAppSearch = appSearchIntent.resolveActivity(context.packageManager) != null
+                if (canHandleAppSearch) {
+                    val launched = runCatching {
+                        context.startActivity(appSearchIntent)
+                        true
+                    }.getOrDefault(false)
+                    if (launched) {
+                        val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+                        if (accessReady) {
+                            delay(700L)
+                            val fg = ScreenEngine.currentForegroundPackage()
+                            if (fg == "com.google.android.youtube") {
+                                return ActionOutcome.Executed("ইউটিউব খুলে \"$trimmed\" সার্চ করা হয়েছে।")
+                            }
+                        }
+                        return ActionOutcome.Executed("ইউটিউবে \"$trimmed\" সার্চ চালু করা হয়েছে।")
+                    }
+                }
+            }
+
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
+                if (ytInstalled) setPackage("com.google.android.youtube")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return try {
+                context.startActivity(viewIntent)
+                ActionOutcome.Executed("ইউটিউবে \"$trimmed\" সার্চ করা হয়েছে।")
+            } catch (e: Exception) {
+                // Fallback to any browser
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    ActionOutcome.Executed("ব্রাউজারে ইউটিউব খুলে \"$trimmed\" সার্চ করা হয়েছে।")
+                }.getOrElse {
+                    ActionOutcome.Failed("ইউটিউব সার্চ চালু করা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+                }
+            }
+        }
+
+        val intent = context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionOutcome.Executed("ইউটিউব খোলা হয়েছে।")
+        } catch (e: Exception) {
+            ActionOutcome.Failed("ইউটিউব খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+        }
+    }
+
+    fun openBrowser(urlOrQuery: String = ""): ActionOutcome {
+        val trimmed = urlOrQuery.trim()
+        val uri = when {
+            trimmed.isBlank() -> Uri.parse("https://www.google.com")
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> Uri.parse(trimmed)
+            "." in trimmed && " " !in trimmed -> Uri.parse("https://$trimmed")
+            else -> Uri.parse("https://www.google.com/search?q=${URLEncoder.encode(trimmed, "UTF-8")}")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionOutcome.Executed("ব্রাউজার খোলা হয়েছে।")
+        } catch (_: Exception) {
+            ActionOutcome.Failed("লিঙ্কটি খোলার জন্য কোনো ব্রাউজার পাওয়া যায়নি।")
+        }
+    }
+
+    fun openSettings(section: String = ""): ActionOutcome {
+        val action = when {
+            "wifi" in section.lowercase() || "wi-fi" in section.lowercase() || "ওয়াইফাই" in section -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" in section.lowercase() || "ব্লুটুথ" in section -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display" in section.lowercase() || "ডিসপ্লে" in section -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound" in section.lowercase() || "সাউন্ড" in section -> Settings.ACTION_SOUND_SETTINGS
+            "battery" in section.lowercase() || "ব্যাটারি" in section -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            "accessibility" in section.lowercase() || "অ্যাক্সেসিবিলিটি" in section -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            "location" in section.lowercase() || "লোকেশন" in section -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return try {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ActionOutcome.Executed("অ্যান্ড্রয়েড সেটিংস খোলা হয়েছে।")
+        } catch (e: Exception) {
+            ActionOutcome.Failed("সেটিংস খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+        }
+    }
+
+    fun openCamera(): ActionOutcome {
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionOutcome.Executed("ক্যামেরা খোলা হয়েছে।")
+        } catch (_: Exception) {
+            try {
+                context.startActivity(Intent(MediaStore.ACTION_IMAGE_CAPTURE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                ActionOutcome.Executed("ক্যামেরা চালু করা হয়েছে।")
+            } catch (_: Exception) {
+                ActionOutcome.Failed("ফোনের ক্যামেরা অ্যাপ পাওয়া যায়নি।")
+            }
+        }
+    }
+
+    fun setAlarm(hour: Int, minute: Int, label: String = "AYRA AI অ্যালার্ম"): ActionOutcome {
+        if (hour !in 0..23 || minute !in 0..59) {
+            return ActionOutcome.Failed("সঠিক অ্যালার্মের সময় বলো (ঘণ্টা ০-২৩, মিনিট ০-৫৯)।")
+        }
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "AYRA AI অ্যালার্ম" })
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            val hh = hour.toString().padStart(2, '0')
+            val mm = minute.toString().padStart(2, '0')
+            ActionOutcome.Executed("ক্লক অ্যাপে $hh:$mm সময়ে অ্যালার্ম প্রস্তুত করা হয়েছে।")
+        } catch (_: Exception) {
+            ActionOutcome.Failed("অ্যালার্ম সেট করার জন্য ক্লক অ্যাপ পাওয়া যায়নি।")
+        }
+    }
+
+    fun searchContacts(query: String): Result<List<ContactMatch>> {
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return Result.failure(SecurityException("READ_CONTACTS permission is not granted."))
+        }
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return Result.success(emptyList())
+
+        val seenKeys = HashSet<String>()
+        val results = mutableListOf<ContactMatch>()
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
+        val args = arrayOf("%$trimmed%")
+
+        return try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                selection,
+                args,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext() && results.size < 8) {
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
+                    val num = if (numIdx >= 0) cursor.getString(numIdx).orEmpty().trim() else ""
+                    val norm = normalizeDigitsTail(num)
+                    val dedupeKey = "${name.lowercase()}|$norm"
+                    if (name.isNotBlank() && num.isNotBlank() && seenKeys.add(dedupeKey)) {
+                        results.add(ContactMatch(name, num, norm))
+                    }
+                }
+            }
+            Result.success(results)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun lookupWhatsAppVoipUri(phoneNumber: String): Uri? {
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) return null
+        val targetTail = normalizeDigitsTail(phoneNumber)
+        if (targetTail.length < 6) return null
+
+        val projection = arrayOf(
+            ContactsContract.Data._ID,
+            ContactsContract.Data.DATA1,
+            ContactsContract.Data.DATA3
+        )
+        val selection = "${ContactsContract.Data.MIMETYPE} = ?"
+        val args = arrayOf("vnd.android.cursor.item/vnd.com.whatsapp.voip.call")
+
+        return runCatching {
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                projection,
+                selection,
+                args,
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.Data._ID)
+                val data1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1)
+                val data3Idx = cursor.getColumnIndex(ContactsContract.Data.DATA3)
+                while (cursor.moveToNext()) {
+                    val rowId = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val raw1 = if (data1Idx >= 0) cursor.getString(data1Idx).orEmpty() else ""
+                    val raw3 = if (data3Idx >= 0) cursor.getString(data3Idx).orEmpty() else ""
+                    val combinedTail = normalizeDigitsTail("$raw1 $raw3")
+                    if (combinedTail.endsWith(targetTail) || targetTail.endsWith(combinedTail.takeLast(8))) {
+                        return@use ContentUris.withAppendedId(ContactsContract.Data.CONTENT_URI, rowId)
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    fun prepareCall(
+        contactOrNumber: String,
+        explicitNumber: String = "",
+        allowDirectInitiateIfGranted: Boolean = false
+    ): ActionOutcome {
+        val number = extractExplicitPhone(contactOrNumber, explicitNumber)
+        if (number.isNotBlank()) {
+            val direct = hasPermission(Manifest.permission.CALL_PHONE)
+            val pending = PendingSensitiveAction.PhoneCall(
+                contactName = contactOrNumber.ifBlank { number },
+                phoneNumber = number,
+                directCall = direct
+            )
+            if (allowDirectInitiateIfGranted && direct) {
+                return initiatePhoneCallNow(pending)
+            }
+            return ActionOutcome.NeedsConfirmation(
+                pending = pending,
+                message = "$number নম্বরে ${if (direct) "সরাসরি কল করতে" else "ডায়ালার খুলতে"} নিচে নিশ্চিত করো।"
+            )
+        }
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return ActionOutcome.MissingPermission(
+                permission = Manifest.permission.READ_CONTACTS,
+                reason = "\"$contactOrNumber\"-কে খুঁজে পেতে কন্টাক্টস অনুমতি প্রয়োজন।"
+            )
+        }
+        val contacts = searchContacts(contactOrNumber).getOrElse {
+            return ActionOutcome.Failed("কন্টাক্ট পড়া যায়নি: ${it.localizedMessage ?: "ত্রুটি"}")
+        }
+        return when (val resolution = disambiguateContacts(contactOrNumber, contacts)) {
+            ContactResolutionResult.Empty ->
+                ActionOutcome.Failed("\"$contactOrNumber\" নামে কোনো কন্টাক্ট পাওয়া যায়নি।")
+            is ContactResolutionResult.Ambiguous ->
+                ActionOutcome.NeedsDisambiguation(
+                    query = contactOrNumber,
+                    matches = resolution.matches,
+                    kind = DisambiguationActionKind.PHONE_CALL,
+                    messageBody = "",
+                    message = "\"$contactOrNumber\" নামে একাধিক কন্টাক্ট পাওয়া গেছে। কাকে কল করবে বাছাই করো:"
+                )
+            is ContactResolutionResult.Resolved -> {
+                val match = resolution.contact
+                val direct = hasPermission(Manifest.permission.CALL_PHONE)
+                val pending = PendingSensitiveAction.PhoneCall(
+                    contactName = match.displayName,
+                    phoneNumber = match.phoneNumber,
+                    directCall = direct
+                )
+                if (allowDirectInitiateIfGranted && direct) {
+                    return initiatePhoneCallNow(pending)
+                }
+                ActionOutcome.NeedsConfirmation(
+                    pending = pending,
+                    message = "${match.displayName} (${match.phoneNumber})-কে ${if (direct) "কল করতে" else "ডায়ালার খুলতে"} নিশ্চিত করো।"
+                )
+            }
+        }
+    }
+
+    private fun initiatePhoneCallNow(pending: PendingSensitiveAction.PhoneCall): ActionOutcome {
+        val uri = Uri.parse("tel:${Uri.encode(pending.phoneNumber)}")
+        val useDirectCall = pending.directCall && hasPermission(Manifest.permission.CALL_PHONE)
+        val intent = Intent(if (useDirectCall) Intent.ACTION_CALL else Intent.ACTION_DIAL, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            if (useDirectCall) {
+                ActionOutcome.Executed("${pending.contactName} (${pending.phoneNumber})-কে সরাসরি কল করছি।")
+            } else {
+                ActionOutcome.Executed("${pending.contactName} (${pending.phoneNumber})-এর ডায়ালার খোলা হয়েছে।")
+            }
+        } catch (_: Exception) {
+            ActionOutcome.Failed("ফোন কল শুরু করা যায়নি।")
+        }
+    }
+
+    fun prepareSms(contactOrNumber: String, explicitNumber: String, messageBody: String): ActionOutcome {
+        val directNum = extractExplicitPhone(contactOrNumber, explicitNumber)
+        if (directNum.isNotBlank()) {
+            val resolvedName = contactOrNumber.ifBlank { directNum }
+            return ActionOutcome.NeedsConfirmation(
+                pending = PendingSensitiveAction.SmsCompose(resolvedName, directNum, messageBody),
+                message = "$resolvedName-এর জন্য SMS প্রস্তুত। মেসেজ অ্যাপ খুলতে নিশ্চিত করো।"
+            )
+        }
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return ActionOutcome.MissingPermission(
+                permission = Manifest.permission.READ_CONTACTS,
+                reason = "\"$contactOrNumber\"-এর নম্বর খুঁজতে কন্টাক্টস অনুমতি প্রয়োজন।"
+            )
+        }
+        val contacts = searchContacts(contactOrNumber).getOrElse {
+            return ActionOutcome.Failed("কন্টাক্ট পড়া যায়নি: ${it.localizedMessage ?: "ত্রুটি"}")
+        }
+        return when (val resolution = disambiguateContacts(contactOrNumber, contacts)) {
+            ContactResolutionResult.Empty ->
+                ActionOutcome.Failed("\"$contactOrNumber\" নামে কোনো কন্টাক্ট পাওয়া যায়নি।")
+            is ContactResolutionResult.Ambiguous ->
+                ActionOutcome.NeedsDisambiguation(
+                    query = contactOrNumber,
+                    matches = resolution.matches,
+                    kind = DisambiguationActionKind.SMS,
+                    messageBody = messageBody,
+                    message = "\"$contactOrNumber\" নামে একাধিক কন্টাক্ট পাওয়া গেছে। সঠিক ব্যক্তি বাছাই করো:"
+                )
+            is ContactResolutionResult.Resolved ->
+                ActionOutcome.NeedsConfirmation(
+                    pending = PendingSensitiveAction.SmsCompose(
+                        recipientName = resolution.contact.displayName,
+                        phoneNumber = resolution.contact.phoneNumber,
+                        messageBody = messageBody
+                    ),
+                    message = "${resolution.contact.displayName}-এর জন্য SMS প্রস্তুত। মেসেজ অ্যাপ খুলতে নিশ্চিত করো।"
+                )
+        }
+    }
+
+    fun prepareWhatsAppMessage(
+        contactOrNumber: String,
+        explicitNumber: String,
+        messageBody: String,
+        isGroupChat: Boolean = false,
+        trustedAutoSend: Boolean = false
+    ): ActionOutcome {
+        val whatsappPkg = resolveWhatsAppPackage()
+            ?: return ActionOutcome.Failed("এই ফোনে হোয়াটসঅ্যাপ ইনস্টল করা নেই।")
+
+        if (contactOrNumber.isBlank() && explicitNumber.isBlank()) {
+            return openWhatsAppApp()
+        }
+
+        if (isGroupChat) {
+            val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+            if (!accessReady) {
+                return ActionOutcome.Failed(
+                    "\"$contactOrNumber\" হোয়াটসঅ্যাপ গ্রুপ স্বয়ংক্রিয়ভাবে খুলতে অনুমতি ট্যাব থেকে অ্যাক্সেসিবিলিটি সার্ভিস চালু করো।"
+                )
+            }
+            val pending = PendingSensitiveAction.WhatsAppPrepare(
+                recipientName = contactOrNumber,
+                phoneNumber = "",
+                messageBody = messageBody,
+                packageName = whatsappPkg,
+                isGroupChat = true,
+                trustedAutoSend = trustedAutoSend
+            )
+            return ActionOutcome.NeedsConfirmation(
+                pending = pending,
+                message = "\"$contactOrNumber\" হোয়াটসঅ্যাপ গ্রুপের জন্য মেসেজ প্রস্তুত। এগোতে নিশ্চিত করো।"
+            )
+        }
+
+        val directNum = extractExplicitPhone(contactOrNumber, explicitNumber, minDigits = 6)
+        if (directNum.isNotBlank()) {
+            val resolvedName = contactOrNumber.ifBlank { directNum }
+            val pending = PendingSensitiveAction.WhatsAppPrepare(
+                recipientName = resolvedName,
+                phoneNumber = directNum,
+                messageBody = messageBody,
+                packageName = whatsappPkg,
+                isGroupChat = false,
+                trustedAutoSend = trustedAutoSend
+            )
+            return ActionOutcome.NeedsConfirmation(
+                pending = pending,
+                message = "$resolvedName-কে হোয়াটসঅ্যাপ মেসেজ প্রস্তুত: \"$messageBody\"। পাঠাতে নিশ্চিত করো।"
+            )
+        }
+
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return ActionOutcome.MissingPermission(
+                permission = Manifest.permission.READ_CONTACTS,
+                reason = "হোয়াটসঅ্যাপের জন্য \"$contactOrNumber\"-কে খুঁজতে কন্টাক্টস অনুমতি প্রয়োজন।"
+            )
+        }
+
+        val contacts = searchContacts(contactOrNumber).getOrElse {
+            return ActionOutcome.Failed("কন্টাক্ট খোঁজা যায়নি: ${it.localizedMessage ?: "ত্রুটি"}")
+        }
+
+        return when (val resolution = disambiguateContacts(contactOrNumber, contacts)) {
+            ContactResolutionResult.Empty -> {
+                val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+                if (accessReady) {
+                    val pending = PendingSensitiveAction.WhatsAppPrepare(
+                        recipientName = contactOrNumber,
+                        phoneNumber = "",
+                        messageBody = messageBody,
+                        packageName = whatsappPkg,
+                        isGroupChat = true,
+                        trustedAutoSend = trustedAutoSend
+                    )
+                    ActionOutcome.NeedsConfirmation(
+                        pending = pending,
+                        message = "কন্টাক্ট লিস্টে \"$contactOrNumber\" পাওয়া যায়নি। হোয়াটসঅ্যাপ চ্যাটে খুঁজতে চাইলে নিশ্চিত করো।"
+                    )
+                } else {
+                    ActionOutcome.Failed("তোমার কন্টাক্ট লিস্টে \"$contactOrNumber\" পাওয়া যায়নি।")
+                }
+            }
+            is ContactResolutionResult.Ambiguous ->
+                ActionOutcome.NeedsDisambiguation(
+                    query = contactOrNumber,
+                    matches = resolution.matches,
+                    kind = DisambiguationActionKind.WHATSAPP_MESSAGE,
+                    messageBody = messageBody,
+                    message = "\"$contactOrNumber\" নামে একাধিক কন্টাক্ট আছে। সঠিক ব্যক্তি বাছাই করো:"
+                )
+            is ContactResolutionResult.Resolved -> {
+                val match = resolution.contact
+                val pending = PendingSensitiveAction.WhatsAppPrepare(
+                    recipientName = match.displayName,
+                    phoneNumber = match.phoneNumber,
+                    messageBody = messageBody,
+                    packageName = whatsappPkg,
+                    isGroupChat = false,
+                    trustedAutoSend = trustedAutoSend
+                )
+                ActionOutcome.NeedsConfirmation(
+                    pending = pending,
+                    message = if (messageBody.isBlank()) {
+                        "${match.displayName} (${match.phoneNumber})-এর হোয়াটসঅ্যাপ চ্যাট খুলতে নিশ্চিত করো।"
+                    } else {
+                        "${match.displayName}-কে হোয়াটসঅ্যাপ মেসেজ প্রস্তুত: \"$messageBody\"। এগোতে নিশ্চিত করো।"
+                    }
+                )
+            }
+        }
+    }
+
+    fun prepareWhatsAppCall(contactOrNumber: String, explicitNumber: String = ""): ActionOutcome {
+        val whatsappPkg = resolveWhatsAppPackage()
+            ?: return ActionOutcome.Failed("এই ফোনে হোয়াটসঅ্যাপ ইনস্টল করা নেই।")
+
+        val directNum = extractExplicitPhone(contactOrNumber, explicitNumber, minDigits = 6)
+        if (directNum.isNotBlank()) {
+            val voipUri = lookupWhatsAppVoipUri(directNum)
+            val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+            if (voipUri == null && !accessReady) {
+                return ActionOutcome.NeedsConfirmation(
+                    pending = PendingSensitiveAction.WhatsAppCall(
+                        recipientName = contactOrNumber.ifBlank { directNum },
+                        phoneNumber = directNum,
+                        packageName = whatsappPkg,
+                        voipDataUri = null
+                    ),
+                    message = "$directNum-এর সরাসরি কল শর্টকাট পাওয়া যায়নি। চ্যাট খুলতে নিশ্চিত করো।"
+                )
+            }
+            return ActionOutcome.NeedsConfirmation(
+                pending = PendingSensitiveAction.WhatsAppCall(
+                    recipientName = contactOrNumber.ifBlank { directNum },
+                    phoneNumber = directNum,
+                    packageName = whatsappPkg,
+                    voipDataUri = voipUri
+                ),
+                message = "${contactOrNumber.ifBlank { directNum }}-কে হোয়াটসঅ্যাপ ভয়েস কল করতে নিশ্চিত করো।"
+            )
+        }
+
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return ActionOutcome.MissingPermission(
+                permission = Manifest.permission.READ_CONTACTS,
+                reason = "হোয়াটসঅ্যাপ কলের জন্য \"$contactOrNumber\"-কে খুঁজতে কন্টাক্টস অনুমতি প্রয়োজন।"
+            )
+        }
+        val contacts = searchContacts(contactOrNumber).getOrElse {
+            return ActionOutcome.Failed("কন্টাক্ট খোঁজা যায়নি: ${it.localizedMessage ?: "ত্রুটি"}")
+        }
+        return when (val resolution = disambiguateContacts(contactOrNumber, contacts)) {
+            ContactResolutionResult.Empty ->
+                ActionOutcome.Failed("কন্টাক্ট লিস্টে \"$contactOrNumber\" পাওয়া যায়নি।")
+            is ContactResolutionResult.Ambiguous ->
+                ActionOutcome.NeedsDisambiguation(
+                    query = contactOrNumber,
+                    matches = resolution.matches,
+                    kind = DisambiguationActionKind.WHATSAPP_CALL,
+                    messageBody = "",
+                    message = "\"$contactOrNumber\" নামে একাধিক কন্টাক্ট আছে। কাকে কল করবে বাছাই করো:"
+                )
+            is ContactResolutionResult.Resolved -> {
+                val match = resolution.contact
+                val voipUri = lookupWhatsAppVoipUri(match.phoneNumber)
+                ActionOutcome.NeedsConfirmation(
+                    pending = PendingSensitiveAction.WhatsAppCall(
+                        recipientName = match.displayName,
+                        phoneNumber = match.phoneNumber,
+                        packageName = whatsappPkg,
+                        voipDataUri = voipUri
+                    ),
+                    message = "${match.displayName} (${match.phoneNumber})-কে হোয়াটসঅ্যাপ ভয়েস কল করতে নিশ্চিত করো।"
+                )
+            }
+        }
+    }
+
+    fun prepareLocationShare(
+        contactOrNumber: String,
+        explicitNumber: String,
+        latitude: Double,
+        longitude: Double,
+        mapsUrl: String,
+        preferWhatsApp: Boolean
+    ): ActionOutcome {
+        val whatsappPkg = if (preferWhatsApp) resolveWhatsAppPackage() else null
+        val useWhatsApp = preferWhatsApp && whatsappPkg != null
+        val messageBody = "আমার বর্তমান লোকেশন: $mapsUrl"
+
+        val directNum = extractExplicitPhone(contactOrNumber, explicitNumber, minDigits = 3)
+        if (directNum.isNotBlank()) {
+            val resolvedName = contactOrNumber.ifBlank { directNum }
+            return ActionOutcome.NeedsConfirmation(
+                pending = PendingSensitiveAction.LocationShare(
+                    recipientName = resolvedName,
+                    phoneNumber = directNum,
+                    mapsUrl = mapsUrl,
+                    messageBody = messageBody,
+                    viaWhatsApp = useWhatsApp,
+                    whatsappPackageName = whatsappPkg
+                ),
+                message = "তোমার বর্তমান লোকেশন পাওয়া গেছে ($mapsUrl)। $resolvedName-কে পাঠাতে নিশ্চিত করো।"
+            )
+        }
+
+        if (contactOrNumber.isBlank()) {
+            return ActionOutcome.Executed("তোমার বর্তমান লোকেশন: $mapsUrl\nকাকে পাঠাতে চাও বললে আমি প্রস্তুত করে দেব।")
+        }
+
+        if (!hasPermission(Manifest.permission.READ_CONTACTS)) {
+            return ActionOutcome.MissingPermission(
+                permission = Manifest.permission.READ_CONTACTS,
+                reason = "লোকেশন পাঠানোর আগে \"$contactOrNumber\"-কে খুঁজতে কন্টাক্টস অনুমতি প্রয়োজন।"
+            )
+        }
+        val contacts = searchContacts(contactOrNumber).getOrElse {
+            return ActionOutcome.Failed("কন্টাক্ট খোঁজা যায়নি: ${it.localizedMessage ?: "ত্রুটি"}")
+        }
+        return when (val resolution = disambiguateContacts(contactOrNumber, contacts)) {
+            ContactResolutionResult.Empty ->
+                ActionOutcome.Failed("\"$contactOrNumber\" কন্টাক্টে পাওয়া যায়নি। তোমার লোকেশন লিঙ্ক: $mapsUrl")
+            is ContactResolutionResult.Ambiguous ->
+                ActionOutcome.NeedsDisambiguation(
+                    query = contactOrNumber,
+                    matches = resolution.matches,
+                    kind = if (useWhatsApp) {
+                        DisambiguationActionKind.SHARE_LOCATION_WHATSAPP
+                    } else {
+                        DisambiguationActionKind.SHARE_LOCATION_SMS
+                    },
+                    messageBody = messageBody,
+                    message = "\"$contactOrNumber\" নামে একাধিক কন্টাক্ট আছে। কাকে লোকেশন পাঠাবে বাছাই করো:"
+                )
+            is ContactResolutionResult.Resolved -> {
+                val match = resolution.contact
+                ActionOutcome.NeedsConfirmation(
+                    pending = PendingSensitiveAction.LocationShare(
+                        recipientName = match.displayName,
+                        phoneNumber = match.phoneNumber,
+                        mapsUrl = mapsUrl,
+                        messageBody = messageBody,
+                        viaWhatsApp = useWhatsApp,
+                        whatsappPackageName = whatsappPkg
+                    ),
+                    message = "${match.displayName} (${match.phoneNumber})-কে লোকেশন পাঠাতে নিচে নিশ্চিত করো।"
+                )
+            }
+        }
+    }
+
+    fun buildActionForSelectedContact(
+        contact: ContactMatch,
+        kind: DisambiguationActionKind,
+        messageBody: String,
+        trustedWhatsAppSend: Boolean = false
+    ): ActionOutcome {
+        return when (kind) {
+            DisambiguationActionKind.PHONE_CALL ->
+                prepareCall(contact.displayName, contact.phoneNumber)
+            DisambiguationActionKind.SMS ->
+                prepareSms(contact.displayName, contact.phoneNumber, messageBody)
+            DisambiguationActionKind.WHATSAPP_MESSAGE ->
+                prepareWhatsAppMessage(
+                    contactOrNumber = contact.displayName,
+                    explicitNumber = contact.phoneNumber,
+                    messageBody = messageBody,
+                    isGroupChat = false,
+                    trustedAutoSend = trustedWhatsAppSend
+                )
+            DisambiguationActionKind.WHATSAPP_CALL ->
+                prepareWhatsAppCall(contact.displayName, contact.phoneNumber)
+            DisambiguationActionKind.SHARE_LOCATION_WHATSAPP -> {
+                val pkg = resolveWhatsAppPackage()
+                ActionOutcome.NeedsConfirmation(
+                    pending = PendingSensitiveAction.LocationShare(
+                        recipientName = contact.displayName,
+                        phoneNumber = contact.phoneNumber,
+                        mapsUrl = "",
+                        messageBody = messageBody,
+                        viaWhatsApp = pkg != null,
+                        whatsappPackageName = pkg
+                    ),
+                    message = "${contact.displayName} (${contact.phoneNumber})-কে লোকেশন পাঠাতে নিশ্চিত করো।"
+                )
+            }
+            DisambiguationActionKind.SHARE_LOCATION_SMS ->
+                ActionOutcome.NeedsConfirmation(
+                    pending = PendingSensitiveAction.LocationShare(
+                        recipientName = contact.displayName,
+                        phoneNumber = contact.phoneNumber,
+                        mapsUrl = "",
+                        messageBody = messageBody,
+                        viaWhatsApp = false,
+                        whatsappPackageName = null
+                    ),
+                    message = "${contact.displayName} (${contact.phoneNumber})-কে SMS-এ লোকেশন পাঠাতে নিশ্চিত করো।"
+                )
+        }
+    }
+
+    suspend fun executeConfirmedAction(pending: PendingSensitiveAction): ActionOutcome {
+        return when (pending) {
+            is PendingSensitiveAction.PhoneCall -> {
+                val uri = Uri.parse("tel:${Uri.encode(pending.phoneNumber)}")
+                val useDirectCall = pending.directCall && hasPermission(Manifest.permission.CALL_PHONE)
+                val intent = Intent(if (useDirectCall) Intent.ACTION_CALL else Intent.ACTION_DIAL, uri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    context.startActivity(intent)
+                    if (useDirectCall) {
+                        ActionOutcome.Executed("${pending.contactName} (${pending.phoneNumber})-কে কল করা হচ্ছে।")
+                    } else {
+                        ActionOutcome.Executed("${pending.contactName} (${pending.phoneNumber})-এর জন্য ফোন ডায়ালার খোলা হয়েছে।")
+                    }
+                } catch (_: Exception) {
+                    ActionOutcome.Failed("ফোন ডায়ালার খোলা যায়নি।")
+                }
+            }
+
+            is PendingSensitiveAction.SmsCompose -> {
+                launchSmsComposer(pending.recipientName, pending.phoneNumber, pending.messageBody)
+            }
+
+            is PendingSensitiveAction.WhatsAppPrepare -> {
+                executeWhatsAppPrepare(pending)
+            }
+
+            is PendingSensitiveAction.WhatsAppCall -> {
+                executeWhatsAppCall(pending)
+            }
+
+            is PendingSensitiveAction.LocationShare -> {
+                if (pending.viaWhatsApp && pending.whatsappPackageName != null) {
+                    executeWhatsAppPrepare(
+                        PendingSensitiveAction.WhatsAppPrepare(
+                            recipientName = pending.recipientName,
+                            phoneNumber = pending.phoneNumber,
+                            messageBody = pending.messageBody,
+                            packageName = pending.whatsappPackageName,
+                            isGroupChat = false,
+                            trustedAutoSend = false
+                        )
+                    )
+                } else {
+                    launchSmsComposer(pending.recipientName, pending.phoneNumber, pending.messageBody)
+                }
+            }
+        }
+    }
+
+    private fun launchSmsComposer(recipientName: String, phoneNumber: String, messageBody: String): ActionOutcome {
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phoneNumber)}")).apply {
+            putExtra("sms_body", messageBody)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionOutcome.Executed("$recipientName-এর জন্য SMS অ্যাপ খোলা হয়েছে। পাঠাতে Send ট্যাপ করো।")
+        } catch (_: Exception) {
+            ActionOutcome.Failed("SMS অ্যাপ খোলা যায়নি।")
+        }
+    }
+
+    private suspend fun executeWhatsAppPrepare(pending: PendingSensitiveAction.WhatsAppPrepare): ActionOutcome {
+        val accessActive = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+
+        if (pending.isGroupChat || pending.phoneNumber.isBlank()) {
+            val launch = context.packageManager.getLaunchIntentForPackage(pending.packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } ?: return ActionOutcome.Failed("হোয়াটসঅ্যাপ খোলা যায়নি।")
+
+            return try {
+                context.startActivity(launch)
+                if (!accessActive) {
+                    return ActionOutcome.Executed("হোয়াটসঅ্যাপ খোলা হয়েছে। \"${pending.recipientName}\" স্বয়ংক্রিয়ভাবে খুলতে অ্যাক্সেসিবিলিটি সার্ভিস চালু করো।")
+                }
+                delay(900L)
+                val openRes = ScreenEngine.searchAndOpenWhatsAppConversation(pending.recipientName)
+                if (openRes is ScreenActionResult.Failed) {
+                    return ActionOutcome.Failed(openRes.reason)
+                }
+                if (pending.messageBody.isBlank()) {
+                    delay(450L)
+                    val uiCheck = ScreenEngine.inspectWhatsAppScreen(pending.recipientName)
+                    if (uiCheck.isWhatsAppForeground && uiCheck.headerMatched) {
+                        return ActionOutcome.Executed("${uiCheck.detectedHeader}-এর হোয়াটসঅ্যাপ চ্যাট খোলা হয়েছে।")
+                    }
+                    return ActionOutcome.Executed((openRes as ScreenActionResult.Success).message)
+                }
+                delay(650L)
+                return if (pending.trustedAutoSend) {
+                    when (val sendRes = ScreenEngine.sendPreparedWhatsAppMessage(pending.recipientName, pending.messageBody)) {
+                        is ScreenActionResult.Success -> ActionOutcome.Executed(sendRes.message)
+                        is ScreenActionResult.Failed -> ActionOutcome.Failed(sendRes.reason)
+                    }
+                } else {
+                    val typed = ScreenEngine.typeText(pending.messageBody)
+                    when (typed) {
+                        is ScreenActionResult.Success -> ActionOutcome.Executed(
+                            "\"${pending.recipientName}\"-এর হোয়াটসঅ্যাপ চ্যাট খুলে মেসেজ লেখা হয়েছে। পাঠাতে Send ট্যাপ করো।"
+                        )
+                        is ScreenActionResult.Failed -> ActionOutcome.Executed(
+                            "\"${pending.recipientName}\"-এর হোয়াটসঅ্যাপ খোলা হয়েছে, তবে মেসেজ লেখা যাচাই করা যায়নি: ${typed.reason}"
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                ActionOutcome.Failed("হোয়াটসঅ্যাপ খোলা যায়নি।")
+            }
+        }
+
+        val digitsOnly = pending.phoneNumber.filter { it.isDigit() }
+        val baseUrl = if (pending.messageBody.isNotBlank()) {
+            val encodedMsg = URLEncoder.encode(pending.messageBody, "UTF-8")
+            "https://api.whatsapp.com/send?phone=$digitsOnly&text=$encodedMsg"
+        } else {
+            "https://api.whatsapp.com/send?phone=$digitsOnly"
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(baseUrl)).apply {
+            setPackage(pending.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            if (pending.messageBody.isBlank()) {
+                return ActionOutcome.Executed("${pending.recipientName}-এর হোয়াটসঅ্যাপ চ্যাট খোলা হয়েছে।")
+            }
+            if (accessActive) {
+                delay(1_000L)
+                val uiCheck = ScreenEngine.inspectWhatsAppScreen(pending.recipientName)
+                if (uiCheck.isWhatsAppForeground && pending.trustedAutoSend) {
+                    val sendRes = ScreenEngine.sendPreparedWhatsAppMessage(pending.recipientName, pending.messageBody)
+                    return when (sendRes) {
+                        is ScreenActionResult.Success -> ActionOutcome.Executed(sendRes.message)
+                        is ScreenActionResult.Failed -> ActionOutcome.Failed(sendRes.reason)
+                    }
+                }
+                if (uiCheck.isWhatsAppForeground && uiCheck.headerMatched) {
+                    return ActionOutcome.Executed(
+                        "${uiCheck.detectedHeader}-এর চ্যাট যাচাই করে \"${pending.messageBody}\" প্রস্তুত করা হয়েছে। পাঠাতে Send ট্যাপ করো।"
+                    )
+                }
+            }
+            ActionOutcome.Executed(
+                "${pending.recipientName}-এর হোয়াটসঅ্যাপ চ্যাটে \"${pending.messageBody}\" প্রস্তুত করা হয়েছে। পাঠাতে Send ট্যাপ করো।"
+            )
+        } catch (_: Exception) {
+            ActionOutcome.Failed("হোয়াটসঅ্যাপ চ্যাট খোলা যায়নি।")
+        }
+    }
+
+    private suspend fun executeWhatsAppCall(pending: PendingSensitiveAction.WhatsAppCall): ActionOutcome {
+        if (pending.voipDataUri != null) {
+            val voipIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(pending.voipDataUri, "vnd.android.cursor.item/vnd.com.whatsapp.voip.call")
+                setPackage(pending.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val directSuccess = runCatching {
+                context.startActivity(voipIntent)
+                true
+            }.getOrDefault(false)
+            if (directSuccess) {
+                return ActionOutcome.Executed("${pending.recipientName}-কে হোয়াটসঅ্যাপ ভয়েস কল শুরু করা হয়েছে।")
+            }
+        }
+
+        val digitsOnly = pending.phoneNumber.filter { it.isDigit() }
+        val chatIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=$digitsOnly")).apply {
+            setPackage(pending.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(chatIntent)
+            val accessActive = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+            if (accessActive) {
+                delay(1_100L)
+                val uiCheck = ScreenEngine.inspectWhatsAppScreen(pending.recipientName)
+                if (uiCheck.isWhatsAppForeground && uiCheck.headerMatched) {
+                    return when (val callRes = ScreenEngine.tapWhatsAppVoiceCall()) {
+                        is ScreenActionResult.Success ->
+                            ActionOutcome.Executed("${uiCheck.detectedHeader}-এর হোয়াটসঅ্যাপ ভয়েস কল শুরু করা হয়েছে।")
+                        is ScreenActionResult.Failed ->
+                            ActionOutcome.Failed("${pending.recipientName}-এর চ্যাট খোলা হয়েছে, তবে ${callRes.reason}")
+                    }
+                }
+            }
+            ActionOutcome.Executed(
+                "${pending.recipientName}-এর হোয়াটসঅ্যাপ চ্যাট খোলা হয়েছে। কল করতে উপরের কল বাটনে ট্যাপ করো।"
+            )
+        } catch (_: Exception) {
+            ActionOutcome.Failed("হোয়াটসঅ্যাপ কল শুরু করা যায়নি।")
+        }
+    }
+
+    fun readDeviceInfo(): Map<String, Any> {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val totalRamMb = memInfo.totalMem / (1024 * 1024)
+        val availRamMb = memInfo.availMem / (1024 * 1024)
+
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+
+        val online = isInternetConnected()
+        return mapOf(
+            "manufacturer" to Build.MANUFACTURER,
+            "model" to Build.MODEL,
+            "androidVersion" to Build.VERSION.RELEASE,
+            "sdkInt" to Build.VERSION.SDK_INT,
+            "totalRamMb" to totalRamMb,
+            "availableRamMb" to availRamMb,
+            "batteryPercent" to batteryPct,
+            "internetConnected" to online,
+            "supportedAbis" to Build.SUPPORTED_ABIS.joinToString(", ")
+        )
+    }
+
+    fun formatDeviceInfoSummary(): String {
+        val info = readDeviceInfo()
+        return buildString {
+            appendLine("ডিভাইস: ${info["manufacturer"]} ${info["model"]}")
+            appendLine("অ্যান্ড্রয়েড: ${info["androidVersion"]} (API ${info["sdkInt"]})")
+            appendLine("র‍্যাম: ${info["availableRamMb"]} MB খালি / মোট ${info["totalRamMb"]} MB")
+            val bat = info["batteryPercent"] as Int
+            if (bat >= 0) appendLine("ব্যাটারি: $bat%")
+            append("ইন্টারনেট: ${if (info["internetConnected"] == true) "সংযুক্ত আছে" else "অফলাইন"}")
+        }
+    }
+
+    fun isInternetConnected(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    fun tryOfflineCommand(input: String, @Suppress("UNUSED_PARAMETER") isBengali: Boolean = true): AyraTurnPlan? {
+        val lower = input.lowercase().trim()
+        val ytSearchQuery = extractYouTubeSearchQuery(input)
+        if (ytSearchQuery != null) {
+            val reply = if (ytSearchQuery.isBlank()) {
+                "ঠিক আছে, ইউটিউব খুলছি।"
+            } else {
+                "ঠিক আছে, ইউটিউবে \"$ytSearchQuery\" সার্চ করছি।"
+            }
+            return AyraTurnPlan(
+                intent = AyraIntentType.OPEN_YOUTUBE,
+                replyText = reply,
+                responseLanguage = "bn",
+                urlOrQuery = ytSearchQuery
+            )
+        }
+
+        return when {
+            ("সম্পূর্ণ বন্ধ" in lower || "নিজেকে বন্ধ" in lower || "অফ হয়ে যাও" in lower || "তুমি এখন অফ" in lower ||
+                "shut down" in lower || "shutdown" in lower || "goodnight ayra" in lower || "ভালো থেকো" in lower && "অফ" in lower) ->
+                AyraTurnPlan(AyraIntentType.FULL_SHUTDOWN, "", "bn")
+            ("চুপ থাকো" in lower || "এখন চুপ" in lower || "নীরব হও" in lower || "silent mode" in lower || "mute mode" in lower) ->
+                AyraTurnPlan(AyraIntentType.SILENT_MODE, "ঠিক আছে, এখন নীরব মোডে যাচ্ছি। প্রয়োজন হলে সরাসরি ডাকবে।", "bn", screenTargetText = "on")
+            ("নীরব মোড বন্ধ" in lower || "কথা বলো আবার" in lower || "unmute" in lower) ->
+                AyraTurnPlan(AyraIntentType.SILENT_MODE, "নীরব মোড বন্ধ করে ফিরে এসেছি।", "bn", screenTargetText = "off")
+            ("ঘুমিয়ে যাও" in lower || "স্লিপ মোড" in lower || "sleep mode" in lower || "pause ayra" in lower || "বিশ্রাম নাও" in lower) ->
+                AyraTurnPlan(AyraIntentType.SLEEP_MODE, "ঠিক আছে, আমি এখন স্লিপ মোডে যাচ্ছি। প্রয়োজন হলে Hey AYRA বলো।", "bn")
+            ("কাজ বন্ধ" in lower || "অটো স্ক্রল বন্ধ" in lower || "স্ক্রল বন্ধ" in lower || "stop task" in lower || "stop scrolling" in lower) ->
+                AyraTurnPlan(AyraIntentType.STOP_TASK, "চলমান অটোমেশন কাজ বন্ধ করছি।", "bn")
+            ("tiktok" in lower || "টিকটক" in lower) &&
+                ("ভিডিও" in lower || "স্ক্রল" in lower || "scroll" in lower || "পরের" in lower || "next" in lower) ->
+                AyraTurnPlan(AyraIntentType.TIKTOK_AUTO_SCROLL, "ঠিক আছে, টিকটক খুলে অটো স্ক্রল চালু করছি।", "bn", urlOrQuery = input)
+            ("tiktok" in lower || "টিকটক" in lower) &&
+                ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower || "চালু" in lower) ->
+                AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, টিকটক খুলছি।", "bn", targetAppOrContact = "TikTok")
+            ("আবহাওয়া" in lower || "weather" in lower || "তাপমাত্রা" in lower || "বৃষ্টি হবে" in lower) ->
+                AyraTurnPlan(AyraIntentType.WEATHER_INFO, "আবহাওয়ার লাইভ তথ্য দেখছি।", "bn", urlOrQuery = input)
+            ("কয়টা বাজে" in lower || "এখন কয়টা" in lower || "সময় কত" in lower || "what time" in lower || "আজকের তারিখ" in lower || "today's date" in lower) ->
+                AyraTurnPlan(AyraIntentType.CURRENT_TIME, "এখনকার সময় দেখছি।", "bn")
+            ("আজকের খবর" in lower || "সর্বশেষ খবর" in lower || "latest news" in lower || "সংবাদ" in lower) ->
+                AyraTurnPlan(AyraIntentType.NEWS_INFO, "খবর খুঁজে দেখছি।", "bn", urlOrQuery = input)
+            ("কল রিসিভ" in lower || "ফোন ধরো" in lower || "কল ধরো" in lower || "answer call" in lower || "pick up call" in lower) ->
+                AyraTurnPlan(AyraIntentType.ANSWER_CALL, "ফোন কল রিসিভ করার চেষ্টা করছি।", "bn")
+            ("সব setting" in lower || "সব সেটিং" in lower || "wake word" in lower || "অ্যাম্বিয়েন্ট" in lower ||
+                "proactive" in lower || "প্রোঅ্যাক্টিভ" in lower || "লো-এন্ড" in lower || "grok" in lower || "gemini" in lower) &&
+                ("দেখাও" in lower || "চালু" in lower || "বন্ধ" in lower || "অন" in lower || "অফ" in lower || "করো" in lower || "set" in lower) ->
+                AyraTurnPlan(AyraIntentType.SELF_SETTING_CONTROL, "সেটিংস সমন্বয় করছি।", "bn", screenTargetText = input)
+            ("facebook" in lower || "ফেসবুক" in lower) &&
+                ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower || "চালু" in lower) ->
+                AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, ফেসবুক খুলছি।", "bn", targetAppOrContact = "Facebook")
+            ("whatsapp" in lower || "হোয়াটসঅ্যাপ" in lower || "হোয়াটসঅ্যাপ" in lower) &&
+                ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower) &&
+                "message" !in lower && "মেসেজ" !in lower && "লিখে" !in lower && "call" !in lower && "কল" !in lower ->
+                AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, হোয়াটসঅ্যাপ খুলছি।", "bn", targetAppOrContact = "WhatsApp")
+            "chrome" in lower || "ক্রোম" in lower ||
+                (("browser" in lower || "ব্রাউজার" in lower) && ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower)) ->
+                AyraTurnPlan(AyraIntentType.OPEN_BROWSER, "ঠিক আছে, ব্রাউজার খুলছি।", "bn")
+            ("settings" in lower || "সেটিং" in lower) && ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower) ->
+                AyraTurnPlan(AyraIntentType.OPEN_SETTINGS, "অ্যান্ড্রয়েড সেটিংস খুলছি।", "bn")
+            ("camera" in lower || "ক্যামেরা" in lower) && ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower) ->
+                AyraTurnPlan(AyraIntentType.OPEN_CAMERA, "ক্যামেরা খুলছি।", "bn")
+            ("স্ক্রিন ক্যাপচার" in lower || "screen capture" in lower || "ক্যাপচার" in lower) &&
+                ("বন্ধ" in lower || "থামা" in lower || "stop" in lower) ->
+                AyraTurnPlan(AyraIntentType.STOP_SCREEN_CAPTURE, "স্ক্রিন ক্যাপচার বন্ধ করছি।", "bn")
+            ("পড়া বন্ধ" in lower || "স্ক্রিন পড়া বন্ধ" in lower || "পড়া থামা" in lower || "বলা থামা" in lower ||
+                "stop reading" in lower || "stop speaking" in lower) ->
+                AyraTurnPlan(AyraIntentType.STOP_READING, "স্ক্রিন পড়া বন্ধ করছি।", "bn")
+            "স্ক্রিনে কী" in lower || "স্ক্রিন পড়" in lower || "স্ক্রিনটা পড়" in lower || "এই পেজটা" in lower ||
+                "এই পেজে" in lower || "কী কী বাটন" in lower || "বাটন আছে" in lower || "কোনো error" in lower ||
+                "কোন error" in lower || "কোনো এরর" in lower || "নিচে স্ক্রল করে" in lower || "নিচে আর কী" in lower ||
+                "স্ক্রিনে আর কী" in lower || "read screen" in lower || "what is on screen" in lower ||
+                "what's on screen" in lower || "explain this screen" in lower || "list buttons" in lower ->
+                AyraTurnPlan(AyraIntentType.READ_SCREEN, "বর্তমান স্ক্রিন পড়ে দেখছি।", "bn", screenTargetText = input)
+            "battery" in lower || "ram" in lower || "device info" in lower || "phone info" in lower || "ব্যাটারি" in lower || "র‍্যাম" in lower || "ফোনের তথ্য" in lower ->
+                AyraTurnPlan(AyraIntentType.DEVICE_INFO, "ডিভাইসের তথ্য দেখছি।", "bn")
+            "internet" in lower || "wifi" in lower || "online" in lower || "network" in lower || "ইন্টারনেট" in lower || "নেটওয়ার্ক" in lower ->
+                AyraTurnPlan(AyraIntentType.CHECK_CONNECTIVITY, "ইন্টারনেট সংযোগ পরীক্ষা করছি।", "bn")
+            lower.startsWith("call ") -> {
+                val target = input.trim().substringAfter(" ").trim()
+                AyraTurnPlan(
+                    AyraIntentType.CALL_CONTACT,
+                    "$target-কে কল করার জন্য কন্টাক্ট খুঁজছি।",
+                    "bn",
+                    targetAppOrContact = target
+                )
+            }
+            lower.startsWith("open ") || lower.startsWith("launch ") -> {
+                val target = input.trim().substringAfter(" ").trim()
+                AyraTurnPlan(
+                    AyraIntentType.OPEN_APP,
+                    "$target অ্যাপটি খুঁজছি।",
+                    "bn",
+                    targetAppOrContact = target
+                )
+            }
+            else -> null
+        }
+    }
+
+    companion object {
+        fun extractYouTubeSearchQuery(rawInput: String): String? {
+            val lower = rawInput.lowercase().trim()
+            if ("youtube" !in lower && "ইউটিউব" !in lower) return null
+
+            val wantsSearch = "search" in lower || "সার্চ" in lower || "খোঁজ" in lower || "খুজ" in lower || "লিখে" in lower || "play" in lower
+            val wantsOpen = "open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower || "চালু" in lower || "chalao" in lower
+            if (!wantsSearch && !wantsOpen) return null
+            if (!wantsSearch) return ""
+
+            // Cleanly extract query after keywords
+            val searchPatterns = listOf(
+                Regex("(?i).*?(?:search\\s+for|search)\\s+(.+)"),
+                Regex("(?i).*?(?:এবং|করে|করো|করুন|খোলো|খুলে|ওপেন\\s*কর(?:ো|ুন)?|open)[\\s,।]+(.+?)\\s+(?:লিখে\\s+)?(?:সার্চ|search|খোঁজ).*"),
+                Regex("(?i).*?(?:youtube|ইউটিউব(?:ে|এ)?)[\\s,।]+(.+?)\\s+(?:লিখে\\s+)?(?:সার্চ|search).*"),
+                Regex("(?i).*?(?:সার্চ\\s*কর(?:ো|ুন)?|search)\\s+(.+)")
+            )
+            for (pattern in searchPatterns) {
+                val m = pattern.find(rawInput.trim())
+                if (m != null) {
+                    val candidate = m.groupValues[1]
+                        .replace(Regex("(?i)\\b(please|karo|koro|korun|করো|করুন|লিখে|দাও)\\b"), "")
+                        .trim(' ', '.', ',', '।', '"', '\'')
+                    if (candidate.isNotBlank() && candidate.lowercase() !in setOf("youtube", "ইউটিউব")) {
+                        return candidate
+                    }
+                }
+            }
+            return ""
+        }
+
+        internal fun normalizeDigitsTail(phone: String): String {
+            val digits = phone.filter { it.isDigit() }
+            return if (digits.length > 10) digits.takeLast(10) else digits
+        }
+
+        internal fun disambiguateContacts(query: String, matches: List<ContactMatch>): ContactResolutionResult {
+            if (matches.isEmpty()) return ContactResolutionResult.Empty
+            if (matches.size == 1) return ContactResolutionResult.Resolved(matches.first())
+
+            val exactNameMatches = matches.filter {
+                it.displayName.equals(query.trim(), ignoreCase = true)
+            }
+            if (exactNameMatches.size == 1) {
+                return ContactResolutionResult.Resolved(exactNameMatches.first())
+            }
+            return ContactResolutionResult.Ambiguous(matches)
+        }
+
+        private fun extractExplicitPhone(contactOrNumber: String, explicitNumber: String, minDigits: Int = 3): String {
+            val cleanedExplicit = explicitNumber.trim()
+            if (cleanedExplicit.any { it.isDigit() } && cleanedExplicit.count { it.isDigit() } >= minDigits) {
+                return cleanedExplicit
+            }
+            val cleanedContact = contactOrNumber.trim()
+            if (cleanedContact.any { it.isDigit() } &&
+                cleanedContact.count { it.isDigit() } >= minDigits &&
+                cleanedContact.none { it.isLetter() }
+            ) {
+                return cleanedContact
+            }
+            return ""
+        }
+    }
+}

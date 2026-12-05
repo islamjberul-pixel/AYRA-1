@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">AYRA AI</string>
+    <string name="accessibility_service_label">AYRA AI অ্যাক্সেসিবিলিটি</string>
+    <string name="accessibility_service_description">AYRA AI-কে আপনার অনুরোধে হোয়াটসঅ্যাপ অটোমেশন ও স্ক্রিনের লেখা বুঝতে সাহায্য করে। পাসওয়ার্ড বা গোপন স্ক্রিন পড়া হয় না।</string>
+    <string name="notification_listener_label">AYRA AI নোটিফিকেশন পাঠক</string>
+    <string name="orb_notification_channel_name">AYRA AI অ্যাসিস্ট্যান্ট সেবা</string>
+    <string name="orb_notification_channel_desc">নোটিফিকেশন থেকে সরাসরি কথা বলুন বাটন ও সক্রিয় সেশনে ভাসমান AYRA অর্ভ দেখায়।</string>
+    <string name="reminder_notification_channel_name">AYRA AI রিমাইন্ডার</string>
+    <string name="reminder_notification_channel_desc">AYRA AI-তে সেট করা রিমাইন্ডার অ্যালার্ট।</string>
+    <string name="orb_notification_title">AYRA AI</string>
+    <string name="orb_notification_text">AYRA AI — কথা বলতে ট্যাপ করুন</string>
+    <string name="orb_tap_to_talk_action">কথা বলুন</string>
+    <string name="orb_pause_action">বিরতি দিন</string>
+    <string name="orb_stop_reading_action">পড়া থামান</string>
+    <string name="orb_stop_action">বন্ধ করুন</string>
+    <string name="screen_capture_channel_name">AYRA স্ক্রিন পড়া</string>
+    <string name="screen_capture_channel_desc">আপনার অনুমতিতে অন-ডিভাইস স্ক্রিন ও OCR পড়া সচল থাকলে নোটিফিকেশন দেখায়।</string>
+    <string name="screen_capture_notif_title">AYRA AI</string>
+    <string name="screen_capture_notif_text">স্ক্রিন পড়া সক্রিয় আছে</string>
+    <string name="screen_capture_stop_action">বন্ধ করুন</string>
+    <string name="shortcut_talk_short">কথা বলুন</string>
+    <string name="shortcut_talk_long">AYRA AI-এর সাথে কথা বলুন</string>
+    <string name="orb_mode_silent">নীরব মোড</string>
+    <string name="orb_mode_sleeping">স্লিপ মোড</string>
+    <string name="orb_mode_shutdown">সম্পূর্ণ বন্ধ</string>
+    <string name="orb_mode_wake_word">Hey AYRA প্রস্তুত</string>
+    <string name="orb_mode_ambient">চারপাশের শব্দ শুনছে</string>
+</resources>

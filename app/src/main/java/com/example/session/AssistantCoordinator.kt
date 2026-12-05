@@ -1,0 +1,2315 @@
+package com.example.session
+
+import android.Manifest
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import com.example.accessibility.ScreenActionResult
+import com.example.accessibility.ScreenEngine
+import com.example.accessibility.ScreenReadResult
+import com.example.action.ActionEngine
+import com.example.action.ActionOutcome
+import com.example.action.CallControlCapabilities
+import com.example.action.CallControlManager
+import com.example.action.ContactMatch
+import com.example.action.IncomingCallActionResult
+import com.example.action.PendingSensitiveAction
+import com.example.ai.AIEngine
+import com.example.ai.AiProviderDiagnostics
+import com.example.ai.AiTurnOutcome
+import com.example.ai.AyraIdentityHelper
+import com.example.ai.AyraIntentType
+import com.example.ai.AyraTurnPlan
+import com.example.ai.IdentityResolution
+import com.example.ai.LiveInfoService
+import com.example.ai.LiveNewsResult
+import com.example.ai.LiveWeatherResult
+import com.example.ai.WebSearchResult
+import com.example.ai.WebSearchService
+import com.example.data.firebase.BackendStatus
+import com.example.data.firebase.FirebaseManager
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.MemoryEntity
+import com.example.data.local.NoteEntity
+import com.example.data.local.ReminderEntity
+import com.example.data.repository.AiProviderType
+import com.example.data.repository.AyraModelOption
+import com.example.data.repository.AyraSettings
+import com.example.data.repository.ConversationRepository
+import com.example.data.repository.LanguagePreference
+import com.example.data.repository.LowEndModeOption
+import com.example.data.repository.MemoryEngine
+import com.example.data.repository.ResponseStyle
+import com.example.data.repository.SettingsRepository
+import com.example.location.LocationFetchResult
+import com.example.location.LocationHelper
+import com.example.notification.NotificationBridge
+import com.example.notification.NotificationReadResult
+import com.example.overlay.FloatingOrbService
+import com.example.permissions.PermissionItemState
+import com.example.permissions.PermissionKind
+import com.example.permissions.PermissionManager
+import com.example.reminder.ReminderManager
+import com.example.screen.MissingScreenPermission
+import com.example.screen.ScreenCaptureManager
+import com.example.screen.ScreenUnderstandingEngine
+import com.example.screen.ScreenUnderstandingOutcome
+import com.example.voice.AmbientWakeAudioEngine
+import com.example.voice.AmbientWakeState
+import com.example.voice.CartesiaStatus
+import com.example.voice.CartesiaVoiceInfo
+import com.example.voice.DetectedLanguage
+import com.example.voice.NativeFemaleTtsStatus
+import com.example.voice.VoiceCloneClipState
+import com.example.voice.VoiceEngine
+import com.example.voice.VoiceOption
+import com.example.voice.VoiceUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val TAG = "AssistantCoordinator"
+
+const val SPECIAL_PERMISSION_ACCESSIBILITY = "AYRA_ACCESSIBILITY_PERMISSION"
+const val SPECIAL_PERMISSION_MEDIA_PROJECTION = "AYRA_MEDIA_PROJECTION_PERMISSION"
+
+sealed interface VoiceCloneUiState {
+    data object Idle : VoiceCloneUiState
+    data class Processing(val message: String) : VoiceCloneUiState
+    data class Ready(
+        val voice: CartesiaVoiceInfo,
+        val fromCloning: Boolean,
+        val statusText: String
+    ) : VoiceCloneUiState
+    data class Error(val message: String) : VoiceCloneUiState
+}
+
+data class PendingAttachment(
+    val uri: Uri,
+    val displayName: String,
+    val isImage: Boolean,
+    val textSnippet: String? = null
+)
+
+data class MissingPermissionPrompt(
+    val permission: String,
+    val reason: String
+)
+
+class AssistantCoordinator(
+    private val appContext: Context,
+    val settingsRepo: SettingsRepository,
+    val firebaseManager: FirebaseManager,
+    val memoryEngine: MemoryEngine,
+    val conversationRepo: ConversationRepository,
+    val actionEngine: ActionEngine,
+    val aiEngine: AIEngine,
+    val screenUnderstandingEngine: ScreenUnderstandingEngine,
+    val webSearchService: WebSearchService,
+    val liveInfoService: LiveInfoService,
+    val callControlManager: CallControlManager,
+    val ambientWakeAudioEngine: AmbientWakeAudioEngine,
+    val unifiedSettingsController: UnifiedSettingsController,
+    val voiceEngine: VoiceEngine,
+    val reminderManager: ReminderManager,
+    val permissionManager: PermissionManager,
+    val locationHelper: LocationHelper,
+    val sessionState: AssistantSessionStateHolder
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _pageLimit = MutableStateFlow(30)
+
+    @kotlinx.coroutines.ExperimentalCoroutinesApi
+    val messages: StateFlow<List<ChatMessageEntity>> = _pageLimit
+        .flatMapLatest { limit -> conversationRepo.observeMessages(limit) }
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val totalMessageCount: StateFlow<Int> = conversationRepo.observeTotalCount()
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val memories: StateFlow<List<MemoryEntity>> = memoryEngine.allMemories
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val notes: StateFlow<List<NoteEntity>> = memoryEngine.allNotes
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val reminders: StateFlow<List<ReminderEntity>> = memoryEngine.allReminders
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<AyraSettings> = settingsRepo.settingsFlow
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), AyraSettings())
+
+    val backendStatus: StateFlow<BackendStatus> = firebaseManager.status
+    val voiceState: StateFlow<VoiceUiState> = voiceEngine.state
+    val availableVoices: StateFlow<List<VoiceOption>> = voiceEngine.availableVoices
+    val cartesiaStatus: StateFlow<CartesiaStatus> = voiceEngine.cartesiaStatus
+    val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = voiceEngine.cartesiaFemaleVoices
+    val voiceCloneClipState: StateFlow<VoiceCloneClipState> = voiceEngine.voiceCloneClipState
+    val nativeFemaleStatus: StateFlow<NativeFemaleTtsStatus> = voiceEngine.nativeFemaleStatus
+    val isScreenCaptureActive: StateFlow<Boolean> = ScreenCaptureManager.isCaptureActive
+    val screenCaptureStatusText: StateFlow<String> = ScreenCaptureManager.statusMessage
+    val sessionSnapshot: StateFlow<AssistantSessionSnapshot> = sessionState.snapshot
+    val aiDiagnostics: StateFlow<AiProviderDiagnostics> = aiEngine.diagnostics
+    val ambientWakeState: StateFlow<AmbientWakeState> = ambientWakeAudioEngine.state
+
+    private val _callCapabilities = MutableStateFlow(callControlManager.probeCapabilities())
+    val callCapabilities: StateFlow<CallControlCapabilities> = _callCapabilities.asStateFlow()
+
+    private val _voiceCloneUiState = MutableStateFlow<VoiceCloneUiState>(VoiceCloneUiState.Idle)
+    val voiceCloneUiState: StateFlow<VoiceCloneUiState> = _voiceCloneUiState.asStateFlow()
+
+    private val _isThinking = MutableStateFlow(false)
+    val isThinking: StateFlow<Boolean> = _isThinking.asStateFlow()
+
+    private val _streamingText = MutableStateFlow<String?>(null)
+    val streamingText: StateFlow<String?> = _streamingText.asStateFlow()
+
+    private val _pendingConfirmation = MutableStateFlow<PendingSensitiveAction?>(null)
+    val pendingConfirmation: StateFlow<PendingSensitiveAction?> = _pendingConfirmation.asStateFlow()
+
+    private val _pendingDisambiguation = MutableStateFlow<ActionOutcome.NeedsDisambiguation?>(null)
+    val pendingDisambiguation: StateFlow<ActionOutcome.NeedsDisambiguation?> = _pendingDisambiguation.asStateFlow()
+
+    private val _missingPermissionPrompt = MutableStateFlow<MissingPermissionPrompt?>(null)
+    val missingPermissionPrompt: StateFlow<MissingPermissionPrompt?> = _missingPermissionPrompt.asStateFlow()
+
+    private val _lastBrowserSearchUrl = MutableStateFlow<String?>(null)
+    val lastBrowserSearchUrl: StateFlow<String?> = _lastBrowserSearchUrl.asStateFlow()
+
+    private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
+    val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
+
+    private val _permissionItems = MutableStateFlow<List<PermissionItemState>>(emptyList())
+    val permissionItems: StateFlow<List<PermissionItemState>> = _permissionItems.asStateFlow()
+
+    private val _toastBanner = MutableStateFlow<String?>(null)
+    val toastBanner: StateFlow<String?> = _toastBanner.asStateFlow()
+
+    private var initialized = false
+    private var pendingGreetingRetry = false
+    private var activeAutomationJob: Job? = null
+    private var proactiveIdleJob: Job? = null
+    private var lastProactiveOfferedPkg: String = ""
+    private var lastProactiveOfferAtMs: Long = 0L
+    private var lastNotifDedupeKey: String = ""
+    private var lastUserInteractionAtMs: Long = System.currentTimeMillis()
+    private val emptyScreenTracker = ScreenUnderstandingEngine.EmptyScreenAwarenessTracker()
+
+    fun initializeOnce() {
+        if (initialized) return
+        initialized = true
+        voiceEngine.initializeTtsIfNeeded()
+        refreshPermissions()
+
+        scope.launch {
+            val initialSettings = settingsRepo.settingsFlow.first()
+            ScreenEngine.setUserAssistanceEnabled(initialSettings.screenAssistanceEnabled)
+            NotificationBridge.setUserAccessEnabled(initialSettings.notificationAccessEnabled)
+            firebaseManager.refreshLocalModeStatus(
+                cloudSyncEnabled = initialSettings.cloudSyncEnabled,
+                customDbUrl = initialSettings.realtimeDbUrl
+            )
+            if (initialSettings.cloudSyncEnabled) {
+                reconnectBackend(initialSettings.realtimeDbUrl)
+            }
+            if (initialSettings.silentModeEnabled) {
+                sessionState.setSilent()
+            }
+            // Verify Cartesia connection and pick Female default voice in background
+            voiceEngine.verifyCartesiaConnection(initialSettings.cartesiaDefaultVoiceId) { selected ->
+                scope.launch {
+                    settingsRepo.setCartesiaDefaultVoice(selected.voiceId, selected.name)
+                }
+            }
+        }
+
+        // Observe settings & diagnostics to keep operational flags and ambient/wake monitoring in sync
+        scope.launch {
+            combine(settings, aiDiagnostics) { st, diag -> st to diag }
+                .collect { (st, diag) ->
+                    val activePhase = sessionState.snapshot.value.phase
+                    val inShutdown = activePhase == AssistantPhase.SHUTDOWN || sessionState.snapshot.value.shutdownComplete
+                    sessionState.updateOperationalFlags(
+                        isSilentMode = st.silentModeEnabled,
+                        isProactiveWatching = st.proactiveScreenAwarenessEnabled && !st.silentModeEnabled && !inShutdown,
+                        activeProviderLabel = diag.lastUsedProvider.label
+                    )
+                    if (!inShutdown) {
+                        syncAmbientAndWakeWordMonitor(st)
+                    }
+                }
+        }
+
+        // Proactive opt-in idle screen awareness (checks 10s after screen state transition or idle absence)
+        scope.launch {
+            ScreenEngine.screenChangeEvents.collect { signal ->
+                scheduleIdleScreenCheck(signal.packageName)
+            }
+        }
+
+        // Proactive opt-in non-sensitive incoming notification reader/offer
+        scope.launch {
+            NotificationBridge.incomingNotifications.collect { notif ->
+                val curSettings = settings.value
+                val curSnap = sessionState.snapshot.value
+                if (!curSettings.proactiveScreenAwarenessEnabled || curSettings.silentModeEnabled ||
+                    curSnap.phase in setOf(
+                        AssistantPhase.LISTENING,
+                        AssistantPhase.SPEAKING,
+                        AssistantPhase.EXECUTING,
+                        AssistantPhase.SLEEPING,
+                        AssistantPhase.SHUTDOWN
+                    )
+                ) {
+                    return@collect
+                }
+                val key = "${notif.packageName}|${notif.title}|${notif.postTime / 5000}"
+                if (key == lastNotifDedupeKey) return@collect
+                lastNotifDedupeKey = key
+
+                val msg = "${notif.appLabel} থেকে ${notif.title}-এর নতুন নোটিফিকেশন এসেছে: ${notif.text.take(90)}। উত্তর দেব কি?"
+                saveAndSpeakAssistantReply(
+                    reply = msg,
+                    languageTag = "bn",
+                    actionSummary = "নতুন নোটিফিকেশন",
+                    proactive = true
+                )
+            }
+        }
+
+        // Refresh permission list whenever MediaProjection session starts/stops
+        scope.launch {
+            ScreenCaptureManager.isCaptureActive.collect { active ->
+                refreshPermissions()
+                if (active && settings.value.proactiveScreenAwarenessEnabled) {
+                    scheduleIdleScreenCheck(ScreenEngine.currentForegroundPackage().orEmpty())
+                }
+            }
+        }
+
+        // Retry deferred greeting once voice engine or Cartesia becomes ready
+        scope.launch {
+            combine(voiceEngine.ttsReady, voiceEngine.cartesiaStatus) { ttsOk, cStatus ->
+                ttsOk || cStatus is CartesiaStatus.Connected
+            }.collect { anyVoiceReady ->
+                if (anyVoiceReady && pendingGreetingRetry) {
+                    val snap = sessionState.snapshot.value
+                    if (snap.isSessionActive && !snap.hasGreetedInSession && !snap.shutdownComplete) {
+                        pendingGreetingRetry = false
+                        greetIfNewSession()
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshPermissions() {
+        _permissionItems.value = permissionManager.collectAllStatuses()
+        _callCapabilities.value = callControlManager.probeCapabilities()
+        if (permissionManager.isAccessibilityEnabled() && !ScreenEngine.isUserAssistanceEnabled.value) {
+            setScreenAssistanceEnabled(true)
+        }
+        if (permissionManager.isNotificationListenerEnabled() && !NotificationBridge.isUserAccessEnabled.value) {
+            setNotificationAccessEnabled(true)
+        }
+        syncAmbientAndWakeWordMonitor(settings.value)
+    }
+
+    private fun syncAmbientAndWakeWordMonitor(st: AyraSettings) {
+        val snap = sessionState.snapshot.value
+        val inShutdown = snap.phase == AssistantPhase.SHUTDOWN || snap.shutdownComplete
+        val inSleep = snap.phase == AssistantPhase.SLEEPING
+
+        val wantAmbient = st.ambientListeningEnabled && !st.silentModeEnabled && !inShutdown && !inSleep
+        val wantWake = st.heyAyraWakeWordEnabled && !inShutdown
+
+        if ((!wantAmbient && !wantWake) || !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+            ambientWakeAudioEngine.stopMonitoring()
+            sessionState.updateOperationalFlags(
+                isAmbientListening = false,
+                isWakeWordActive = false
+            )
+            return
+        }
+
+        val started = ambientWakeAudioEngine.startMonitoring(
+            ambientMode = wantAmbient,
+            wakeWordMode = wantWake,
+            isSpeakingOrBusy = {
+                val cur = sessionState.snapshot.value
+                cur.phase == AssistantPhase.SPEAKING ||
+                    cur.phase == AssistantPhase.LISTENING ||
+                    cur.phase == AssistantPhase.THINKING ||
+                    _isThinking.value
+            },
+            onSpeechOnsetDetected = {
+                scope.launch {
+                    handleAmbientOrWakeSpeechOnset()
+                }
+            }
+        )
+        sessionState.updateOperationalFlags(
+            isAmbientListening = started && wantAmbient,
+            isWakeWordActive = started && wantWake
+        )
+    }
+
+    private fun handleAmbientOrWakeSpeechOnset() {
+        val cur = sessionState.snapshot.value
+        val st = settings.value
+        if (cur.shutdownComplete || cur.phase == AssistantPhase.SHUTDOWN || _isThinking.value) return
+        if (cur.phase == AssistantPhase.SPEAKING || cur.phase == AssistantPhase.LISTENING) return
+        if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) return
+
+        voiceEngine.startListening(preferredLocaleTag = "bn-BD") { recognizedText, _ ->
+            val clean = recognizedText.trim()
+            if (clean.isBlank()) return@startListening
+            val snapshotNow = sessionState.snapshot.value
+            if (snapshotNow.phase == AssistantPhase.SLEEPING || (!st.ambientListeningEnabled && st.heyAyraWakeWordEnabled)) {
+                if (AmbientWakeAudioEngine.isHeyAyraWakePhrase(clean)) {
+                    val remainder = AmbientWakeAudioEngine.stripWakePhrasePrefix(clean)
+                    wakeUpFromSleepOrShutdown()
+                    if (remainder.isNotBlank()) {
+                        sendMessage(remainder)
+                    } else {
+                        scope.launch {
+                            saveAndSpeakAssistantReply(
+                                "জি শাহী! বলো, তোমার জন্য কী করতে পারি?",
+                                "bn",
+                                actionSummary = "Hey AYRA সক্রিয়"
+                            )
+                        }
+                    }
+                } else if (snapshotNow.phase == AssistantPhase.SLEEPING) {
+                    sessionState.setSleeping()
+                }
+            } else {
+                sendMessage(clean)
+            }
+        }
+    }
+
+    fun loadMoreMessages() {
+        _pageLimit.value += 30
+    }
+
+    fun dismissToastBanner() {
+        _toastBanner.value = null
+    }
+
+    fun postBanner(message: String) {
+        _toastBanner.value = message
+    }
+
+    fun dismissBrowserUrlOffer() {
+        _lastBrowserSearchUrl.value = null
+    }
+
+    fun clearMissingPermissionPrompt() {
+        _missingPermissionPrompt.value = null
+    }
+
+    fun endAssistantSession() {
+        pendingGreetingRetry = false
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        _isThinking.value = false
+        _streamingText.value = null
+        sessionState.endSession()
+    }
+
+    fun completeOnboardingWithName(name: String) {
+        scope.launch {
+            val cleanName = name.trim()
+            settingsRepo.completeOnboarding(cleanName)
+            if (cleanName.isNotBlank()) {
+                memoryEngine.saveMemory("ব্যবহারকারীর নাম: $cleanName", "user_name")
+            }
+            val updated = settingsRepo.settingsFlow.first()
+            sessionState.endSession()
+            sessionState.startSession()
+            triggerGreetingInternal(updated, onComplete = null)
+        }
+    }
+
+    fun greetIfNewSession() {
+        scope.launch {
+            val currentSettings = settingsRepo.settingsFlow.first()
+            if (!currentSettings.onboardingCompleted) return@launch
+
+            val snap = sessionState.snapshot.value
+            // Do not interrupt active listening, speaking, or thinking; never duplicate in same session
+            if (snap.hasGreetedInSession ||
+                snap.phase == AssistantPhase.LISTENING ||
+                snap.phase == AssistantPhase.SPEAKING ||
+                snap.phase == AssistantPhase.THINKING
+            ) {
+                return@launch
+            }
+
+            sessionState.startSession()
+            if (!currentSettings.greetingEnabled) return@launch
+
+            val voiceReady = voiceEngine.ttsReady.value ||
+                voiceEngine.cartesiaStatus.value is CartesiaStatus.Connected ||
+                voiceEngine.cartesiaClient.isConfigured()
+            if (!voiceReady) {
+                pendingGreetingRetry = true
+                return@launch
+            }
+            triggerGreetingInternal(currentSettings, onComplete = null)
+        }
+    }
+
+    private fun triggerGreetingInternal(currentSettings: AyraSettings, onComplete: (() -> Unit)?) {
+        if (sessionState.snapshot.value.hasGreetedInSession) {
+            onComplete?.invoke()
+            return
+        }
+        sessionState.markGreeted()
+        pendingGreetingRetry = false
+        val greeting = SettingsRepository.buildPersonalizedGreeting(currentSettings)
+        scope.launch {
+            conversationRepo.addMessage(
+                ChatMessageEntity(
+                    role = "assistant",
+                    text = greeting,
+                    languageTag = "bn",
+                    actionSummary = "সেশন শুরু"
+                )
+            )
+        }
+        if (currentSettings.autoSpeakResponses) {
+            speakWithSettings(greeting, currentSettings, onComplete = onComplete)
+        } else {
+            onComplete?.invoke()
+        }
+    }
+
+    fun startVoiceSession(greetIfFirstTurn: Boolean = true) {
+        lastUserInteractionAtMs = System.currentTimeMillis()
+        val currentSettings = settings.value
+        if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+            sessionState.startSession()
+            val reason = "ভয়েস কমান্ড শুনতে মাইক্রোফোনের অনুমতি প্রয়োজন।"
+            _missingPermissionPrompt.value = MissingPermissionPrompt(
+                permission = Manifest.permission.RECORD_AUDIO,
+                reason = reason
+            )
+            sessionState.setError(reason)
+            return
+        }
+
+        val isNew = sessionState.startSession()
+        val snap = sessionState.snapshot.value
+
+        val shouldGreet = greetIfFirstTurn &&
+            currentSettings.onboardingCompleted &&
+            currentSettings.greetingEnabled &&
+            !snap.hasGreetedInSession &&
+            (isNew || snap.phase == AssistantPhase.IDLE)
+
+        if (shouldGreet && currentSettings.autoSpeakResponses &&
+            (voiceEngine.ttsReady.value || voiceEngine.cartesiaClient.isConfigured())
+        ) {
+            triggerGreetingInternal(currentSettings) {
+                voiceEngine.startListening(preferredLocaleTag = "bn-BD") { recognizedText, _ ->
+                    sendMessage(recognizedText)
+                }
+            }
+            return
+        }
+
+        voiceEngine.startListening(preferredLocaleTag = "bn-BD") { recognizedText, _ ->
+            sendMessage(recognizedText)
+        }
+    }
+
+    fun stopVoiceInput() {
+        voiceEngine.stopListening()
+    }
+
+    fun interruptSpeaking() {
+        voiceEngine.stopSpeaking()
+    }
+
+    fun pauseVoiceSession() {
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        sessionState.setIdle(keepSessionActive = true)
+    }
+
+    fun verifyCartesiaConnection() {
+        scope.launch {
+            val res = voiceEngine.verifyCartesiaConnection(settings.value.cartesiaDefaultVoiceId) { selected ->
+                scope.launch {
+                    settingsRepo.setCartesiaDefaultVoice(selected.voiceId, selected.name)
+                }
+            }
+            res.onSuccess { chosen ->
+                _toastBanner.value = "Cartesia ফিমেল ভয়েস যুক্ত হয়েছে: ${chosen.name}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Cartesia সংযোগ পরীক্ষা ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun previewFemaleVoice() {
+        val sample = "হ্যালো, আমি AYRA। বাংলায় তোমার ব্যক্তিগত ভয়েস অ্যাসিস্ট্যান্ট।"
+        sessionState.startSession()
+        speakWithSettings(sample, settings.value, allowRepeat = true)
+    }
+
+    fun previewSpecificCartesiaVoice(voiceId: String, isCustom: Boolean = true) {
+        val cleanId = voiceId.trim()
+        if (cleanId.isBlank()) return
+        val sample = "হ্যালো, এটি আমার বাংলা কণ্ঠের একটি নমুনা। আমি AYRA AI।"
+        sessionState.startSession()
+        voiceEngine.speak(
+            text = sample,
+            languageTag = "bn",
+            preferredVoiceName = settings.value.preferredVoiceName,
+            preferredCartesiaVoiceId = cleanId,
+            isCustomVoiceActive = isCustom,
+            speechSpeed = settings.value.voiceSpeed,
+            allowRepeat = true
+        )
+    }
+
+    fun selectCartesiaFemaleVoice(voice: CartesiaVoiceInfo) {
+        scope.launch {
+            settingsRepo.setCartesiaDefaultVoice(voice.voiceId, voice.name)
+            settingsRepo.setUseCustomVoice(false)
+            _toastBanner.value = "ডিফল্ট ফিমেল ভয়েস নির্বাচিত হয়েছে: ${voice.name}"
+        }
+    }
+
+    fun startVoiceCloneRecording() {
+        if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+            _toastBanner.value = "ভয়েস রেকর্ড করতে মাইক্রোফোন অনুমতি দিন।"
+            _missingPermissionPrompt.value = MissingPermissionPrompt(
+                permission = Manifest.permission.RECORD_AUDIO,
+                reason = "ভয়েস ক্লোন করার জন্য অডিও রেকর্ড করতে মাইক্রোফোন অনুমতি প্রয়োজন।"
+            )
+            return
+        }
+        voiceEngine.voiceRecorderHelper.startRecording()
+    }
+
+    fun stopVoiceCloneRecording() = voiceEngine.voiceRecorderHelper.stopRecording()
+
+    fun toggleVoiceCloneClipPreview() = voiceEngine.voiceRecorderHelper.togglePreviewPlayback()
+
+    fun importVoiceCloneAudioUri(uri: Uri) {
+        scope.launch {
+            voiceEngine.voiceRecorderHelper.importAudioFromUri(uri)
+        }
+    }
+
+    fun cancelVoiceCloneFlow() {
+        voiceEngine.voiceRecorderHelper.clearClip()
+        _voiceCloneUiState.value = VoiceCloneUiState.Idle
+    }
+
+    fun createVoiceCloneFromPreparedClip(voiceName: String) {
+        val ready = voiceEngine.voiceCloneClipState.value as? VoiceCloneClipState.Ready
+        if (ready == null) {
+            _voiceCloneUiState.value = VoiceCloneUiState.Error("প্রথমে ৫-৩০ সেকেন্ডের একটি পরিষ্কার অডিও রেকর্ড বা আপলোড করুন।")
+            return
+        }
+        scope.launch {
+            _voiceCloneUiState.value = VoiceCloneUiState.Processing("ভয়েস ক্লোন তৈরি হচ্ছে...")
+            val result = voiceEngine.cloneVoice(ready.file, voiceName)
+            result.fold(
+                onSuccess = { cloned ->
+                    _voiceCloneUiState.value = VoiceCloneUiState.Ready(
+                        voice = cloned,
+                        fromCloning = true,
+                        statusText = "ভয়েস ক্লোন সফল হয়েছে: ${cloned.name}"
+                    )
+                    _toastBanner.value = "ভয়েস ক্লোন সফল হয়েছে! প্রিভিউ শুনে 'Use This Voice' চাপুন।"
+                },
+                onFailure = { err ->
+                    _voiceCloneUiState.value = VoiceCloneUiState.Error(
+                        err.localizedMessage ?: "ভয়েস ক্লোন তৈরি করা যায়নি।"
+                    )
+                }
+            )
+        }
+    }
+
+    fun verifyPrivateVoiceId(voiceId: String) {
+        val clean = voiceId.trim()
+        if (clean.isBlank()) {
+            _voiceCloneUiState.value = VoiceCloneUiState.Error("একটি বৈধ Private Voice ID লিখুন।")
+            return
+        }
+        scope.launch {
+            _voiceCloneUiState.value = VoiceCloneUiState.Processing("Private Voice ID যাচাই হচ্ছে...")
+            voiceEngine.verifyCustomVoiceId(clean).fold(
+                onSuccess = { verified ->
+                    _voiceCloneUiState.value = VoiceCloneUiState.Ready(
+                        voice = verified,
+                        fromCloning = false,
+                        statusText = "ভয়েস যাচাই সফল: ${verified.name}"
+                    )
+                    _toastBanner.value = "ভয়েস যাচাই সফল হয়েছে: ${verified.name}"
+                },
+                onFailure = { err ->
+                    _voiceCloneUiState.value = VoiceCloneUiState.Error(
+                        err.localizedMessage ?: "Private Voice ID যাচাই করা যায়নি।"
+                    )
+                }
+            )
+        }
+    }
+
+    fun saveAndUseCustomVoice(voice: CartesiaVoiceInfo, activateNow: Boolean = true) {
+        scope.launch {
+            settingsRepo.saveCustomVoice(
+                voiceId = voice.voiceId,
+                voiceName = voice.name,
+                activateImmediately = activateNow
+            )
+            _toastBanner.value = if (activateNow) {
+                "কাস্টম ভয়েস সক্রিয় হয়েছে: ${voice.name}"
+            } else {
+                "কাস্টম ভয়েস সংরক্ষিত হয়েছে: ${voice.name}"
+            }
+        }
+    }
+
+    fun resetToDefaultFemaleVoice() {
+        scope.launch {
+            settingsRepo.resetToDefaultVoice()
+            _toastBanner.value = "ডিফল্ট ফিমেল ভয়েসে ফিরে আসা হয়েছে।"
+        }
+    }
+
+    fun startMediaProjectionCapture(resultCode: Int, data: android.content.Intent) {
+        ScreenCaptureManager.startCaptureSession(appContext, resultCode, data)
+        refreshPermissions()
+        _toastBanner.value = "স্ক্রিন পড়া ও অন-ডিভাইস OCR সক্রিয় হয়েছে।"
+    }
+
+    fun stopMediaProjectionCapture() {
+        ScreenCaptureManager.stopCaptureSession(appContext)
+        refreshPermissions()
+        _toastBanner.value = "স্ক্রিন ক্যাপচার বন্ধ করা হয়েছে।"
+    }
+
+    fun triggerQuickScreenRead(query: String = "এই স্ক্রিনে কী কী লেখা আছে সংক্ষেপে পড়ো") {
+        if (_isThinking.value) return
+        scope.launch {
+            sessionState.startSession()
+            sessionState.setExecuting("স্ক্রিন দেখা হচ্ছে...")
+            handleScreenUnderstanding(query)
+        }
+    }
+
+    fun updateVoiceSpeed(speed: Float) {
+        scope.launch {
+            settingsRepo.setVoiceSpeed(speed)
+        }
+    }
+
+    fun openDeveloperWhatsApp() {
+        val outcome = actionEngine.openDeveloperWhatsApp(AyraIdentityHelper.DEVELOPER_WHATSAPP_E164)
+        if (outcome is ActionOutcome.Failed) {
+            _toastBanner.value = outcome.reason
+        }
+    }
+
+    fun setCloudSyncEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setCloudSyncEnabled(enabled)
+            if (enabled) {
+                reconnectBackend(settings.value.realtimeDbUrl)
+            } else {
+                firebaseManager.disableCloudSync()
+            }
+        }
+    }
+
+    fun reconnectBackend(customUrl: String? = null) {
+        scope.launch {
+            settingsRepo.setCloudSyncEnabled(true)
+            val urlToUse = customUrl ?: settings.value.realtimeDbUrl
+            val connected = firebaseManager.initializeAndConnect(urlToUse)
+            if (connected) {
+                firebaseManager.syncDeviceInfo(actionEngine.readDeviceInfo())
+                memoryEngine.syncFromCloud()
+            }
+        }
+    }
+
+    fun attachImageUri(uri: Uri) {
+        _pendingAttachment.value = PendingAttachment(
+            uri = uri,
+            displayName = resolveDisplayName(uri),
+            isImage = true
+        )
+    }
+
+    fun attachDocumentUri(uri: Uri) {
+        scope.launch {
+            val name = resolveDisplayName(uri)
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                        val chars = CharArray(12_000)
+                        val count = reader.read(chars)
+                        if (count > 0) String(chars, 0, count) else ""
+                    }
+                }.getOrNull().orEmpty()
+            }
+            if (text.isBlank()) {
+                _toastBanner.value = "\"$name\" ফাইল থেকে পাঠযোগ্য লেখা পাওয়া যায়নি। .txt, .md বা .json ফাইল ব্যবহার করো।"
+            } else {
+                _pendingAttachment.value = PendingAttachment(
+                    uri = uri,
+                    displayName = name,
+                    isImage = false,
+                    textSnippet = text
+                )
+            }
+        }
+    }
+
+    fun clearAttachment() {
+        _pendingAttachment.value = null
+    }
+
+    fun sendMessage(rawInput: String) {
+        lastUserInteractionAtMs = System.currentTimeMillis()
+        val text = rawInput.trim()
+        val attachment = _pendingAttachment.value
+        if (text.isBlank() && attachment == null) return
+        if (_isThinking.value) return
+
+        sessionState.startSession()
+        _pendingAttachment.value = null
+        _lastBrowserSearchUrl.value = null
+        _missingPermissionPrompt.value = null
+        _pendingDisambiguation.value = null
+        voiceEngine.stopSpeaking()
+
+        val currentSettings = settings.value
+        val effectiveText = when {
+            text.isNotBlank() -> text
+            attachment?.isImage == true -> "এই ছবিটি বিশ্লেষণ করে বাংলায় বিস্তারিত বলো।"
+            else -> "এই ডকুমেন্টটি সংক্ষেপে বাংলায় বুঝিয়ে দাও: ${attachment?.displayName.orEmpty()}"
+        }
+
+        val detectedInputLang = VoiceEngine.detectLanguage(effectiveText)
+        val inputLangTag = when (detectedInputLang) {
+            DetectedLanguage.BENGALI -> "bn"
+            DetectedLanguage.BANGLISH -> "banglish"
+            DetectedLanguage.ENGLISH -> "en"
+        }
+
+        scope.launch {
+            conversationRepo.addMessage(
+                ChatMessageEntity(
+                    role = "user",
+                    text = if (attachment != null && !attachment.isImage) {
+                        "$effectiveText\n\n[সংযুক্ত ফাইল: ${attachment.displayName}]"
+                    } else {
+                        effectiveText
+                    },
+                    languageTag = inputLangTag,
+                    attachmentUri = if (attachment?.isImage == true) attachment.uri.toString() else null
+                )
+            )
+
+            // 1. Deterministic AYRA Identity & Developer Shahin rules (works offline & online)
+            if (attachment == null) {
+                when (val identity = AyraIdentityHelper.matchIdentityOrDeveloperQuery(effectiveText)) {
+                    is IdentityResolution.ReplyOnly -> {
+                        saveAndSpeakAssistantReply(
+                            reply = identity.reply,
+                            languageTag = "bn",
+                            actionSummary = "AYRA পরিচয়",
+                            showSuccessPulse = true
+                        )
+                        return@launch
+                    }
+                    is IdentityResolution.ContactDeveloperWhatsApp -> {
+                        val waRes = actionEngine.openDeveloperWhatsApp(identity.whatsappNumber)
+                        when (waRes) {
+                            is ActionOutcome.Executed ->
+                                saveAndSpeakAssistantReply(waRes.message, "bn", actionSummary = "ডেভেলপার হোয়াটসঅ্যাপ", showSuccessPulse = true)
+                            is ActionOutcome.Failed -> {
+                                sessionState.setError(waRes.reason)
+                                saveAndSpeakAssistantReply(waRes.reason, "bn", isError = true)
+                            }
+                            else -> Unit
+                        }
+                        return@launch
+                    }
+                    null -> Unit
+                }
+            }
+
+            _isThinking.value = true
+            _streamingText.value = null
+            sessionState.setThinking("চিন্তা করছি...")
+
+            try {
+                if (attachment != null) {
+                    handleAttachmentTurn(effectiveText, attachment)
+                    return@launch
+                }
+
+                val online = firebaseManager.refreshInternetState()
+                if (!online) {
+                    val offlinePlan = actionEngine.tryOfflineCommand(effectiveText, isBengali = true)
+                    if (offlinePlan != null) {
+                        executeTurnPlan(offlinePlan)
+                    } else {
+                        val offlineReply = "তুমি এখন অফলাইনে আছো। ক্লাউড AI উত্তরের জন্য ইন্টারনেট প্রয়োজন, তবে ফোনের অ্যাপ খোলা, ডিভাইস তথ্য, নোট ও রিমাইন্ডার অফলাইনেই চলবে।"
+                        saveAndSpeakAssistantReply(offlineReply, "bn", isError = false)
+                    }
+                    return@launch
+                }
+
+                val history = conversationRepo.getRecentHistoryForContext(12)
+                val topMemories = memoryEngine.getTopMemories(12)
+
+                // Fast low-latency path: deterministic offline commands run immediately without AI roundtrip
+                val instantLocalPlan = actionEngine.tryOfflineCommand(effectiveText, isBengali = true)
+                if (instantLocalPlan != null) {
+                    executeTurnPlan(instantLocalPlan)
+                    return@launch
+                }
+
+                // Low-latency conversational streaming path (sentence-by-sentence TTS)
+                if (AIEngine.looksLikePureConversationalChat(effectiveText)) {
+                    val streamedOk = runStreamingConversationalChat(
+                        effectiveText = effectiveText,
+                        history = history,
+                        topMemories = topMemories,
+                        currentSettings = currentSettings
+                    )
+                    if (streamedOk) {
+                        firebaseManager.reportAiResult(success = true)
+                        return@launch
+                    }
+                }
+
+                when (val outcome = aiEngine.processTurn(effectiveText, history, topMemories, currentSettings)) {
+                    is AiTurnOutcome.PlanSuccess -> {
+                        firebaseManager.reportAiResult(success = true)
+                        executeTurnPlan(outcome.plan)
+                    }
+                    is AiTurnOutcome.Error -> {
+                        firebaseManager.reportAiResult(success = false, errorMessage = outcome.message)
+                        sessionState.setError(outcome.message)
+                        saveAndSpeakAssistantReply(outcome.message, "bn", isError = true)
+                    }
+                }
+            } finally {
+                _isThinking.value = false
+                _streamingText.value = null
+            }
+        }
+    }
+
+    private suspend fun runStreamingConversationalChat(
+        effectiveText: String,
+        history: List<ChatMessageEntity>,
+        topMemories: List<MemoryEntity>,
+        currentSettings: AyraSettings
+    ): Boolean {
+        val speakStreamed = currentSettings.autoSpeakResponses && !currentSettings.silentModeEnabled
+        if (speakStreamed) {
+            voiceEngine.beginStreamingSpeechSession(
+                languageTag = "bn",
+                preferredVoiceName = currentSettings.preferredVoiceName,
+                preferredCartesiaVoiceId = currentSettings.effectiveCartesiaVoiceId(),
+                isCustomVoiceActive = currentSettings.isCustomVoiceActive,
+                speechSpeed = currentSettings.voiceSpeed,
+                onCartesiaDefaultResolved = { chosen ->
+                    scope.launch {
+                        settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
+                    }
+                }
+            )
+        }
+
+        val res = aiEngine.streamConversationalReply(
+            userText = effectiveText,
+            history = history,
+            memories = topMemories,
+            settings = currentSettings,
+            onPartialDisplay = { partial -> _streamingText.value = partial },
+            onSentenceReady = { sentence ->
+                if (speakStreamed) {
+                    voiceEngine.enqueueStreamingSentence(sentence)
+                }
+            }
+        )
+
+        return res.fold(
+            onSuccess = { (finalReply, provider) ->
+                if (speakStreamed) {
+                    voiceEngine.finishStreamingSpeechSession()
+                }
+                conversationRepo.addMessage(
+                    ChatMessageEntity(
+                        role = "assistant",
+                        text = finalReply,
+                        languageTag = "bn",
+                        actionSummary = "${provider.label} স্ট্রিমিং"
+                    )
+                )
+                sessionState.setIdle()
+                true
+            },
+            onFailure = {
+                if (speakStreamed) {
+                    voiceEngine.stopSpeaking()
+                }
+                false
+            }
+        )
+    }
+
+    private suspend fun handleAttachmentTurn(
+        prompt: String,
+        attachment: PendingAttachment
+    ) {
+        if (!firebaseManager.refreshInternetState()) {
+            sessionState.setError("অফলাইন")
+            saveAndSpeakAssistantReply(
+                "তুমি এখন অফলাইনে আছো। ছবি বা ডকুমেন্ট বিশ্লেষণ করতে ইন্টারনেট সংযোগ প্রয়োজন।",
+                "bn",
+                isError = true
+            )
+            return
+        }
+
+        val bitmap: Bitmap? = if (attachment.isImage) {
+            withContext(Dispatchers.IO) { decodeBitmapFromUri(attachment.uri) }
+        } else {
+            null
+        }
+
+        if (attachment.isImage && bitmap == null) {
+            sessionState.setError("ছবি লোড ব্যর্থ")
+            saveAndSpeakAssistantReply(
+                "নির্বাচিত ছবিটি লোড করা যায়নি (${attachment.displayName})।",
+                "bn",
+                isError = true
+            )
+            return
+        }
+
+        val fullPrompt = if (!attachment.isImage && !attachment.textSnippet.isNullOrBlank()) {
+            "$prompt\n\n--- Document (${attachment.displayName}) ---\n${attachment.textSnippet}"
+        } else {
+            prompt
+        }
+
+        val history = conversationRepo.getRecentHistoryForContext(8)
+        val topMemories = memoryEngine.getTopMemories(8)
+        val result = aiEngine.streamMultimodalOrTextAnalysis(
+            promptText = fullPrompt,
+            bitmap = bitmap,
+            history = history,
+            memories = topMemories,
+            settings = settings.value,
+            onChunk = { partial -> _streamingText.value = partial }
+        )
+
+        _streamingText.value = null
+        result.fold(
+            onSuccess = { reply ->
+                firebaseManager.reportAiResult(success = true)
+                saveAndSpeakAssistantReply(reply, "bn", showSuccessPulse = true)
+            },
+            onFailure = { err ->
+                val msg = err.localizedMessage ?: "ফাইল বিশ্লেষণ করা যায়নি।"
+                firebaseManager.reportAiResult(success = false, errorMessage = msg)
+                sessionState.setError(msg)
+                saveAndSpeakAssistantReply(msg, "bn", isError = true)
+            }
+        )
+    }
+
+    private suspend fun executeTurnPlan(plan: AyraTurnPlan) {
+        var actionSummary: String? = null
+        var finalReply = plan.replyText
+        var showSuccess = false
+
+        if (plan.needsClarification) {
+            saveAndSpeakAssistantReply(finalReply, "bn")
+            return
+        }
+
+        sessionState.setExecuting("কাজ চলছে...")
+
+        when (plan.intent) {
+            AyraIntentType.CHAT -> Unit
+
+            AyraIntentType.OPEN_APP -> {
+                val target = plan.targetAppOrContact.ifBlank { plan.urlOrQuery }
+                when (val outcome = actionEngine.launchAppByName(target)) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.OPEN_YOUTUBE -> {
+                when (val outcome = actionEngine.openYouTube(plan.urlOrQuery)) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.OPEN_BROWSER, AyraIntentType.OPEN_URL -> {
+                when (val outcome = actionEngine.openBrowser(plan.urlOrQuery)) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.OPEN_SETTINGS -> {
+                when (val outcome = actionEngine.openSettings(plan.targetAppOrContact)) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.OPEN_CAMERA -> {
+                when (val outcome = actionEngine.openCamera()) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.DIAL_NUMBER, AyraIntentType.CALL_CONTACT -> {
+                handleActionOutcome(
+                    actionEngine.prepareCall(
+                        contactOrNumber = plan.targetAppOrContact,
+                        explicitNumber = plan.phoneNumber,
+                        allowDirectInitiateIfGranted = true
+                    )
+                )
+                return
+            }
+
+            AyraIntentType.ANSWER_CALL -> {
+                when (val ans = callControlManager.answerIncomingCall()) {
+                    is IncomingCallActionResult.Answered -> {
+                        actionSummary = "কল রিসিভ"
+                        finalReply = ans.message
+                        showSuccess = true
+                    }
+                    is IncomingCallActionResult.MissingPermission -> {
+                        _missingPermissionPrompt.value = MissingPermissionPrompt(ans.permission, ans.reason)
+                        sessionState.setError(ans.reason)
+                        saveAndSpeakAssistantReply(ans.reason, "bn", actionSummary = "অনুমতি প্রয়োজন", isError = true)
+                        return
+                    }
+                    is IncomingCallActionResult.Failed -> {
+                        actionSummary = "কল রিসিভ ব্যর্থ"
+                        finalReply = ans.reason
+                        sessionState.setError(ans.reason)
+                    }
+                }
+            }
+
+            AyraIntentType.CALL_ANSWER_AND_MESSAGE -> {
+                val ans = callControlManager.answerIncomingCall()
+                val capNote = callControlManager.probeCapabilities().cellularAiAudioLimitationReason
+                finalReply = when (ans) {
+                    is IncomingCallActionResult.Answered ->
+                        "${ans.message} তবে $capNote"
+                    is IncomingCallActionResult.MissingPermission -> {
+                        _missingPermissionPrompt.value = MissingPermissionPrompt(ans.permission, ans.reason)
+                        "${ans.reason} এছাড়াও $capNote"
+                    }
+                    is IncomingCallActionResult.Failed ->
+                        "${ans.reason} $capNote"
+                }
+                actionSummary = "কল নিয়ন্ত্রণ তথ্য"
+            }
+
+            AyraIntentType.SEND_SMS -> {
+                handleActionOutcome(actionEngine.prepareSms(plan.targetAppOrContact, plan.phoneNumber, plan.messageBody))
+                return
+            }
+
+            AyraIntentType.WHATSAPP_MESSAGE -> {
+                val trusted = settings.value.trustedWhatsAppSend
+                val outcome = actionEngine.prepareWhatsAppMessage(
+                    contactOrNumber = plan.targetAppOrContact,
+                    explicitNumber = plan.phoneNumber,
+                    messageBody = plan.messageBody,
+                    isGroupChat = plan.isGroupChat,
+                    trustedAutoSend = trusted
+                )
+                if (trusted && outcome is ActionOutcome.NeedsConfirmation &&
+                    outcome.pending is PendingSensitiveAction.WhatsAppPrepare &&
+                    ScreenEngine.isUserAssistanceEnabled.value &&
+                    ScreenEngine.isServiceEnabledInSystem.value
+                ) {
+                    val execResult = withContext(Dispatchers.IO) {
+                        actionEngine.executeConfirmedAction(outcome.pending)
+                    }
+                    handleActionOutcome(execResult)
+                } else {
+                    handleActionOutcome(outcome)
+                }
+                return
+            }
+
+            AyraIntentType.WHATSAPP_CALL -> {
+                handleActionOutcome(actionEngine.prepareWhatsAppCall(plan.targetAppOrContact, plan.phoneNumber))
+                return
+            }
+
+            AyraIntentType.SHARE_LOCATION -> {
+                when (val locRes = locationHelper.fetchCurrentLocation()) {
+                    is LocationFetchResult.MissingPermission -> {
+                        _missingPermissionPrompt.value = MissingPermissionPrompt(
+                            permission = locRes.permission,
+                            reason = locRes.reason
+                        )
+                        sessionState.setError(locRes.reason)
+                        saveAndSpeakAssistantReply(
+                            locRes.reason,
+                            "bn",
+                            actionSummary = "লোকেশন অনুমতি প্রয়োজন",
+                            isError = true
+                        )
+                        return
+                    }
+                    is LocationFetchResult.Unavailable -> {
+                        sessionState.setError(locRes.reason)
+                        saveAndSpeakAssistantReply(
+                            locRes.reason,
+                            "bn",
+                            actionSummary = "লোকেশন পাওয়া যায়নি",
+                            isError = true
+                        )
+                        return
+                    }
+                    is LocationFetchResult.Success -> {
+                        val preferWa = "sms" !in plan.urlOrQuery.lowercase()
+                        val outcome = actionEngine.prepareLocationShare(
+                            contactOrNumber = plan.targetAppOrContact,
+                            explicitNumber = plan.phoneNumber,
+                            latitude = locRes.location.latitude,
+                            longitude = locRes.location.longitude,
+                            mapsUrl = locRes.location.mapsUrl,
+                            preferWhatsApp = preferWa
+                        )
+                        handleActionOutcome(outcome)
+                        return
+                    }
+                }
+            }
+
+            AyraIntentType.SET_ALARM -> {
+                when (val outcome = actionEngine.setAlarm(plan.alarmHour, plan.alarmMinute, plan.noteTitle)) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.CREATE_REMINDER -> {
+                val delayMin = plan.reminderMinutesFromNow.coerceAtLeast(1)
+                val title = plan.noteTitle.ifBlank { plan.messageBody }.ifBlank { "AYRA AI রিমাইন্ডার" }
+                val triggerAt = System.currentTimeMillis() + delayMin * 60_000L
+                val created = createAndScheduleReminder(title = title, notes = plan.noteContent, triggerAtMillis = triggerAt)
+                actionSummary = created
+                finalReply = created
+                showSuccess = true
+            }
+
+            AyraIntentType.SAVE_MEMORY -> {
+                val memText = plan.memoryContent.ifBlank { plan.noteContent }.ifBlank { plan.replyText }
+                val category = plan.memoryCategory.ifBlank { "general" }
+                if (category.equals("user_name", ignoreCase = true) && memText.isNotBlank()) {
+                    settingsRepo.setUserPreferredName(memText)
+                }
+                val saved = memoryEngine.saveMemory(memText, category)
+                actionSummary = "স্মৃতিতে সংরক্ষিত"
+                finalReply = "স্মৃতিতে সংরক্ষণ করেছি: \"${saved.content}\""
+                showSuccess = true
+            }
+
+            AyraIntentType.SAVE_NOTE -> {
+                val title = plan.noteTitle.ifBlank { "নতুন নোট" }
+                val body = plan.noteContent.ifBlank { plan.messageBody }
+                val note = memoryEngine.upsertNote(title, body)
+                actionSummary = "নোট সংরক্ষিত"
+                finalReply = "নোট সংরক্ষণ করা হয়েছে: \"${note.title}\""
+                showSuccess = true
+            }
+
+            AyraIntentType.READ_SCREEN -> {
+                handleScreenUnderstanding(plan.screenTargetText.ifBlank { plan.replyText })
+                return
+            }
+
+            AyraIntentType.STOP_READING -> {
+                voiceEngine.stopSpeaking()
+                actionSummary = "পড়া থামানো হয়েছে"
+                finalReply = "স্ক্রিন পড়া বন্ধ করা হয়েছে।"
+                showSuccess = true
+            }
+
+            AyraIntentType.STOP_SCREEN_CAPTURE -> {
+                stopMediaProjectionCapture()
+                actionSummary = "স্ক্রিন ক্যাপচার বন্ধ"
+                finalReply = "স্ক্রিন ক্যাপচার বন্ধ করা হয়েছে।"
+                showSuccess = true
+            }
+
+            AyraIntentType.SCREEN_CLICK -> {
+                val res = ScreenEngine.clickElementByText(plan.screenTargetText.ifBlank { plan.targetAppOrContact })
+                finalReply = when (res) {
+                    is ScreenActionResult.Success -> {
+                        actionSummary = res.message
+                        showSuccess = true
+                        res.message
+                    }
+                    is ScreenActionResult.Failed -> {
+                        actionSummary = res.reason
+                        sessionState.setError(res.reason)
+                        res.reason
+                    }
+                }
+            }
+
+            AyraIntentType.SCREEN_SCROLL -> {
+                val forward = "up" !in plan.screenTargetText.lowercase() && "back" !in plan.screenTargetText.lowercase() && "উপর" !in plan.screenTargetText
+                val res = ScreenEngine.scrollScreen(forward)
+                finalReply = when (res) {
+                    is ScreenActionResult.Success -> {
+                        actionSummary = res.message
+                        showSuccess = true
+                        res.message
+                    }
+                    is ScreenActionResult.Failed -> {
+                        actionSummary = res.reason
+                        res.reason
+                    }
+                }
+            }
+
+            AyraIntentType.SCREEN_TYPE -> {
+                val res = ScreenEngine.typeText(plan.messageBody.ifBlank { plan.screenTargetText })
+                finalReply = when (res) {
+                    is ScreenActionResult.Success -> {
+                        actionSummary = res.message
+                        showSuccess = true
+                        res.message
+                    }
+                    is ScreenActionResult.Failed -> {
+                        actionSummary = res.reason
+                        res.reason
+                    }
+                }
+            }
+
+            AyraIntentType.SCREEN_BACK -> {
+                val res = ScreenEngine.navigateBack()
+                finalReply = when (res) {
+                    is ScreenActionResult.Success -> {
+                        actionSummary = res.message
+                        showSuccess = true
+                        res.message
+                    }
+                    is ScreenActionResult.Failed -> {
+                        actionSummary = res.reason
+                        res.reason
+                    }
+                }
+            }
+
+            AyraIntentType.READ_NOTIFICATIONS -> {
+                when (val res = NotificationBridge.readCurrentNotifications()) {
+                    is NotificationReadResult.Success -> {
+                        showSuccess = true
+                        if (res.items.isEmpty()) {
+                            actionSummary = "০টি নোটিফিকেশন"
+                            finalReply = "এই মুহূর্তে কোনো নতুন নোটিফিকেশন নেই।"
+                        } else {
+                            val formatted = res.items.take(8).joinToString("\n") { item ->
+                                "• [${item.appLabel}] ${item.title}: ${item.text}"
+                            }
+                            actionSummary = "${res.items.size}টি নোটিফিকেশন"
+                            finalReply = "সক্রিয় নোটিফিকেশন:\n$formatted"
+                        }
+                    }
+                    is NotificationReadResult.Unavailable -> {
+                        actionSummary = "নোটিফিকেশন অনুমতি নেই"
+                        finalReply = res.reason
+                    }
+                }
+            }
+
+            AyraIntentType.WEB_SEARCH -> {
+                val query = plan.urlOrQuery.ifBlank { plan.targetAppOrContact }
+                when (val searchRes = webSearchService.search(query, settings.value)) {
+                    is WebSearchResult.Success -> {
+                        val lines = searchRes.hits.joinToString("\n\n") { hit ->
+                            "• ${hit.title}\n${hit.snippet}\n${hit.url}"
+                        }
+                        actionSummary = "ওয়েব সার্চ (${searchRes.hits.size})"
+                        finalReply = "\"${searchRes.query}\"-এর লাইভ ওয়েব ফলাফল:\n\n$lines"
+                        showSuccess = true
+                    }
+                    is WebSearchResult.NotConfigured -> {
+                        _lastBrowserSearchUrl.value = searchRes.browserSearchUrl
+                        actionSummary = "ব্রাউজারে সার্চ করুন"
+                        finalReply = "${plan.replyText}\n\nসরাসরি ওয়েবে দেখতে নিচের 'ব্রাউজারে খুলুন' বাটন ট্যাপ করো।"
+                    }
+                    is WebSearchResult.Error -> {
+                        _lastBrowserSearchUrl.value = searchRes.browserSearchUrl
+                        actionSummary = "সার্চ ব্যর্থ"
+                        finalReply = "ওয়েব সার্চ করা যায়নি। সরাসরি সার্চ করতে নিচের 'ব্রাউজারে খুলুন' বাটন ট্যাপ করো।"
+                    }
+                }
+            }
+
+            AyraIntentType.TIKTOK_AUTO_SCROLL -> {
+                startTikTokAutoScrollLoop()
+                return
+            }
+
+            AyraIntentType.STOP_TASK -> {
+                val stopped = stopActiveAutomationTask()
+                actionSummary = "কাজ বন্ধ"
+                finalReply = if (stopped) {
+                    "ঠিক আছে, চলমান অটো স্ক্রল / টাস্ক বন্ধ করেছি।"
+                } else {
+                    "এই মুহূর্তে কোনো স্বয়ংক্রিয় টাস্ক চলছে না।"
+                }
+                showSuccess = true
+            }
+
+            AyraIntentType.WEATHER_INFO -> {
+                when (val weatherRes = liveInfoService.fetchLiveWeather(plan.urlOrQuery.ifBlank { plan.replyText })) {
+                    is LiveWeatherResult.Success -> {
+                        actionSummary = "লাইভ আবহাওয়া (${weatherRes.locationLabel})"
+                        finalReply = weatherRes.bengaliSummary
+                        showSuccess = true
+                    }
+                    is LiveWeatherResult.Error -> {
+                        actionSummary = "আবহাওয়া ত্রুটি"
+                        finalReply = weatherRes.bengaliMessage
+                        sessionState.setError(weatherRes.bengaliMessage)
+                    }
+                }
+            }
+
+            AyraIntentType.CURRENT_TIME -> {
+                actionSummary = "বর্তমান সময়"
+                finalReply = liveInfoService.getCurrentLocalTimeBengali()
+                showSuccess = true
+            }
+
+            AyraIntentType.NEWS_INFO -> {
+                when (val newsRes = liveInfoService.fetchLiveNews(plan.urlOrQuery, settings.value)) {
+                    is LiveNewsResult.Success -> {
+                        actionSummary = "সর্বশেষ সংবাদ"
+                        finalReply = newsRes.bengaliSummary
+                        showSuccess = true
+                    }
+                    is LiveNewsResult.FallbackBrowser -> {
+                        _lastBrowserSearchUrl.value = newsRes.browserUrl
+                        actionSummary = "সংবাদ লিঙ্ক"
+                        finalReply = newsRes.bengaliMessage
+                    }
+                }
+            }
+
+            AyraIntentType.SELF_SETTING_CONTROL -> {
+                val settingOutcome = unifiedSettingsController.handleVoiceOrTextCommand(
+                    rawCommand = plan.screenTargetText.ifBlank { plan.replyText },
+                    current = settings.value
+                )
+                when (settingOutcome) {
+                    is SelfSettingOutcome.Applied -> {
+                        actionSummary = "সেটিংস আপডেট"
+                        finalReply = settingOutcome.bengaliReply
+                        showSuccess = true
+                    }
+                    is SelfSettingOutcome.OpenPermissionScreen -> {
+                        openPermissionSettings(settingOutcome.kind)
+                        actionSummary = "অনুমতি সেটিংস"
+                        finalReply = settingOutcome.bengaliReply
+                        showSuccess = true
+                    }
+                }
+            }
+
+            AyraIntentType.SILENT_MODE -> {
+                val turnOn = plan.screenTargetText.lowercase() != "off"
+                if (turnOn) {
+                    enterSilentMode()
+                    return
+                } else {
+                    exitSilentMode()
+                    return
+                }
+            }
+
+            AyraIntentType.SLEEP_MODE -> {
+                enterSleepMode()
+                return
+            }
+
+            AyraIntentType.FULL_SHUTDOWN -> {
+                performGracefulFullShutdown()
+                return
+            }
+
+            AyraIntentType.DEVICE_INFO -> {
+                val summary = actionEngine.formatDeviceInfoSummary()
+                actionSummary = "ডিভাইসের তথ্য"
+                finalReply = summary
+                showSuccess = true
+            }
+
+            AyraIntentType.CHECK_CONNECTIVITY -> {
+                val online = firebaseManager.refreshInternetState()
+                actionSummary = if (online) "অনলাইন" else "অফলাইন"
+                finalReply = if (online) {
+                    "ইন্টারনেট সংযোগ সক্রিয় ও স্বাভাবিক আছে।"
+                } else {
+                    "তোমার ডিভাইস এখন অফলাইনে আছে।"
+                }
+                showSuccess = true
+            }
+        }
+
+        saveAndSpeakAssistantReply(finalReply, "bn", actionSummary = actionSummary, showSuccessPulse = showSuccess)
+    }
+
+    private fun startTikTokAutoScrollLoop() {
+        val openRes = actionEngine.openTikTok()
+        if (openRes is ActionOutcome.Failed) {
+            scope.launch {
+                sessionState.setError(openRes.reason)
+                saveAndSpeakAssistantReply(openRes.reason, "bn", actionSummary = "TikTok পাওয়া যায়নি", isError = true)
+            }
+            return
+        }
+        val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+        if (!accessReady) {
+            scope.launch {
+                _missingPermissionPrompt.value = MissingPermissionPrompt(
+                    permission = SPECIAL_PERMISSION_ACCESSIBILITY,
+                    reason = "টিকটক খুলেছি, তবে স্বয়ংক্রিয়ভাবে ভিডিও স্ক্রল করতে অ্যাক্সেসিবিলিটি অনুমতি চালু করা প্রয়োজন।"
+                )
+                saveAndSpeakAssistantReply(
+                    "টিকটক খুলেছি, তবে স্বয়ংক্রিয় স্ক্রল করতে অ্যাক্সেসিবিলিটি অনুমতি চালু করো।",
+                    "bn",
+                    actionSummary = "অ্যাক্সেসিবিলিটি প্রয়োজন"
+                )
+            }
+            return
+        }
+
+        activeAutomationJob?.cancel()
+        sessionState.updateOperationalFlags(isTaskRunning = true)
+        activeAutomationJob = scope.launch {
+            try {
+                saveAndSpeakAssistantReply(
+                    "টিকটক খোলা হয়েছে। প্রতি ১৫ সেকেন্ড পরপর পরের ভিডিওতে স্ক্রল করব (নোট: অ্যান্ড্রয়েড অ্যাক্সেসিবিলিটি ভিডিও শেষ হওয়া ১০০% নিশ্চিতভাবে শনাক্ত করতে পারে না)। থামাতে বলো 'কাজ বন্ধ করো'।",
+                    "bn",
+                    actionSummary = "TikTok অটো-স্ক্রল চালু"
+                )
+                delay(15_000L)
+                var step = 0
+                while (isActive && step < 40) {
+                    val fg = ScreenEngine.currentForegroundPackage().orEmpty()
+                    if (fg.isNotBlank() && "musically" !in fg && "trill" !in fg && "tiktok" !in fg && fg != appContext.packageName) {
+                        _toastBanner.value = "টিকটক সামনে না থাকায় অটো-স্ক্রল বন্ধ হয়েছে।"
+                        break
+                    }
+                    val scrollRes = withContext(Dispatchers.Main) {
+                        ScreenEngine.scrollScreen(forward = true)
+                    }
+                    if (scrollRes is ScreenActionResult.Failed) {
+                        delay(5_000L)
+                    } else {
+                        delay(15_000L)
+                    }
+                    step++
+                }
+            } catch (_: CancellationException) {
+                // Stopped by user
+            } finally {
+                sessionState.updateOperationalFlags(isTaskRunning = false)
+            }
+        }
+    }
+
+    fun stopActiveAutomationTask(): Boolean {
+        val wasRunning = activeAutomationJob?.isActive == true || sessionState.snapshot.value.isTaskRunning
+        activeAutomationJob?.cancel()
+        activeAutomationJob = null
+        sessionState.updateOperationalFlags(isTaskRunning = false)
+        return wasRunning
+    }
+
+    fun enterSilentMode() {
+        scope.launch {
+            settingsRepo.setSilentModeEnabled(true)
+            voiceEngine.stopSpeaking()
+            sessionState.setSilent()
+            conversationRepo.addMessage(
+                ChatMessageEntity(
+                    role = "assistant",
+                    text = "নীরব মোড চালু করেছি। দরকার না হলে অযথা কথা বলব না; সরাসরি ডাকলে বা বাটন চাপলে সাড়া দেব।",
+                    languageTag = "bn",
+                    actionSummary = "নীরব মোড"
+                )
+            )
+            _toastBanner.value = "AYRA নীরব মোডে আছে"
+        }
+    }
+
+    fun exitSilentMode() {
+        scope.launch {
+            settingsRepo.setSilentModeEnabled(false)
+            sessionState.updateOperationalFlags(isSilentMode = false)
+            sessionState.setIdle()
+            saveAndSpeakAssistantReply(
+                "নীরব মোড বন্ধ করে আবার সক্রিয় হয়েছি। বলো, কী সাহায্য করতে পারি?",
+                "bn",
+                actionSummary = "নীরব মোড বন্ধ",
+                showSuccessPulse = true
+            )
+        }
+    }
+
+    fun enterSleepMode() {
+        stopActiveAutomationTask()
+        proactiveIdleJob?.cancel()
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        sessionState.setSleeping()
+        scope.launch {
+            conversationRepo.addMessage(
+                ChatMessageEntity(
+                    role = "assistant",
+                    text = "ঠিক আছে, আমি এখন স্লিপ মোডে যাচ্ছি। প্রয়োজন হলে Hey AYRA বলো বা অ্যাপ থেকে জাগাও।",
+                    languageTag = "bn",
+                    actionSummary = "স্লিপ মোড"
+                )
+            )
+            syncAmbientAndWakeWordMonitor(settings.value)
+        }
+    }
+
+    fun wakeUpFromSleepOrShutdown() {
+        sessionState.startSession()
+        sessionState.setIdle(keepSessionActive = true)
+        syncAmbientAndWakeWordMonitor(settings.value)
+        if (settings.value.floatingOrbEnabled) {
+            FloatingOrbService.start(appContext)
+        }
+    }
+
+    fun performGracefulFullShutdown() {
+        stopActiveAutomationTask()
+        proactiveIdleJob?.cancel()
+        voiceEngine.stopListening()
+        ambientWakeAudioEngine.stopMonitoring()
+        if (ScreenCaptureManager.isCaptureActive.value) {
+            ScreenCaptureManager.stopCaptureSession(appContext)
+        }
+        _isThinking.value = false
+        _streamingText.value = null
+        _pendingConfirmation.value = null
+        _pendingDisambiguation.value = null
+
+        val farewell = "ওকে শাহী, ঠিক আছে বন্ধু। ভালো থেকো। আমি এখন অফ হয়ে যাচ্ছি। পরবর্তীতে যখনই আমাকে প্রয়োজন হবে, শুধু Hey AYRA বলবে অথবা অ্যাপ থেকে চালু করবে।"
+
+        scope.launch {
+            settingsRepo.setSilentModeEnabled(false)
+            conversationRepo.addMessage(
+                ChatMessageEntity(
+                    role = "assistant",
+                    text = farewell,
+                    languageTag = "bn",
+                    actionSummary = "পূর্ণ শাটডাউন"
+                )
+            )
+            if (settings.value.autoSpeakResponses) {
+                var completed = false
+                speakWithSettings(farewell, settings.value, allowRepeat = true) {
+                    completed = true
+                    finalizeFullShutdownState()
+                }
+                delay(7_500L)
+                if (!completed) {
+                    finalizeFullShutdownState()
+                }
+            } else {
+                finalizeFullShutdownState()
+            }
+        }
+    }
+
+    private fun finalizeFullShutdownState() {
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        ambientWakeAudioEngine.stopMonitoring()
+        FloatingOrbService.stop(appContext)
+        sessionState.setShutdownComplete()
+    }
+
+    private suspend fun handleActionOutcome(outcome: ActionOutcome) {
+        when (outcome) {
+            is ActionOutcome.Executed -> {
+                saveAndSpeakAssistantReply(outcome.message, "bn", actionSummary = outcome.message, showSuccessPulse = true)
+            }
+            is ActionOutcome.Failed -> {
+                sessionState.setError(outcome.reason)
+                saveAndSpeakAssistantReply(outcome.reason, "bn", actionSummary = outcome.reason, isError = true)
+            }
+            is ActionOutcome.NeedsConfirmation -> {
+                _pendingConfirmation.value = outcome.pending
+                saveAndSpeakAssistantReply(
+                    outcome.message,
+                    "bn",
+                    actionSummary = "নিশ্চিতকরণ প্রয়োজন"
+                )
+            }
+            is ActionOutcome.NeedsDisambiguation -> {
+                _pendingDisambiguation.value = outcome
+                saveAndSpeakAssistantReply(
+                    outcome.message,
+                    "bn",
+                    actionSummary = "কন্টাক্ট বাছাই করুন"
+                )
+            }
+            is ActionOutcome.MissingPermission -> {
+                _missingPermissionPrompt.value = MissingPermissionPrompt(outcome.permission, outcome.reason)
+                sessionState.setError(outcome.reason)
+                saveAndSpeakAssistantReply(
+                    outcome.reason,
+                    "bn",
+                    actionSummary = "অনুমতি প্রয়োজন",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun selectDisambiguatedContact(contact: ContactMatch) {
+        val pending = _pendingDisambiguation.value ?: return
+        _pendingDisambiguation.value = null
+        scope.launch {
+            val nextOutcome = actionEngine.buildActionForSelectedContact(
+                contact = contact,
+                kind = pending.kind,
+                messageBody = pending.messageBody,
+                trustedWhatsAppSend = settings.value.trustedWhatsAppSend
+            )
+            handleActionOutcome(nextOutcome)
+        }
+    }
+
+    fun dismissDisambiguation() {
+        val pending = _pendingDisambiguation.value ?: return
+        _pendingDisambiguation.value = null
+        scope.launch {
+            saveAndSpeakAssistantReply(
+                "\"${pending.query}\"-এর কন্টাক্ট বাছাই বাতিল করা হয়েছে।",
+                "bn",
+                actionSummary = "বাতিল"
+            )
+        }
+    }
+
+    fun confirmPendingAction() {
+        val pending = _pendingConfirmation.value ?: return
+        _pendingConfirmation.value = null
+        scope.launch {
+            sessionState.setExecuting("কাজ চলছে...")
+            val outcome = withContext(Dispatchers.IO) {
+                actionEngine.executeConfirmedAction(pending)
+            }
+            when (outcome) {
+                is ActionOutcome.Executed ->
+                    saveAndSpeakAssistantReply(outcome.message, "bn", actionSummary = outcome.message, showSuccessPulse = true)
+                is ActionOutcome.Failed -> {
+                    sessionState.setError(outcome.reason)
+                    saveAndSpeakAssistantReply(outcome.reason, "bn", actionSummary = outcome.reason, isError = true)
+                }
+                else ->
+                    saveAndSpeakAssistantReply("কাজটি সম্পন্ন করা যায়নি।", "bn", actionSummary = "ব্যর্থ", isError = true)
+            }
+        }
+    }
+
+    fun cancelPendingAction() {
+        val pending = _pendingConfirmation.value ?: return
+        _pendingConfirmation.value = null
+        scope.launch {
+            saveAndSpeakAssistantReply(
+                "বাতিল করা হয়েছে: ${pending.title}",
+                "bn",
+                actionSummary = "বাতিল"
+            )
+        }
+    }
+
+    private suspend fun saveAndSpeakAssistantReply(
+        reply: String,
+        languageTag: String = "bn",
+        actionSummary: String? = null,
+        isError: Boolean = false,
+        showSuccessPulse: Boolean = false,
+        proactive: Boolean = false
+    ) {
+        conversationRepo.addMessage(
+            ChatMessageEntity(
+                role = "assistant",
+                text = reply,
+                languageTag = languageTag,
+                actionSummary = actionSummary,
+                isError = isError
+            )
+        )
+        if (!isError && showSuccessPulse) {
+            sessionState.setSuccess(actionSummary?.take(48) ?: "সম্পন্ন হয়েছে")
+            delay(650L)
+        }
+        val currentSettings = settings.value
+        val curSnap = sessionState.snapshot.value
+        val suppressProactiveVoice = proactive && (
+            currentSettings.silentModeEnabled ||
+                curSnap.phase == AssistantPhase.SLEEPING ||
+                curSnap.shutdownComplete
+            )
+        // Voice Error Messages also use Female Voice per policy unless silent/suppressed
+        if (currentSettings.autoSpeakResponses && !suppressProactiveVoice) {
+            speakWithSettings(reply, currentSettings)
+        } else if (!isError) {
+            sessionState.setIdle()
+        }
+    }
+
+    private suspend fun handleScreenUnderstanding(query: String) {
+        when (val res = screenUnderstandingEngine.analyzeCurrentScreen(query, settings.value)) {
+            is ScreenUnderstandingOutcome.Success -> {
+                saveAndSpeakAssistantReply(
+                    reply = res.spokenBengaliReply,
+                    languageTag = "bn",
+                    actionSummary = "স্ক্রিন পড়া হয়েছে (${res.sourceSummary})",
+                    showSuccessPulse = true
+                )
+            }
+            is ScreenUnderstandingOutcome.NeedsPermission -> {
+                val permKey = when (res.missingPermissionType) {
+                    MissingScreenPermission.ACCESSIBILITY -> SPECIAL_PERMISSION_ACCESSIBILITY
+                    MissingScreenPermission.MEDIA_PROJECTION -> SPECIAL_PERMISSION_MEDIA_PROJECTION
+                }
+                _missingPermissionPrompt.value = MissingPermissionPrompt(
+                    permission = permKey,
+                    reason = res.bengaliPrompt
+                )
+                sessionState.setError(res.bengaliPrompt)
+                saveAndSpeakAssistantReply(
+                    reply = res.bengaliPrompt,
+                    languageTag = "bn",
+                    actionSummary = "অনুমতি প্রয়োজন",
+                    isError = true
+                )
+            }
+            is ScreenUnderstandingOutcome.BlockedOrUnavailable -> {
+                sessionState.setError(res.bengaliMessage)
+                saveAndSpeakAssistantReply(
+                    reply = res.bengaliMessage,
+                    languageTag = "bn",
+                    actionSummary = "সুরক্ষিত বা অপঠনযোগ্য স্ক্রিন",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    private fun speakWithSettings(
+        text: String,
+        currentSettings: AyraSettings,
+        allowRepeat: Boolean = false,
+        onComplete: (() -> Unit)? = null
+    ) {
+        val activeVoiceId = currentSettings.effectiveCartesiaVoiceId()
+        voiceEngine.speak(
+            text = text,
+            languageTag = "bn",
+            preferredVoiceName = currentSettings.preferredVoiceName,
+            preferredCartesiaVoiceId = activeVoiceId,
+            isCustomVoiceActive = currentSettings.isCustomVoiceActive,
+            speechSpeed = currentSettings.voiceSpeed,
+            allowRepeat = allowRepeat,
+            onCartesiaDefaultResolved = { chosen ->
+                scope.launch {
+                    settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
+                }
+            },
+            onComplete = onComplete
+        )
+    }
+
+    // --- Notes & Reminders ---
+    fun saveNote(title: String, content: String, existingId: String? = null) {
+        scope.launch {
+            memoryEngine.upsertNote(title, content, existingId)
+        }
+    }
+
+    fun deleteNote(id: String) {
+        scope.launch {
+            memoryEngine.deleteNote(id)
+        }
+    }
+
+    suspend fun createAndScheduleReminder(title: String, notes: String, triggerAtMillis: Long): String {
+        val reminder = ReminderEntity(
+            title = title.trim().ifBlank { "AYRA AI রিমাইন্ডার" },
+            notes = notes.trim(),
+            triggerAtMillis = triggerAtMillis
+        )
+        memoryEngine.saveReminder(reminder)
+        val scheduled = reminderManager.scheduleReminder(reminder)
+        return if (scheduled) {
+            "\"${reminder.title}\" রিমাইন্ডার সেট করা হয়েছে।"
+        } else {
+            "\"${reminder.title}\" রিমাইন্ডার সংরক্ষিত হয়েছে, তবে সিস্টেম অ্যালার্ম নিশ্চিত করা যায়নি।"
+        }
+    }
+
+    fun addReminderFromUi(title: String, notes: String, triggerAtMillis: Long) {
+        scope.launch {
+            _toastBanner.value = createAndScheduleReminder(title, notes, triggerAtMillis)
+        }
+    }
+
+    fun toggleReminderComplete(reminder: ReminderEntity) {
+        scope.launch {
+            val next = !reminder.isCompleted
+            memoryEngine.markReminderCompleted(reminder.id, next)
+            if (next) reminderManager.cancelReminder(reminder)
+        }
+    }
+
+    fun cancelReminder(reminder: ReminderEntity) {
+        scope.launch {
+            reminderManager.cancelReminder(reminder)
+            memoryEngine.cancelReminderRecord(reminder.id)
+            _toastBanner.value = "\"${reminder.title}\" রিমাইন্ডার বাতিল করা হয়েছে।"
+        }
+    }
+
+    fun deleteReminder(reminder: ReminderEntity) {
+        scope.launch {
+            reminderManager.cancelReminder(reminder)
+            memoryEngine.deleteReminder(reminder.id)
+        }
+    }
+
+    fun addManualMemory(content: String, category: String) {
+        if (content.isBlank()) return
+        scope.launch {
+            memoryEngine.saveMemory(content, category)
+        }
+    }
+
+    fun deleteMemory(id: String) {
+        scope.launch {
+            memoryEngine.deleteMemory(id)
+        }
+    }
+
+    fun clearConversationHistory() {
+        scope.launch {
+            val cloudCleared = conversationRepo.clearConversation()
+            _toastBanner.value = if (cloudCleared) {
+                "লোকাল ও ক্লাউড কথোপকথনের ইতিহাস মুছে ফেলা হয়েছে।"
+            } else {
+                "কথোপকথনের ইতিহাস মুছে ফেলা হয়েছে।"
+            }
+        }
+    }
+
+    fun scopeSetFloatingOrb(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setFloatingOrbEnabled(enabled)
+        }
+    }
+
+    fun setScreenAssistanceEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setScreenAssistanceEnabled(enabled)
+        }
+        ScreenEngine.setUserAssistanceEnabled(enabled)
+    }
+
+    fun setNotificationAccessEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setNotificationAccessEnabled(enabled)
+        }
+        NotificationBridge.setUserAccessEnabled(enabled)
+    }
+
+    fun updateModel(option: AyraModelOption) {
+        scope.launch {
+            settingsRepo.setSelectedModel(option)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+        }
+    }
+
+    fun updateResponseStyle(style: ResponseStyle) {
+        scope.launch {
+            settingsRepo.setResponseStyle(style)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+        }
+    }
+
+    fun updateLanguagePreference(pref: LanguagePreference) {
+        scope.launch {
+            settingsRepo.setLanguagePreference(pref)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+        }
+    }
+
+    fun updateAutoSpeak(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setAutoSpeak(enabled)
+        }
+    }
+
+    fun updatePreferredName(name: String) {
+        scope.launch {
+            settingsRepo.setUserPreferredName(name)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "আপনার নাম সংরক্ষণ করা হয়েছে।"
+        }
+    }
+
+    fun updatePreferredVoice(voiceName: String) {
+        scope.launch {
+            settingsRepo.setPreferredVoiceName(voiceName)
+        }
+    }
+
+    fun updateGreetingEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setGreetingEnabled(enabled)
+        }
+    }
+
+    fun updateTrustedWhatsAppSend(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setTrustedWhatsAppSend(enabled)
+        }
+    }
+
+    fun updatePrimaryAiProvider(provider: AiProviderType) {
+        scope.launch {
+            settingsRepo.setPrimaryAiProvider(provider)
+            _toastBanner.value = "প্রাথমিক AI প্রোভাইডার: ${provider.label}"
+        }
+    }
+
+    fun updateFallbackAiProvider(provider: AiProviderType?) {
+        scope.launch {
+            settingsRepo.setFallbackAiProvider(provider)
+            _toastBanner.value = "ব্যাকআপ AI: ${provider?.label ?: "বন্ধ"}"
+        }
+    }
+
+    fun updateGrokEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setGrokEnabled(enabled)
+        }
+    }
+
+    fun updateGrokModelId(modelId: String) {
+        scope.launch {
+            settingsRepo.setGrokModelId(modelId)
+            _toastBanner.value = "Grok মডেল নির্ধারিত হয়েছে: $modelId"
+        }
+    }
+
+    fun testGeminiConnection() {
+        scope.launch {
+            val res = aiEngine.testGeminiConnection(settings.value)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Gemini পরীক্ষা ব্যর্থ" }
+        }
+    }
+
+    fun testGrokConnection() {
+        scope.launch {
+            val res = aiEngine.testGrokConnection(settings.value.grokModelId)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Grok পরীক্ষা ব্যর্থ" }
+        }
+    }
+
+    fun updateSilentModeEnabled(enabled: Boolean) {
+        if (enabled) enterSilentMode() else exitSilentMode()
+    }
+
+    fun updateProactiveScreenAwareness(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setProactiveScreenAwarenessEnabled(enabled)
+            if (enabled) {
+                scheduleIdleScreenCheck(ScreenEngine.currentForegroundPackage().orEmpty())
+            } else {
+                proactiveIdleJob?.cancel()
+                emptyScreenTracker.reset()
+            }
+        }
+    }
+
+    private fun scheduleIdleScreenCheck(packageName: String) {
+        proactiveIdleJob?.cancel()
+        val st = settings.value
+        val snap = sessionState.snapshot.value
+        if (!st.proactiveScreenAwarenessEnabled || st.silentModeEnabled ||
+            snap.phase == AssistantPhase.SLEEPING || snap.shutdownComplete
+        ) {
+            return
+        }
+        proactiveIdleJob = scope.launch {
+            delay(ScreenUnderstandingEngine.EmptyScreenAwarenessTracker.NO_VISIBLE_CONTENT_DELAY_MS)
+            val curSettings = settings.value
+            val curSnap = sessionState.snapshot.value
+            val inactiveOrSilent = curSettings.silentModeEnabled ||
+                curSnap.phase == AssistantPhase.SLEEPING ||
+                curSnap.phase == AssistantPhase.SHUTDOWN ||
+                curSnap.shutdownComplete
+            if (!curSettings.proactiveScreenAwarenessEnabled || !curSettings.screenAssistanceEnabled ||
+                inactiveOrSilent ||
+                curSnap.phase in setOf(
+                    AssistantPhase.LISTENING,
+                    AssistantPhase.THINKING,
+                    AssistantPhase.SPEAKING,
+                    AssistantPhase.EXECUTING
+                ) || _isThinking.value || curSnap.isTaskRunning
+            ) {
+                return@launch
+            }
+
+            val canInspect = (ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value) ||
+                ScreenCaptureManager.isCaptureActive.value
+            if (!canInspect) return@launch
+
+            val hasVisibleContent = screenUnderstandingEngine.hasReadableVisibleContentNow()
+            val elapsedSinceSpeech = (System.currentTimeMillis() - lastUserInteractionAtMs).coerceAtLeast(0L)
+            val emptyAlert = emptyScreenTracker.evaluateEmptyScreenAlert(
+                canInspectScreen = canInspect,
+                isSilentOrSleeping = inactiveOrSilent,
+                screenHasVisibleContent = hasVisibleContent,
+                elapsedNoSpeechMs = elapsedSinceSpeech
+            )
+            if (emptyAlert != null) {
+                saveAndSpeakAssistantReply(
+                    reply = emptyAlert,
+                    languageTag = "bn",
+                    actionSummary = "স্ক্রিনে কোনো কন্টেন্ট পাওয়া যায়নি",
+                    proactive = true
+                )
+                return@launch
+            }
+            if (!hasVisibleContent) return@launch
+
+            val now = System.currentTimeMillis()
+            if (packageName == lastProactiveOfferedPkg && (now - lastProactiveOfferAtMs) < 90_000L) {
+                return@launch
+            }
+            val offer = screenUnderstandingEngine.evaluateProactiveScreenOpportunity(
+                foregroundPackage = packageName,
+                selfPackage = appContext.packageName,
+                settings = curSettings
+            ) ?: return@launch
+
+            lastProactiveOfferedPkg = packageName
+            lastProactiveOfferAtMs = now
+            saveAndSpeakAssistantReply(
+                reply = offer,
+                languageTag = "bn",
+                actionSummary = "প্রোঅ্যাক্টিভ স্ক্রিন সহায়তা",
+                proactive = true
+            )
+        }
+    }
+
+    fun updateAmbientListeningEnabled(enabled: Boolean) {
+        scope.launch {
+            if (enabled && !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+                _missingPermissionPrompt.value = MissingPermissionPrompt(
+                    Manifest.permission.RECORD_AUDIO,
+                    "অ্যাম্বিয়েন্ট লিসেনিং চালু করতে মাইক্রোফোন অনুমতি দিন।"
+                )
+                return@launch
+            }
+            settingsRepo.setAmbientListeningEnabled(enabled)
+        }
+    }
+
+    fun updateHeyAyraWakeWordEnabled(enabled: Boolean) {
+        scope.launch {
+            if (enabled && !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+                _missingPermissionPrompt.value = MissingPermissionPrompt(
+                    Manifest.permission.RECORD_AUDIO,
+                    "\"Hey AYRA\" ওয়েক ওয়ার্ডের জন্য মাইক্রোফোন অনুমতি দিন।"
+                )
+                return@launch
+            }
+            settingsRepo.setHeyAyraWakeWordEnabled(enabled)
+        }
+    }
+
+    fun updateLowEndModeOption(option: LowEndModeOption) {
+        scope.launch {
+            settingsRepo.setLowEndModeOption(option)
+            _toastBanner.value = "ডিভাইস মোড: ${option.label}"
+        }
+    }
+
+    fun updateSearchConfig(endpoint: String, apiKey: String, engineId: String) {
+        scope.launch {
+            settingsRepo.setSearchConfig(endpoint, apiKey, engineId)
+            _toastBanner.value = "ওয়েব সার্চ সেটিং সংরক্ষিত হয়েছে।"
+        }
+    }
+
+    fun openPermissionSettings(kind: PermissionKind) {
+        runCatching {
+            appContext.startActivity(permissionManager.buildSettingsIntent(kind))
+        }.onFailure {
+            _toastBanner.value = "এই অনুমতির সিস্টেম সেটিংস খোলা যায়নি।"
+        }
+    }
+
+    fun openBrowserUrl(url: String) {
+        val outcome = actionEngine.openBrowser(url)
+        if (outcome is ActionOutcome.Failed) {
+            _toastBanner.value = outcome.reason
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        return runCatching {
+            appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment ?: "ফাইল"
+    }
+
+    private fun decodeBitmapFromUri(uri: Uri): Bitmap? {
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            var sampleSize = 1
+            val maxDim = 1024
+            while ((bounds.outWidth / sampleSize) > maxDim || (bounds.outHeight / sampleSize) > maxDim) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            }
+        }.onFailure { Log.w(TAG, "Failed to decode bitmap", it) }.getOrNull()
+    }
+
+    companion object {
+        @Suppress("UNUSED_PARAMETER")
+        fun detectExplicitLanguageSwitch(rawInput: String): LanguagePreference? {
+            // AYRA AI permanent user-facing language is always Bengali
+            return null
+        }
+    }
+}

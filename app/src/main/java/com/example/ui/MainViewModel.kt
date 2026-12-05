@@ -1,0 +1,206 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import com.example.AYRAAIApplication
+import com.example.accessibility.ScreenEngine
+import com.example.action.ActionOutcome
+import com.example.action.CallControlCapabilities
+import com.example.action.ContactMatch
+import com.example.action.PendingSensitiveAction
+import com.example.ai.AiProviderDiagnostics
+import com.example.data.firebase.BackendStatus
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.MemoryEntity
+import com.example.data.local.NoteEntity
+import com.example.data.local.ReminderEntity
+import com.example.data.repository.AiProviderType
+import com.example.data.repository.AyraModelOption
+import com.example.data.repository.AyraSettings
+import com.example.data.repository.LowEndModeOption
+import com.example.data.repository.ResponseStyle
+import com.example.notification.NotificationBridge
+import com.example.overlay.FloatingOrbService
+import com.example.permissions.PermissionItemState
+import com.example.permissions.PermissionKind
+import com.example.session.AssistantSessionSnapshot
+import com.example.session.MissingPermissionPrompt
+import com.example.session.PendingAttachment
+import com.example.session.VoiceCloneUiState
+import com.example.voice.AmbientWakeState
+import com.example.voice.CartesiaStatus
+import com.example.voice.CartesiaVoiceInfo
+import com.example.voice.NativeFemaleTtsStatus
+import com.example.voice.VoiceCloneClipState
+import com.example.voice.VoiceOption
+import com.example.voice.VoiceUiState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.StateFlow
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as AYRAAIApplication
+    private val coordinator = app.assistantCoordinator
+    val permissionManager = app.permissionManager
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val messages: StateFlow<List<ChatMessageEntity>> = coordinator.messages
+    val totalMessageCount: StateFlow<Int> = coordinator.totalMessageCount
+    val memories: StateFlow<List<MemoryEntity>> = coordinator.memories
+    val notes: StateFlow<List<NoteEntity>> = coordinator.notes
+    val reminders: StateFlow<List<ReminderEntity>> = coordinator.reminders
+    val settings: StateFlow<AyraSettings> = coordinator.settings
+    val backendStatus: StateFlow<BackendStatus> = coordinator.backendStatus
+    val voiceState: StateFlow<VoiceUiState> = coordinator.voiceState
+    val availableVoices: StateFlow<List<VoiceOption>> = coordinator.availableVoices
+    val cartesiaStatus: StateFlow<CartesiaStatus> = coordinator.cartesiaStatus
+    val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = coordinator.cartesiaFemaleVoices
+    val voiceCloneClipState: StateFlow<VoiceCloneClipState> = coordinator.voiceCloneClipState
+    val voiceCloneUiState: StateFlow<VoiceCloneUiState> = coordinator.voiceCloneUiState
+    val nativeFemaleStatus: StateFlow<NativeFemaleTtsStatus> = coordinator.nativeFemaleStatus
+    val isScreenCaptureActive: StateFlow<Boolean> = coordinator.isScreenCaptureActive
+    val screenCaptureStatusText: StateFlow<String> = coordinator.screenCaptureStatusText
+    val sessionSnapshot: StateFlow<AssistantSessionSnapshot> = coordinator.sessionSnapshot
+    val aiDiagnostics: StateFlow<AiProviderDiagnostics> = coordinator.aiDiagnostics
+    val ambientWakeState: StateFlow<AmbientWakeState> = coordinator.ambientWakeState
+    val callCapabilities: StateFlow<CallControlCapabilities> = coordinator.callCapabilities
+    val isOrbRunning: StateFlow<Boolean> = FloatingOrbService.isRunning
+    val isScreenServiceConnected: StateFlow<Boolean> = ScreenEngine.isServiceEnabledInSystem
+    val isNotifListenerConnected: StateFlow<Boolean> = NotificationBridge.isListenerConnected
+    val isThinking: StateFlow<Boolean> = coordinator.isThinking
+    val streamingText: StateFlow<String?> = coordinator.streamingText
+    val pendingConfirmation: StateFlow<PendingSensitiveAction?> = coordinator.pendingConfirmation
+    val pendingDisambiguation: StateFlow<ActionOutcome.NeedsDisambiguation?> = coordinator.pendingDisambiguation
+    val missingPermissionPrompt: StateFlow<MissingPermissionPrompt?> = coordinator.missingPermissionPrompt
+    val lastBrowserSearchUrl: StateFlow<String?> = coordinator.lastBrowserSearchUrl
+    val pendingAttachment: StateFlow<PendingAttachment?> = coordinator.pendingAttachment
+    val permissionItems: StateFlow<List<PermissionItemState>> = coordinator.permissionItems
+    val toastBanner: StateFlow<String?> = coordinator.toastBanner
+
+    init {
+        coordinator.initializeOnce()
+    }
+
+    fun refreshPermissions() = coordinator.refreshPermissions()
+    fun loadMoreMessages() = coordinator.loadMoreMessages()
+    fun dismissToastBanner() = coordinator.dismissToastBanner()
+    fun postBanner(msg: String) = coordinator.postBanner(msg)
+    fun dismissBrowserUrlOffer() = coordinator.dismissBrowserUrlOffer()
+    fun clearMissingPermissionPrompt() = coordinator.clearMissingPermissionPrompt()
+    fun setCloudSyncEnabled(enabled: Boolean) = coordinator.setCloudSyncEnabled(enabled)
+    fun reconnectBackend(customUrl: String? = null) = coordinator.reconnectBackend(customUrl)
+
+    fun completeOnboardingWithName(name: String) = coordinator.completeOnboardingWithName(name)
+    fun greetOnActivation() = coordinator.greetIfNewSession()
+    fun startVoiceInput() = coordinator.startVoiceSession(greetIfFirstTurn = true)
+    fun stopVoiceInput() = coordinator.stopVoiceInput()
+    fun interruptSpeaking() = coordinator.interruptSpeaking()
+    fun pauseVoiceSession() = coordinator.pauseVoiceSession()
+    fun endAssistantSession() = coordinator.endAssistantSession()
+    fun stopActiveAutomationTask() = coordinator.stopActiveAutomationTask()
+    fun enterSleepMode() = coordinator.enterSleepMode()
+    fun wakeUpFromSleepOrShutdown() = coordinator.wakeUpFromSleepOrShutdown()
+    fun performGracefulFullShutdown() = coordinator.performGracefulFullShutdown()
+
+    fun verifyCartesiaConnection() = coordinator.verifyCartesiaConnection()
+    fun previewFemaleVoice() = coordinator.previewFemaleVoice()
+    fun previewSpecificCartesiaVoice(voiceId: String, isCustom: Boolean = true) =
+        coordinator.previewSpecificCartesiaVoice(voiceId, isCustom)
+
+    fun selectCartesiaFemaleVoice(voice: CartesiaVoiceInfo) = coordinator.selectCartesiaFemaleVoice(voice)
+    fun startVoiceCloneRecording() = coordinator.startVoiceCloneRecording()
+    fun stopVoiceCloneRecording() = coordinator.stopVoiceCloneRecording()
+    fun toggleVoiceCloneClipPreview() = coordinator.toggleVoiceCloneClipPreview()
+    fun importVoiceCloneAudioUri(uri: Uri) = coordinator.importVoiceCloneAudioUri(uri)
+    fun cancelVoiceCloneFlow() = coordinator.cancelVoiceCloneFlow()
+    fun createVoiceCloneFromPreparedClip(voiceName: String) = coordinator.createVoiceCloneFromPreparedClip(voiceName)
+    fun verifyPrivateVoiceId(voiceId: String) = coordinator.verifyPrivateVoiceId(voiceId)
+    fun saveAndUseCustomVoice(voice: CartesiaVoiceInfo, activateNow: Boolean = true) =
+        coordinator.saveAndUseCustomVoice(voice, activateNow)
+
+    fun resetToDefaultFemaleVoice() = coordinator.resetToDefaultFemaleVoice()
+
+    fun startMediaProjectionCapture(resultCode: Int, data: Intent) =
+        coordinator.startMediaProjectionCapture(resultCode, data)
+
+    fun stopMediaProjectionCapture() = coordinator.stopMediaProjectionCapture()
+    fun triggerQuickScreenRead() = coordinator.triggerQuickScreenRead()
+
+    fun updateVoiceSpeed(speed: Float) = coordinator.updateVoiceSpeed(speed)
+    fun openDeveloperWhatsApp() = coordinator.openDeveloperWhatsApp()
+
+    fun attachImageUri(uri: Uri) = coordinator.attachImageUri(uri)
+    fun attachDocumentUri(uri: Uri) = coordinator.attachDocumentUri(uri)
+    fun clearAttachment() = coordinator.clearAttachment()
+    fun sendMessage(rawInput: String) = coordinator.sendMessage(rawInput)
+
+    fun selectDisambiguatedContact(contact: ContactMatch) = coordinator.selectDisambiguatedContact(contact)
+    fun dismissDisambiguation() = coordinator.dismissDisambiguation()
+    fun confirmPendingAction() = coordinator.confirmPendingAction()
+    fun cancelPendingAction() = coordinator.cancelPendingAction()
+
+    fun saveNote(title: String, content: String, existingId: String? = null) =
+        coordinator.saveNote(title, content, existingId)
+
+    fun deleteNote(id: String) = coordinator.deleteNote(id)
+    fun addReminderFromUi(title: String, notes: String, triggerAtMillis: Long) =
+        coordinator.addReminderFromUi(title, notes, triggerAtMillis)
+
+    fun toggleReminderComplete(reminder: ReminderEntity) = coordinator.toggleReminderComplete(reminder)
+    fun cancelReminder(reminder: ReminderEntity) = coordinator.cancelReminder(reminder)
+    fun deleteReminder(reminder: ReminderEntity) = coordinator.deleteReminder(reminder)
+
+    fun addManualMemory(content: String, category: String) = coordinator.addManualMemory(content, category)
+    fun deleteMemory(id: String) = coordinator.deleteMemory(id)
+    fun clearConversationHistory() = coordinator.clearConversationHistory()
+
+    fun setFloatingOrbEnabled(enabled: Boolean): Boolean {
+        coordinator.scopeSetFloatingOrb(enabled)
+        if (enabled) {
+            FloatingOrbService.start(app)
+            if (!permissionManager.isOverlayGranted()) {
+                coordinator.postBanner(
+                    "AYRA কথা বলুন নোটিফিকেশন চালু হয়েছে। ভাসমান অর্ভ দেখাতে 'অনুমতি' ট্যাব থেকে ফ্লোটিং অর্ভ ওভারলে চালু করুন।"
+                )
+            }
+        } else {
+            FloatingOrbService.stop(app)
+        }
+        return true
+    }
+
+    fun setScreenAssistanceEnabled(enabled: Boolean) = coordinator.setScreenAssistanceEnabled(enabled)
+    fun setNotificationAccessEnabled(enabled: Boolean) = coordinator.setNotificationAccessEnabled(enabled)
+    fun updateModel(option: AyraModelOption) = coordinator.updateModel(option)
+    fun updatePrimaryAiProvider(provider: AiProviderType) = coordinator.updatePrimaryAiProvider(provider)
+    fun updateFallbackAiProvider(provider: AiProviderType?) = coordinator.updateFallbackAiProvider(provider)
+    fun updateGrokEnabled(enabled: Boolean) = coordinator.updateGrokEnabled(enabled)
+    fun updateGrokModelId(modelId: String) = coordinator.updateGrokModelId(modelId)
+    fun testGeminiConnection() = coordinator.testGeminiConnection()
+    fun testGrokConnection() = coordinator.testGrokConnection()
+    fun updateSilentModeEnabled(enabled: Boolean) = coordinator.updateSilentModeEnabled(enabled)
+    fun updateProactiveScreenAwareness(enabled: Boolean) = coordinator.updateProactiveScreenAwareness(enabled)
+    fun updateAmbientListeningEnabled(enabled: Boolean) = coordinator.updateAmbientListeningEnabled(enabled)
+    fun updateHeyAyraWakeWordEnabled(enabled: Boolean) = coordinator.updateHeyAyraWakeWordEnabled(enabled)
+    fun updateLowEndModeOption(option: LowEndModeOption) = coordinator.updateLowEndModeOption(option)
+    fun updateResponseStyle(style: ResponseStyle) = coordinator.updateResponseStyle(style)
+    fun updateAutoSpeak(enabled: Boolean) = coordinator.updateAutoSpeak(enabled)
+    fun updatePreferredName(name: String) = coordinator.updatePreferredName(name)
+    fun updatePreferredVoice(voiceName: String) = coordinator.updatePreferredVoice(voiceName)
+    fun updateGreetingEnabled(enabled: Boolean) = coordinator.updateGreetingEnabled(enabled)
+    fun updateTrustedWhatsAppSend(enabled: Boolean) = coordinator.updateTrustedWhatsAppSend(enabled)
+    fun updateSearchConfig(endpoint: String, apiKey: String, engineId: String) =
+        coordinator.updateSearchConfig(endpoint, apiKey, engineId)
+
+    fun openPermissionSettings(kind: PermissionKind) = coordinator.openPermissionSettings(kind)
+    fun openBrowserUrl(url: String) = coordinator.openBrowserUrl(url)
+
+    override fun onCleared() {
+        if (!FloatingOrbService.isRunning.value) {
+            coordinator.stopVoiceInput()
+        }
+        super.onCleared()
+    }
+}

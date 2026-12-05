@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="ayra_talk"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_talk_short"
+        android:shortcutLongLabel="@string/shortcut_talk_long">
+        <intent
+            android:action="com.example.ACTION_START_VOICE_SESSION"
+            android:targetPackage="com.aistudio.ayraai.k7m2px"
+            android:targetClass="com.example.MainActivity" />
+    </shortcut>
+</shortcuts>

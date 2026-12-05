@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ayra_deep_black">#050814</color>
+    <color name="ayra_graphite">#121520</color>
+    <color name="ayra_accent_purple">#7C6CF6</color>
+    <color name="ayra_accent_blue">#4E9AF1</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "AYRA AI",
+  "description": "Personal Android voice AI assistant supporting Bengali, Banglish, and English with device actions, screen assistance, floating orb, memories, notes, and reminders.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
