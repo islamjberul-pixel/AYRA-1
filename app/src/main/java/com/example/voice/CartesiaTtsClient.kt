@@ -11,12 +11,15 @@ import android.os.Build
 import android.speech.tts.Voice
 import android.util.Base64
 import android.util.Log
-import com.example.BuildConfig
+import com.example.security.ApiKeyStore
+import com.example.security.ApiProviderKey
+import com.example.security.SecretRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,10 +59,24 @@ data class CartesiaVoiceInfo(
     val isOwner: Boolean = false
 )
 
+data class CartesiaDetectionResult(
+    val selectedVoice: CartesiaVoiceInfo,
+    val femaleVoices: List<CartesiaVoiceInfo>,
+    val selectedTtsModelId: String,
+    val availableTtsModels: List<String>,
+    val testedAtMs: Long
+)
+
 sealed interface CartesiaStatus {
     data object Unconfigured : CartesiaStatus
     data object Connecting : CartesiaStatus
-    data class Connected(val voiceName: String, val voiceId: String, val isCustom: Boolean = false) : CartesiaStatus
+    data class Connected(
+        val voiceName: String,
+        val voiceId: String,
+        val ttsModelId: String = "",
+        val isCustom: Boolean = false,
+        val testedAtMs: Long? = null
+    ) : CartesiaStatus
     data class Error(val message: String) : CartesiaStatus
 }
 
@@ -163,10 +180,13 @@ object FemaleVoicePolicy {
     }
 }
 
-class CartesiaTtsClient(private val context: Context) {
+class CartesiaTtsClient(
+    private val context: Context,
+    private val apiKeyStore: ApiKeyStore? = null
+) {
 
     private val client = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(3, 2, TimeUnit.MINUTES))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -177,6 +197,12 @@ class CartesiaTtsClient(private val context: Context) {
 
     private val _femaleVoices = MutableStateFlow<List<CartesiaVoiceInfo>>(emptyList())
     val femaleVoices: StateFlow<List<CartesiaVoiceInfo>> = _femaleVoices.asStateFlow()
+
+    private val _detectedModels = MutableStateFlow<List<String>>(emptyList())
+    val detectedModels: StateFlow<List<String>> = _detectedModels.asStateFlow()
+
+    @Volatile
+    private var activeTtsModelId: String = ""
 
     @Volatile
     private var activeCall: Call? = null
@@ -199,12 +225,17 @@ class CartesiaTtsClient(private val context: Context) {
     private val audioManager: AudioManager?
         get() = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    fun configuredApiKey(): String {
-        val raw = runCatching { BuildConfig.CARTESIA_API_KEY }.getOrDefault("").trim()
-        return if (raw.isBlank() || raw == "CARTESIA_API_KEY_DEFAULT_VALUE") "" else raw
-    }
+    fun configuredApiKey(): String = apiKeyStore?.getKey(ApiProviderKey.CARTESIA).orEmpty().trim()
 
     fun isConfigured(): Boolean = configuredApiKey().isNotBlank()
+
+    fun disconnect() {
+        stopPlayback()
+        activeTtsModelId = ""
+        _femaleVoices.value = emptyList()
+        _detectedModels.value = emptyList()
+        _status.value = CartesiaStatus.Unconfigured
+    }
 
     fun beginStreamingAudioSession(
         onEnergyPulse: (Float) -> Unit = {},
@@ -235,6 +266,7 @@ class CartesiaTtsClient(private val context: Context) {
         track: AudioTrack,
         text: String,
         voiceId: String,
+        ttsModelId: String = "",
         speed: Float = 1.0f,
         languageCode: String = "bn",
         isCustomVoice: Boolean = false,
@@ -242,9 +274,9 @@ class CartesiaTtsClient(private val context: Context) {
         onLipSyncFrame: (LipSyncFrame) -> Unit = {}
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val apiKey = configuredApiKey()
-        if (apiKey.isBlank()) return@withContext Result.failure(IllegalStateException("Cartesia API key missing"))
+        if (apiKey.isBlank()) return@withContext Result.failure(IllegalStateException("Cartesia API Key সংযুক্ত নেই।"))
         val cleanVoiceId = voiceId.trim()
-        if (cleanVoiceId.isBlank()) return@withContext Result.failure(IllegalStateException("No Cartesia voice ID selected"))
+        if (cleanVoiceId.isBlank()) return@withContext Result.failure(IllegalStateException("কোনো Cartesia ফিমেল ভয়েস নির্বাচিত নেই।"))
         val chunks = splitIntoSpeechChunks(text)
         if (chunks.isEmpty()) return@withContext Result.success(Unit)
 
@@ -258,7 +290,8 @@ class CartesiaTtsClient(private val context: Context) {
         }
 
         try {
-            val models = listOf("sonic-3", "sonic-2")
+            val models = resolveCandidateModels(ttsModelId)
+            var lastSuccessModel = models.first()
             for (chunk in chunks) {
                 if (stopRequested || !currentCoroutineContext().isActive) {
                     throw CancellationException("Speech interrupted by user")
@@ -280,6 +313,7 @@ class CartesiaTtsClient(private val context: Context) {
                         tracker = tracker
                     )
                     if (res.isSuccess) {
+                        lastSuccessModel = modelId
                         streamed = true
                         break
                     } else {
@@ -292,6 +326,7 @@ class CartesiaTtsClient(private val context: Context) {
                     val bytesRes = streamSingleChunkViaBytesFallback(
                         chunk = chunk,
                         voiceId = cleanVoiceId,
+                        modelId = lastSuccessModel,
                         speed = speed,
                         languageCode = languageCode,
                         apiKey = apiKey,
@@ -303,17 +338,20 @@ class CartesiaTtsClient(private val context: Context) {
                     }
                 }
             }
+            activeTtsModelId = lastSuccessModel
             _status.value = CartesiaStatus.Connected(
                 voiceName = (_status.value as? CartesiaStatus.Connected)?.voiceName ?: "Cartesia Sonic",
                 voiceId = cleanVoiceId,
-                isCustom = isCustomVoice
+                ttsModelId = lastSuccessModel,
+                isCustom = isCustomVoice,
+                testedAtMs = (_status.value as? CartesiaStatus.Connected)?.testedAtMs
             )
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            Log.w(TAG, "Cartesia chunk stream failed", e)
-            Result.failure(e)
+            Log.w(TAG, "Cartesia chunk stream failed: ${SecretRedactor.sanitize(e.message, apiKey)}")
+            Result.failure(IllegalStateException(SecretRedactor.sanitize(e.localizedMessage ?: "Cartesia TTS ব্যর্থ", apiKey)))
         }
     }
 
@@ -334,60 +372,178 @@ class CartesiaTtsClient(private val context: Context) {
         abandonSpeechAudioFocus()
     }
 
-    suspend fun verifyConnectionAndFetchFemaleVoices(preferredVoiceId: String = ""): Result<CartesiaVoiceInfo> =
-        withContext(Dispatchers.IO) {
-            val apiKey = configuredApiKey()
-            if (apiKey.isBlank()) {
-                val msg = "Cartesia API কী সেট করা নেই। AI Studio Secrets প্যানেলে CARTESIA_API_KEY যোগ করুন।"
-                _status.value = CartesiaStatus.Unconfigured
+    suspend fun verifyConnectionAndFetchFemaleVoices(
+        preferredVoiceId: String = "",
+        preferredModelId: String = ""
+    ): Result<CartesiaVoiceInfo> {
+        return connectAndAutoDetect(
+            preferredVoiceId = preferredVoiceId,
+            preferredModelId = preferredModelId
+        ).map { it.selectedVoice }
+    }
+
+    suspend fun connectAndAutoDetect(
+        apiKeyOverride: String? = null,
+        preferredVoiceId: String = "",
+        preferredModelId: String = ""
+    ): Result<CartesiaDetectionResult> = withContext(Dispatchers.IO) {
+        val apiKey = (apiKeyOverride ?: configuredApiKey()).trim()
+        if (apiKey.length < 8) {
+            val msg = "সঠিক Cartesia API Key প্রদান করুন।"
+            _status.value = CartesiaStatus.Unconfigured
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        _status.value = CartesiaStatus.Connecting
+        try {
+            var parsed = fetchVoiceCatalog("$CARTESIA_BASE_URL/voices?gender=feminine&limit=50", apiKey)
+                .getOrElse { err ->
+                    val safe = SecretRedactor.sanitize(err.message ?: "Cartesia সংযোগ ব্যর্থ।", apiKey)
+                    _status.value = CartesiaStatus.Error(safe)
+                    return@withContext Result.failure(IllegalStateException(safe))
+                }
+
+            if (parsed.isEmpty()) {
+                parsed = fetchVoiceCatalog("$CARTESIA_BASE_URL/voices?limit=100", apiKey)
+                    .getOrElse { emptyList() }
+            }
+
+            val femaleOnly = parsed.filter {
+                FemaleVoicePolicy.classifyGenderLabel(
+                    it.gender,
+                    it.name,
+                    "${it.language} ${it.description}"
+                ) == VoiceGenderClassification.FEMALE
+            }
+            _femaleVoices.value = femaleOnly
+
+            val selected = femaleOnly.firstOrNull { it.voiceId == preferredVoiceId.trim() }
+                ?: FemaleVoicePolicy.selectBestCartesiaFemaleVoice(femaleOnly)
+
+            if (selected == null) {
+                val msg = "Cartesia অ্যাকাউন্টে কোনো ফিমেল ভয়েস পাওয়া যায়নি।"
+                _status.value = CartesiaStatus.Error(msg)
                 return@withContext Result.failure(IllegalStateException(msg))
             }
 
-            _status.value = CartesiaStatus.Connecting
-            try {
-                // First request feminine voices catalog; fallback to full catalog filtered strictly by FemaleVoicePolicy
-                var parsed = fetchVoiceCatalog("$CARTESIA_BASE_URL/voices?gender=feminine&limit=50", apiKey)
-                    .getOrElse { err ->
-                        _status.value = CartesiaStatus.Error(err.message ?: "Cartesia সংযোগ ব্যর্থ।")
-                        return@withContext Result.failure(err)
+            // Probe TTS models dynamically using /models if exposed + real /tts/bytes synthesis check
+            val discoveredModels = fetchAvailableTtsModelsIfSupported(apiKey)
+            val probeOrder = (
+                listOfNotNull(preferredModelId.trim().takeIf { it.isNotBlank() }) +
+                    discoveredModels +
+                    listOf("sonic-3", "sonic-2", "sonic-multilingual")
+                ).distinct()
+
+            val verifiedModels = mutableListOf<String>()
+            var lastProbeError: String? = null
+            for (modelCandidate in probeOrder.take(4)) {
+                val probeRes = testTtsBytesSynthesis(apiKey, selected.voiceId, modelCandidate)
+                if (probeRes.isSuccess) {
+                    verifiedModels.add(modelCandidate)
+                    if (verifiedModels.size >= 2) break
+                } else {
+                    lastProbeError = probeRes.exceptionOrNull()?.message
+                    if (lastProbeError != null && ("HTTP 401" in lastProbeError || "HTTP 403" in lastProbeError)) {
+                        _status.value = CartesiaStatus.Error(lastProbeError)
+                        return@withContext Result.failure(IllegalStateException(lastProbeError))
                     }
-
-                if (parsed.isEmpty()) {
-                    parsed = fetchVoiceCatalog("$CARTESIA_BASE_URL/voices?limit=100", apiKey)
-                        .getOrElse { emptyList() }
                 }
+            }
 
-                val femaleOnly = parsed.filter {
-                    FemaleVoicePolicy.classifyGenderLabel(
-                        it.gender,
-                        it.name,
-                        "${it.language} ${it.description}"
-                    ) == VoiceGenderClassification.FEMALE
-                }
-                _femaleVoices.value = femaleOnly
+            if (verifiedModels.isEmpty()) {
+                val errMsg = lastProbeError ?: "Cartesia TTS অডিও তৈরি যাচাই ব্যর্থ হয়েছে।"
+                _status.value = CartesiaStatus.Error(errMsg)
+                return@withContext Result.failure(IllegalStateException(errMsg))
+            }
 
-                val selected = femaleOnly.firstOrNull { it.voiceId == preferredVoiceId }
-                    ?: FemaleVoicePolicy.selectBestCartesiaFemaleVoice(femaleOnly)
+            val chosenModel = verifiedModels.first()
+            val allAvailable = (verifiedModels + discoveredModels).distinct()
+            val now = System.currentTimeMillis()
+            activeTtsModelId = chosenModel
+            _detectedModels.value = allAvailable
 
-                if (selected == null) {
-                    val msg = "Cartesia অ্যাকাউন্টে কোনো ফিমেল ভয়েস পাওয়া যায়নি।"
-                    _status.value = CartesiaStatus.Error(msg)
-                    return@withContext Result.failure(IllegalStateException(msg))
-                }
+            _status.value = CartesiaStatus.Connected(
+                voiceName = selected.name,
+                voiceId = selected.voiceId,
+                ttsModelId = chosenModel,
+                isCustom = false,
+                testedAtMs = now
+            )
 
-                _status.value = CartesiaStatus.Connected(
-                    voiceName = selected.name,
-                    voiceId = selected.voiceId,
-                    isCustom = false
+            Result.success(
+                CartesiaDetectionResult(
+                    selectedVoice = selected,
+                    femaleVoices = femaleOnly,
+                    selectedTtsModelId = chosenModel,
+                    availableTtsModels = allAvailable,
+                    testedAtMs = now
                 )
-                Result.success(selected)
-            } catch (e: Exception) {
-                val msg = "Cartesia সার্ভারে সংযোগ করা যায়নি: ${e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি"}"
-                Log.w(TAG, msg, e)
-                _status.value = CartesiaStatus.Error(msg)
-                Result.failure(e)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val msg = "Cartesia সার্ভারে সংযোগ করা যায়নি: ${SecretRedactor.sanitize(e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি", apiKey)}"
+            Log.w(TAG, msg)
+            _status.value = CartesiaStatus.Error(msg)
+            Result.failure(IllegalStateException(msg))
+        }
+    }
+
+    private fun fetchAvailableTtsModelsIfSupported(apiKey: String): List<String> {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$CARTESIA_BASE_URL/models")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+                .addHeader("Accept", "application/json")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                val body = resp.body?.string().orEmpty()
+                parseTtsModelsJson(body)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun testTtsBytesSynthesis(apiKey: String, voiceId: String, modelId: String): Result<Unit> {
+        val payload = buildTtsJsonPayload(
+            chunk = "হ্যালো",
+            voiceId = voiceId,
+            modelId = modelId,
+            speed = 1.0f,
+            languageCode = "bn",
+            container = "wav"
+        )
+        val req = Request.Builder()
+            .url("$CARTESIA_BASE_URL/tts/bytes")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+            .addHeader("Accept", "audio/wav")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                Result.failure(IllegalStateException(mapHttpError(resp.code, "Cartesia TTS মডেল যাচাই ব্যর্থ ($modelId)")))
+            } else {
+                val bytes = resp.body?.bytes()
+                if (bytes != null && bytes.size > 64) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(IllegalStateException("Cartesia ($modelId) খালি অডিও পাঠিয়েছে।"))
+                }
             }
         }
+    }
+
+    private fun resolveCandidateModels(requestedModelId: String): List<String> {
+        val detected = _detectedModels.value
+        return (listOfNotNull(
+            requestedModelId.trim().takeIf { it.isNotBlank() },
+            activeTtsModelId.trim().takeIf { it.isNotBlank() }
+        ) + detected + listOf("sonic-3", "sonic-2")).distinct()
+    }
 
     suspend fun verifyVoiceById(voiceId: String): Result<CartesiaVoiceInfo> = withContext(Dispatchers.IO) {
         val cleanId = voiceId.trim()
@@ -396,7 +552,7 @@ class CartesiaTtsClient(private val context: Context) {
         }
         val apiKey = configuredApiKey()
         if (apiKey.isBlank()) {
-            val msg = "Cartesia API কী সেট করা নেই। AI Studio Secrets প্যানেলে CARTESIA_API_KEY যোগ করুন।"
+            val msg = "Cartesia API Key সংযুক্ত নেই। Settings → API Connect থেকে Cartesia API Key যুক্ত করুন।"
             _status.value = CartesiaStatus.Unconfigured
             return@withContext Result.failure(IllegalStateException(msg))
         }
@@ -442,7 +598,7 @@ class CartesiaTtsClient(private val context: Context) {
     ): Result<CartesiaVoiceInfo> = withContext(Dispatchers.IO) {
         val apiKey = configuredApiKey()
         if (apiKey.isBlank()) {
-            val msg = "Cartesia API কী সেট করা নেই। AI Studio Secrets প্যানেলে CARTESIA_API_KEY যোগ করুন।"
+            val msg = "Cartesia API Key সংযুক্ত নেই। Settings → API Connect থেকে Cartesia API Key যুক্ত করুন।"
             _status.value = CartesiaStatus.Unconfigured
             return@withContext Result.failure(IllegalStateException(msg))
         }
@@ -518,6 +674,7 @@ class CartesiaTtsClient(private val context: Context) {
     suspend fun streamSpeak(
         text: String,
         voiceId: String,
+        ttsModelId: String = "",
         speed: Float = 1.0f,
         languageCode: String = "bn",
         isCustomVoice: Boolean = false,
@@ -526,11 +683,11 @@ class CartesiaTtsClient(private val context: Context) {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val apiKey = configuredApiKey()
         if (apiKey.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Cartesia API key missing"))
+            return@withContext Result.failure(IllegalStateException("Cartesia API Key সংযুক্ত নেই।"))
         }
         val cleanVoiceId = voiceId.trim()
         if (cleanVoiceId.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("No Cartesia voice ID selected"))
+            return@withContext Result.failure(IllegalStateException("কোনো Cartesia ফিমেল ভয়েস নির্বাচিত নেই।"))
         }
 
         val chunks = splitIntoSpeechChunks(text)
@@ -554,7 +711,8 @@ class CartesiaTtsClient(private val context: Context) {
         try {
             track.play()
             tracker.start()
-            val models = listOf("sonic-3", "sonic-2")
+            val models = resolveCandidateModels(ttsModelId)
+            var lastSuccessModel = models.first()
 
             for (chunk in chunks) {
                 if (stopRequested || !currentCoroutineContext().isActive) {
@@ -580,6 +738,7 @@ class CartesiaTtsClient(private val context: Context) {
                         tracker = tracker
                     )
                     if (sseResult.isSuccess) {
+                        lastSuccessModel = modelId
                         chunkStreamed = true
                         break
                     } else {
@@ -592,10 +751,10 @@ class CartesiaTtsClient(private val context: Context) {
                 }
 
                 if (!chunkStreamed) {
-                    // Fallback to WAV /tts/bytes endpoint for reliability on strict proxies
                     val bytesResult = streamSingleChunkViaBytesFallback(
                         chunk = chunk,
                         voiceId = cleanVoiceId,
+                        modelId = lastSuccessModel,
                         speed = speed,
                         languageCode = languageCode,
                         apiKey = apiKey,
@@ -613,19 +772,23 @@ class CartesiaTtsClient(private val context: Context) {
                 runCatching {
                     track.stop()
                 }
+                activeTtsModelId = lastSuccessModel
                 _status.value = CartesiaStatus.Connected(
                     voiceName = (_status.value as? CartesiaStatus.Connected)?.voiceName ?: "Cartesia Sonic",
                     voiceId = cleanVoiceId,
-                    isCustom = isCustomVoice
+                    ttsModelId = lastSuccessModel,
+                    isCustom = isCustomVoice,
+                    testedAtMs = (_status.value as? CartesiaStatus.Connected)?.testedAtMs
                 )
             }
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            Log.w(TAG, "Cartesia streaming failed", e)
-            _status.value = CartesiaStatus.Error(e.localizedMessage ?: "Cartesia ভয়েস প্লেব্যাক ব্যর্থ হয়েছে।")
-            Result.failure(e)
+            val safeMsg = SecretRedactor.sanitize(e.localizedMessage ?: "Cartesia ভয়েস প্লেব্যাক ব্যর্থ হয়েছে।", apiKey)
+            Log.w(TAG, "Cartesia streaming failed: $safeMsg")
+            _status.value = CartesiaStatus.Error(safeMsg)
+            Result.failure(IllegalStateException(safeMsg))
         } finally {
             tracker.stopImmediate()
             if (activeLipSyncTracker === tracker) activeLipSyncTracker = null
@@ -705,6 +868,7 @@ class CartesiaTtsClient(private val context: Context) {
     private suspend fun streamSingleChunkViaBytesFallback(
         chunk: String,
         voiceId: String,
+        modelId: String = "sonic-3",
         speed: Float,
         languageCode: String,
         apiKey: String,
@@ -714,7 +878,7 @@ class CartesiaTtsClient(private val context: Context) {
         val payload = buildTtsJsonPayload(
             chunk = chunk,
             voiceId = voiceId,
-            modelId = "sonic-3",
+            modelId = modelId,
             speed = speed,
             languageCode = languageCode,
             container = "wav"
@@ -1019,6 +1183,7 @@ class CartesiaTtsClient(private val context: Context) {
             stopped = true
             pollJob?.cancel()
             pollJob = null
+            trackerScope.cancel()
             windows.clear()
             onLipSyncFrame(LipSyncFrame())
             onEnergyPulse(0f)
@@ -1191,6 +1356,28 @@ class CartesiaTtsClient(private val context: Context) {
             return runCatching {
                 parseVoiceObject(JSONObject(rawJson))
             }.getOrNull()
+        }
+
+        fun parseTtsModelsJson(rawJson: String): List<String> {
+            return runCatching {
+                val trimmed = rawJson.trim()
+                val arr: JSONArray = when {
+                    trimmed.startsWith("[") -> JSONArray(trimmed)
+                    else -> {
+                        val root = JSONObject(trimmed)
+                        root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+                    }
+                }
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i)
+                        val id = obj?.optString("id")?.ifBlank { obj.optString("name") }?.trim().orEmpty()
+                        if (id.isNotBlank() && ("sonic" in id.lowercase() || "tts" in id.lowercase())) {
+                            add(id)
+                        }
+                    }
+                }.distinct()
+            }.getOrDefault(emptyList())
         }
 
         private fun parseVoiceObject(obj: JSONObject): CartesiaVoiceInfo? {

@@ -17,7 +17,6 @@ import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
 import com.example.data.repository.AiProviderType
-import com.example.data.repository.AyraModelOption
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.ResponseStyle
@@ -64,6 +63,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val screenCaptureStatusText: StateFlow<String> = coordinator.screenCaptureStatusText
     val sessionSnapshot: StateFlow<AssistantSessionSnapshot> = coordinator.sessionSnapshot
     val aiDiagnostics: StateFlow<AiProviderDiagnostics> = coordinator.aiDiagnostics
+    val cartesiaDetectedModels: StateFlow<List<String>> = coordinator.cartesiaDetectedModels
+    val geminiKeyMasked: StateFlow<String> = coordinator.geminiKeyMasked
+    val grokKeyMasked: StateFlow<String> = coordinator.grokKeyMasked
+    val cartesiaKeyMasked: StateFlow<String> = coordinator.cartesiaKeyMasked
     val ambientWakeState: StateFlow<AmbientWakeState> = coordinator.ambientWakeState
     val callCapabilities: StateFlow<CallControlCapabilities> = coordinator.callCapabilities
     val isOrbRunning: StateFlow<Boolean> = FloatingOrbService.isRunning
@@ -173,7 +176,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setScreenAssistanceEnabled(enabled: Boolean) = coordinator.setScreenAssistanceEnabled(enabled)
     fun setNotificationAccessEnabled(enabled: Boolean) = coordinator.setNotificationAccessEnabled(enabled)
-    fun updateModel(option: AyraModelOption) = coordinator.updateModel(option)
+
+    fun testFirebaseBackend() = coordinator.testFirebaseBackend()
+    fun connectGeminiApi(rawKey: String) = coordinator.connectGeminiApi(rawKey)
+    fun reconnectGeminiApi() = coordinator.reconnectGeminiApi()
+    fun disconnectGeminiApi() = coordinator.disconnectGeminiApi()
+    fun selectGeminiModel(modelId: String) = coordinator.selectGeminiModel(modelId)
+
+    fun connectGrokApi(rawKey: String) = coordinator.connectGrokApi(rawKey)
+    fun reconnectGrokApi() = coordinator.reconnectGrokApi()
+    fun disconnectGrokApi() = coordinator.disconnectGrokApi()
+
+    fun connectCartesiaApi(rawKey: String) = coordinator.connectCartesiaApi(rawKey)
+    fun reconnectCartesiaApi() = coordinator.reconnectCartesiaApi()
+    fun disconnectCartesiaApi() = coordinator.disconnectCartesiaApi()
+    fun selectCartesiaTtsModel(modelId: String) = coordinator.selectCartesiaTtsModel(modelId)
+
     fun updatePrimaryAiProvider(provider: AiProviderType) = coordinator.updatePrimaryAiProvider(provider)
     fun updateFallbackAiProvider(provider: AiProviderType?) = coordinator.updateFallbackAiProvider(provider)
     fun updateGrokEnabled(enabled: Boolean) = coordinator.updateGrokEnabled(enabled)

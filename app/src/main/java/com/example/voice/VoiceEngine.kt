@@ -2,7 +2,7 @@ package com.example.voice
 
 import android.content.Context
 import android.content.Intent
-import android.os.Build
+import android.media.AudioTrack
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -10,9 +10,9 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.security.ApiKeyStore
 import com.example.session.AssistantPhase
 import com.example.session.AssistantSessionStateHolder
-import android.media.AudioTrack
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,12 +60,13 @@ sealed interface VoiceUiState {
 
 class VoiceEngine(
     private val context: Context,
-    private val sessionState: AssistantSessionStateHolder? = null
+    private val sessionState: AssistantSessionStateHolder? = null,
+    apiKeyStore: ApiKeyStore? = null
 ) {
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    val cartesiaClient = CartesiaTtsClient(context.applicationContext)
+    val cartesiaClient = CartesiaTtsClient(context.applicationContext, apiKeyStore)
     val voiceRecorderHelper = VoiceRecorderHelper(context.applicationContext)
 
     private val _state = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
@@ -82,7 +83,15 @@ class VoiceEngine(
 
     val cartesiaStatus: StateFlow<CartesiaStatus> = cartesiaClient.status
     val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = cartesiaClient.femaleVoices
+    val cartesiaDetectedModels: StateFlow<List<String>> = cartesiaClient.detectedModels
     val voiceCloneClipState: StateFlow<VoiceCloneClipState> = voiceRecorderHelper.clipState
+
+    /**
+     * Hook invoked right before SpeechRecognizer.startListening() so AmbientWakeAudioEngine
+     * can cleanly release AudioRecord hardware without touching system volume settings.
+     */
+    var onBeforeStartListening: (suspend () -> Unit)? = null
+    var onRecognitionEnded: (() -> Unit)? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -90,15 +99,24 @@ class VoiceEngine(
     private val completionCallbacks = ConcurrentHashMap<String, () -> Unit>()
     private val utteranceTextMap = ConcurrentHashMap<String, String>()
     private var speakJob: Job? = null
+    private var startListeningJob: Job? = null
     private var streamingQueueChannel: Channel<String>? = null
     private var streamingConsumerJob: Job? = null
     private var streamingAudioTrack: AudioTrack? = null
+
+    @Volatile
+    private var isRecognitionActive: Boolean = false
+    private var activeLocaleTag: String = "bn-BD"
+    private var retriedLocaleFallback: Boolean = false
 
     private var lastSpokenHash: Int = 0
     private var lastSpokenAtMs: Long = 0L
 
     val isSpeechRecognitionAvailable: Boolean
         get() = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+
+    val isCurrentlyListening: Boolean
+        get() = isRecognitionActive || _state.value is VoiceUiState.Listening
 
     fun initializeTtsIfNeeded() {
         if (tts != null) return
@@ -168,11 +186,31 @@ class VoiceEngine(
         }
     }
 
+    suspend fun connectCartesia(
+        apiKeyOverride: String? = null,
+        preferredVoiceId: String = "",
+        preferredModelId: String = ""
+    ): Result<CartesiaDetectionResult> {
+        return cartesiaClient.connectAndAutoDetect(
+            apiKeyOverride = apiKeyOverride,
+            preferredVoiceId = preferredVoiceId,
+            preferredModelId = preferredModelId
+        )
+    }
+
+    fun disconnectCartesia() {
+        cartesiaClient.disconnect()
+    }
+
     suspend fun verifyCartesiaConnection(
         preferredVoiceId: String = "",
+        preferredModelId: String = "",
         onVoiceSelected: ((CartesiaVoiceInfo) -> Unit)? = null
     ): Result<CartesiaVoiceInfo> {
-        val result = cartesiaClient.verifyConnectionAndFetchFemaleVoices(preferredVoiceId)
+        val result = cartesiaClient.verifyConnectionAndFetchFemaleVoices(
+            preferredVoiceId = preferredVoiceId,
+            preferredModelId = preferredModelId
+        )
         result.onSuccess { chosen ->
             onVoiceSelected?.invoke(chosen)
         }
@@ -230,7 +268,7 @@ class VoiceEngine(
         preferredLocaleTag: String = "bn-BD",
         onResult: (String, DetectedLanguage) -> Unit
     ) {
-        if (_state.value is VoiceUiState.Listening) {
+        if (isCurrentlyListening) {
             onFinalSpeechResult = onResult
             return
         }
@@ -246,8 +284,19 @@ class VoiceEngine(
         }
 
         onFinalSpeechResult = onResult
+        retriedLocaleFallback = false
+        activeLocaleTag = preferredLocaleTag
 
+        startListeningJob?.cancel()
+        startListeningJob = engineScope.launch {
+            runCatching { onBeforeStartListening?.invoke() }
+            launchRecognizerInternal(preferredLocaleTag)
+        }
+    }
+
+    private fun launchRecognizerInternal(localeTag: String) {
         try {
+            activeLocaleTag = localeTag
             if (speechRecognizer == null) {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                     setRecognitionListener(createRecognitionListener())
@@ -256,28 +305,50 @@ class VoiceEngine(
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, preferredLocaleTag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, preferredLocaleTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             }
+            isRecognitionActive = true
             _state.value = VoiceUiState.Listening()
             sessionState?.setListening("", 0f)
             speechRecognizer?.startListening(intent)
         } catch (e: SecurityException) {
+            isRecognitionActive = false
+            destroyBrokenRecognizer()
             Log.e(TAG, "Missing microphone permission", e)
             val msg = "ভয়েস কমান্ড শুনতে মাইক্রোফোন অনুমতি প্রয়োজন।"
             _state.value = VoiceUiState.Error(msg)
             sessionState?.setError(msg)
+            onRecognitionEnded?.invoke()
         } catch (e: Exception) {
+            isRecognitionActive = false
+            destroyBrokenRecognizer()
             Log.e(TAG, "Failed to start speech recognizer", e)
             val msg = "ভয়েস শোনা শুরু করা যায়নি।"
             _state.value = VoiceUiState.Error(msg)
             sessionState?.setError(msg)
+            onRecognitionEnded?.invoke()
         }
     }
 
+    private fun destroyBrokenRecognizer() {
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+    }
+
     fun stopListening() {
+        startListeningJob?.cancel()
+        startListeningJob = null
+
+        // Guard: NEVER call SpeechRecognizer.stopListening() while idle (prevents repeated mic beep/chime!)
+        val wasListening = isRecognitionActive || _state.value is VoiceUiState.Listening
+        if (!wasListening) {
+            return
+        }
+
+        isRecognitionActive = false
         runCatching {
             speechRecognizer?.stopListening()
         }
@@ -287,6 +358,7 @@ class VoiceEngine(
         if (sessionState?.snapshot?.value?.phase == AssistantPhase.LISTENING) {
             sessionState.setIdle()
         }
+        onRecognitionEnded?.invoke()
     }
 
     fun speak(
@@ -294,18 +366,14 @@ class VoiceEngine(
         languageTag: String = "bn",
         preferredVoiceName: String = "",
         preferredCartesiaVoiceId: String = "",
+        ttsModelId: String = "",
         isCustomVoiceActive: Boolean = false,
         speechSpeed: Float = 1.0f,
         allowRepeat: Boolean = false,
         onCartesiaDefaultResolved: ((CartesiaVoiceInfo) -> Unit)? = null,
         onComplete: (() -> Unit)? = null
     ) {
-        val cleanText = text
-            .replace("```", " ")
-            .replace("**", "")
-            .replace("##", "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val cleanText = sanitizeSpeechText(text)
         if (cleanText.isBlank()) {
             onComplete?.invoke()
             return
@@ -314,42 +382,48 @@ class VoiceEngine(
         val now = System.currentTimeMillis()
         val hash = cleanText.hashCode()
         if (!allowRepeat && hash == lastSpokenHash && (now - lastSpokenAtMs) < 1500L) {
+            onComplete?.invoke()
             return
         }
         lastSpokenHash = hash
         lastSpokenAtMs = now
 
         // Never listen while speaking, and never overlap two speech outputs
-        stopListening()
+        if (isCurrentlyListening) {
+            stopListening()
+        }
         stopSpeaking()
         initializeTtsIfNeeded()
 
         val preview = cleanText.take(80)
 
         speakJob = engineScope.launch {
-            // 1. Try Cartesia Sonic AI Voice first (Custom Voice if active, otherwise Default Female)
-            if (cartesiaClient.isConfigured()) {
-                var targetVoiceId = preferredCartesiaVoiceId.trim()
-                var usingCustom = isCustomVoiceActive && targetVoiceId.isNotBlank()
+            try {
+                // 1. Try Cartesia Sonic AI Voice first (only if user configured Cartesia API Key)
+                if (cartesiaClient.isConfigured()) {
+                    var targetVoiceId = preferredCartesiaVoiceId.trim()
+                    var usingCustom = isCustomVoiceActive && targetVoiceId.isNotBlank()
 
-                if (targetVoiceId.isBlank()) {
-                    val fetched = cartesiaClient.verifyConnectionAndFetchFemaleVoices()
-                    fetched.onSuccess { info ->
-                        targetVoiceId = info.voiceId
-                        usingCustom = false
-                        onCartesiaDefaultResolved?.invoke(info)
+                    if (targetVoiceId.isBlank()) {
+                        val fetched = cartesiaClient.verifyConnectionAndFetchFemaleVoices(
+                            preferredModelId = ttsModelId
+                        )
+                        fetched.onSuccess { info ->
+                            targetVoiceId = info.voiceId
+                            usingCustom = false
+                            onCartesiaDefaultResolved?.invoke(info)
+                        }
                     }
-                }
 
-                if (targetVoiceId.isNotBlank()) {
-                    val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
-                    _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
-                    sessionState?.setSpeaking(cleanText, 0.55f)
+                    if (targetVoiceId.isNotBlank()) {
+                        val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
+                        _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
+                        sessionState?.setSpeaking(cleanText, 0.55f)
 
-                    try {
                         val streamRes = cartesiaClient.streamSpeak(
                             text = cleanText,
                             voiceId = targetVoiceId,
+                            ttsModelId = ttsModelId,
                             speed = speechSpeed,
                             languageCode = languageTag,
                             isCustomVoice = usingCustom,
@@ -363,24 +437,30 @@ class VoiceEngine(
                             onComplete?.invoke()
                             return@launch
                         }
-                    } catch (_: CancellationException) {
-                        // Interrupted intentionally by user or new utterance
-                        sessionState?.pulseLipSyncFrame(LipSyncFrame())
-                        _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
-                        sessionState?.setIdle()
-                        return@launch
                     }
                 }
-            }
 
-            // 2. Offline / fallback strictly to Native Android Female TTS (NEVER Male voice!)
-            speakWithNativeFemaleFallback(
-                cleanText = cleanText,
-                preview = preview,
-                preferredVoiceName = preferredVoiceName,
-                speechSpeed = speechSpeed,
-                onComplete = onComplete
-            )
+                // 2. Offline / fallback strictly to Native Android Female TTS (NEVER Male voice!)
+                speakWithNativeFemaleFallback(
+                    cleanText = cleanText,
+                    preview = preview,
+                    preferredVoiceName = preferredVoiceName,
+                    speechSpeed = speechSpeed,
+                    onComplete = onComplete
+                )
+            } catch (_: CancellationException) {
+                sessionState?.pulseLipSyncFrame(LipSyncFrame())
+                _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
+                if (sessionState?.snapshot?.value?.phase == AssistantPhase.SPEAKING) {
+                    sessionState.setIdle()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Unexpected speak error", e)
+                sessionState?.pulseLipSyncFrame(LipSyncFrame())
+                _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
+                sessionState?.setIdle()
+                onComplete?.invoke()
+            }
         }
     }
 
@@ -402,7 +482,6 @@ class VoiceEngine(
 
         val femaleVoice = FemaleVoicePolicy.selectBestNativeFemaleVoice(engine.voices, preferredVoiceName)
         if (femaleVoice == null) {
-            // STRICT POLICY: Never fall back to a Male voice; inform user honestly in Bengali
             val msg = "ফিমেল ভয়েস বর্তমানে পাওয়া যাচ্ছে না (Cartesia AI বা ফিমেল সিস্টেম ভয়েস অনুপস্থিত)।"
             _nativeFemaleStatus.value = NativeFemaleTtsStatus.NoFemaleVoiceFound
             _state.value = VoiceUiState.Unavailable(msg)
@@ -438,11 +517,14 @@ class VoiceEngine(
         languageTag: String = "bn",
         preferredVoiceName: String = "",
         preferredCartesiaVoiceId: String = "",
+        ttsModelId: String = "",
         isCustomVoiceActive: Boolean = false,
         speechSpeed: Float = 1.0f,
         onCartesiaDefaultResolved: ((CartesiaVoiceInfo) -> Unit)? = null
     ) {
-        stopListening()
+        if (isCurrentlyListening) {
+            stopListening()
+        }
         stopSpeaking()
         initializeTtsIfNeeded()
 
@@ -458,7 +540,9 @@ class VoiceEngine(
 
             try {
                 if (cartesiaAvailable && resolvedCartesiaId.isBlank()) {
-                    cartesiaClient.verifyConnectionAndFetchFemaleVoices().onSuccess { info ->
+                    cartesiaClient.verifyConnectionAndFetchFemaleVoices(
+                        preferredModelId = ttsModelId
+                    ).onSuccess { info ->
                         resolvedCartesiaId = info.voiceId
                         usingCustom = false
                         onCartesiaDefaultResolved?.invoke(info)
@@ -490,6 +574,7 @@ class VoiceEngine(
                                 track = track,
                                 text = clean,
                                 voiceId = resolvedCartesiaId,
+                                ttsModelId = ttsModelId,
                                 speed = speechSpeed,
                                 languageCode = languageTag,
                                 isCustomVoice = usingCustom,
@@ -615,6 +700,7 @@ class VoiceEngine(
 
     private fun createRecognitionListener() = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            isRecognitionActive = true
             _state.value = VoiceUiState.Listening()
             sessionState?.setListening("", 0f)
         }
@@ -631,9 +717,33 @@ class VoiceEngine(
 
         override fun onBufferReceived(buffer: ByteArray?) {}
 
-        override fun onEndOfSpeech() {}
+        override fun onEndOfSpeech() {
+            isRecognitionActive = false
+        }
 
         override fun onError(error: Int) {
+            isRecognitionActive = false
+            val needsRecognizerReset = error == SpeechRecognizer.ERROR_AUDIO ||
+                error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+
+            if (needsRecognizerReset) {
+                destroyBrokenRecognizer()
+            }
+
+            if (!retriedLocaleFallback &&
+                activeLocaleTag == "bn-BD" &&
+                (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+            ) {
+                retriedLocaleFallback = true
+                Log.i(TAG, "bn-BD unavailable on device recognizer; retrying once with bn-IN")
+                launchRecognizerInternal("bn-IN")
+                return
+            }
+
             val message = when (error) {
                 SpeechRecognizer.ERROR_AUDIO -> "অডিও রেকর্ডিং সমস্যা হয়েছে।"
                 SpeechRecognizer.ERROR_CLIENT -> "ভয়েস শোনা বন্ধ হয়েছে।"
@@ -644,6 +754,8 @@ class VoiceEngine(
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ভয়েস সিস্টেম ব্যস্ত আছে, একটু পরে চেষ্টা করো।"
                 SpeechRecognizer.ERROR_SERVER -> "ভয়েস সার্ভার পাওয়া যাচ্ছে না।"
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "কোনো কথা শোনা যায়নি।"
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                    "এই ডিভাইসে বাংলা ভয়েস প্যাক পাওয়া যায়নি।"
                 else -> "ভয়েস ইনপুট ত্রুটি ($error)।"
             }
             Log.w(TAG, "SpeechRecognizer error $error: $message")
@@ -654,13 +766,16 @@ class VoiceEngine(
                 _state.value = VoiceUiState.Error(message)
                 sessionState?.setError(message)
             }
+            onRecognitionEnded?.invoke()
         }
 
         override fun onResults(results: Bundle?) {
+            isRecognitionActive = false
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val best = matches?.firstOrNull()?.trim().orEmpty()
             _state.value = VoiceUiState.Idle
             sessionState?.setIdle()
+            onRecognitionEnded?.invoke()
             if (best.isNotBlank()) {
                 val lang = detectLanguage(best)
                 onFinalSpeechResult?.invoke(best, lang)
@@ -684,11 +799,13 @@ class VoiceEngine(
     }
 
     fun release() {
+        startListeningJob?.cancel()
+        startListeningJob = null
+        isRecognitionActive = false
         stopSpeaking()
         voiceRecorderHelper.release()
         engineScope.cancel()
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
+        destroyBrokenRecognizer()
         runCatching {
             tts?.stop()
             tts?.shutdown()

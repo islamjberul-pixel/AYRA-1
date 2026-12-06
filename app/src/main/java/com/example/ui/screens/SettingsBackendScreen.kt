@@ -25,10 +25,13 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
@@ -41,6 +44,8 @@ import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -48,6 +53,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -63,15 +69,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.action.CallControlCapabilities
 import com.example.ai.AiProviderDiagnostics
 import com.example.ai.ProviderHealthStatus
+import com.example.data.firebase.AuthConnectionState
+import com.example.data.firebase.BackendStatus
+import com.example.data.firebase.RtdbConnectionState
 import com.example.data.repository.AiProviderType
-import com.example.data.repository.AyraModelOption
 import com.example.data.repository.AyraSettings
-import com.example.data.repository.GrokModelOption
 import com.example.data.repository.LowEndModeOption
 import com.example.session.VoiceCloneUiState
 import com.example.ui.components.AyraGlassCard
@@ -91,14 +101,18 @@ import com.example.voice.CartesiaVoiceInfo
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceCloneClipState
 import com.example.voice.VoiceOption
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsBackendScreen(
     settings: AyraSettings,
+    backendStatus: BackendStatus = BackendStatus(),
     cartesiaStatus: CartesiaStatus,
     cartesiaFemaleVoices: List<CartesiaVoiceInfo>,
+    cartesiaDetectedModels: List<String> = emptyList(),
     voiceCloneClipState: VoiceCloneClipState,
     voiceCloneUiState: VoiceCloneUiState,
     nativeFemaleStatus: NativeFemaleTtsStatus,
@@ -106,6 +120,9 @@ fun SettingsBackendScreen(
     isScreenCaptureActive: Boolean,
     screenCaptureStatusText: String,
     aiDiagnostics: AiProviderDiagnostics = AiProviderDiagnostics(),
+    geminiKeyMasked: String = "",
+    grokKeyMasked: String = "",
+    cartesiaKeyMasked: String = "",
     ambientWakeState: AmbientWakeState = AmbientWakeState(),
     callCapabilities: CallControlCapabilities = CallControlCapabilities(
         hasCallPhonePermission = false,
@@ -121,6 +138,7 @@ fun SettingsBackendScreen(
     onUpdateFloatingOrb: (Boolean) -> Unit,
     onUpdatePreferredBackupVoice: (String) -> Unit,
     onSelectCartesiaVoice: (CartesiaVoiceInfo) -> Unit,
+    onSelectCartesiaTtsModel: (String) -> Unit = {},
     onUpdateVoiceSpeed: (Float) -> Unit,
     onVerifyCartesia: () -> Unit,
     onPreviewFemaleVoice: () -> Unit,
@@ -137,9 +155,20 @@ fun SettingsBackendScreen(
     onStartScreenCapture: () -> Unit,
     onStopScreenCapture: () -> Unit,
     onUpdateTrustedWhatsAppSend: (Boolean) -> Unit,
+    onSetCloudSyncEnabled: (Boolean) -> Unit = {},
+    onTestFirebaseBackend: () -> Unit = {},
+    onConnectGeminiApi: (String) -> Unit = {},
+    onReconnectGeminiApi: () -> Unit = {},
+    onDisconnectGeminiApi: () -> Unit = {},
+    onSelectGeminiModel: (String) -> Unit = {},
+    onConnectGrokApi: (String) -> Unit = {},
+    onReconnectGrokApi: () -> Unit = {},
+    onDisconnectGrokApi: () -> Unit = {},
+    onConnectCartesiaApi: (String) -> Unit = {},
+    onReconnectCartesiaApi: () -> Unit = {},
+    onDisconnectCartesiaApi: () -> Unit = {},
     onUpdatePrimaryAiProvider: (AiProviderType) -> Unit = {},
     onUpdateFallbackAiProvider: (AiProviderType?) -> Unit = {},
-    onUpdateGeminiModel: (AyraModelOption) -> Unit = {},
     onUpdateGrokEnabled: (Boolean) -> Unit = {},
     onUpdateGrokModelId: (String) -> Unit = {},
     onTestGeminiConnection: () -> Unit = {},
@@ -157,6 +186,9 @@ fun SettingsBackendScreen(
     var nameDraft by remember(settings.userPreferredName) { mutableStateOf(settings.userPreferredName) }
     var cloneVoiceNameDraft by remember { mutableStateOf("আমার AYRA ভয়েস") }
     var privateVoiceIdDraft by remember(settings.customVoiceId) { mutableStateOf(settings.customVoiceId) }
+    var geminiApiKeyInput by remember { mutableStateOf("") }
+    var grokApiKeyInput by remember { mutableStateOf("") }
+    var cartesiaApiKeyInput by remember { mutableStateOf("") }
     var grokModelDraft by remember(settings.grokModelId) { mutableStateOf(settings.grokModelId) }
     var consentChecked by remember { mutableStateOf(false) }
 
@@ -187,6 +219,268 @@ fun SettingsBackendScreen(
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )
+                }
+
+                // 0A. System Status Dashboard (12-item API-first Live Overview)
+                item {
+                    val cartesiaTestedMs = (cartesiaStatus as? CartesiaStatus.Connected)?.testedAtMs
+                    val latestTestMs = listOfNotNull(
+                        aiDiagnostics.lastAiTestAt,
+                        backendStatus.lastTestedAt,
+                        cartesiaTestedMs
+                    ).maxOrNull()
+
+                    val firebaseSummary = when {
+                        !backendStatus.isFirebaseAppInitialized -> "কনফিগার নেই"
+                        backendStatus.rtdbState is RtdbConnectionState.Connected &&
+                            backendStatus.authState is AuthConnectionState.Authenticated -> "সংযুক্ত (Auth + RTDB)"
+                        backendStatus.rtdbState is RtdbConnectionState.Error -> "ত্রুটি"
+                        backendStatus.authState is AuthConnectionState.ConfigurationRequired -> "Auth সেটআপ প্রয়োজন"
+                        backendStatus.cloudSyncEnabled -> "সংযোগ চলছে..."
+                        else -> "প্রস্তুত (লোকাল মোড)"
+                    }
+                    val geminiSummary = when (val g = aiDiagnostics.geminiHealth) {
+                        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+                        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
+                        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
+                        is ProviderHealthStatus.Connected -> "সংযুক্ত"
+                        is ProviderHealthStatus.Failed -> "ব্যর্থ"
+                    }
+                    val grokSummary = when (val g = aiDiagnostics.grokHealth) {
+                        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+                        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
+                        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
+                        is ProviderHealthStatus.Connected -> "সংযুক্ত"
+                        is ProviderHealthStatus.Failed -> "ব্যর্থ"
+                    }
+                    val cartesiaSummary = when (cartesiaStatus) {
+                        CartesiaStatus.Unconfigured -> "সংযুক্ত নয়"
+                        CartesiaStatus.Connecting -> "পরীক্ষা চলছে..."
+                        is CartesiaStatus.Connected -> "সংযুক্ত"
+                        is CartesiaStatus.Error -> "ব্যর্থ"
+                    }
+                    val sanitizedErrors = listOfNotNull(
+                        aiDiagnostics.geminiLastError?.let { "Gemini: $it" },
+                        aiDiagnostics.grokLastError?.let { "Grok: $it" },
+                        (cartesiaStatus as? CartesiaStatus.Error)?.message?.let { "Cartesia: $it" },
+                        backendStatus.lastErrorMessage?.takeIf { backendStatus.cloudSyncEnabled }?.let { "Firebase: $it" }
+                    ).joinToString(" | ")
+
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraCyanHighlight.copy(alpha = 0.55f),
+                        modifier = Modifier.testTag("system_status_dashboard_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Filled.Info, contentDescription = null, tint = AyraCyanHighlight)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "সিস্টেম স্ট্যাটাস ড্যাশবোর্ড",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            DashboardLine("Firebase", firebaseSummary)
+                            DashboardLine("Gemini", geminiSummary)
+                            DashboardLine("Gemini মডেল", settings.effectiveGeminiModelLabel())
+                            DashboardLine("Grok", grokSummary)
+                            DashboardLine("Grok মডেল", settings.effectiveGrokModelLabel())
+                            DashboardLine("Primary AI", settings.primaryAiProvider.label)
+                            DashboardLine("Fallback AI", settings.fallbackAiProvider?.label ?: "বন্ধ")
+                            DashboardLine("Cartesia", cartesiaSummary)
+                            DashboardLine("ফিমেল ভয়েস", settings.effectiveCartesiaVoiceName().ifBlank { "নির্বাচিত নয়" })
+                            DashboardLine("TTS মডেল", settings.cartesiaTtsModelId.ifBlank { "নির্বাচিত নয়" })
+                            DashboardLine("শেষ পরীক্ষা", formatDashboardTimestamp(latestTestMs))
+                            DashboardLine(
+                                label = "ত্রুটি তথ্য",
+                                value = sanitizedErrors.ifBlank { "কোনো ত্রুটি নেই" },
+                                valueColor = if (sanitizedErrors.isNotBlank()) AyraError else AyraSuccess
+                            )
+                        }
+                    }
+                }
+
+                // 0B. Firebase Realtime Database & Auth Card
+                item {
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraSapphireBlue.copy(alpha = 0.5f),
+                        modifier = Modifier.testTag("firebase_settings_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Filled.CloudDone, contentDescription = null, tint = AyraCyanHighlight)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Firebase Realtime Database ও Auth",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            Text(
+                                text = "Project: ${backendStatus.firebaseProjectId.ifBlank { "earn-money-e8092" }}\n" +
+                                    "RTDB: ${backendStatus.configuredDatabaseUrl.ifBlank { "https://earn-money-e8092-default-rtdb.firebaseio.com" }}\n" +
+                                    "শুধুমাত্র Firebase Authentication ও Realtime Database ব্যবহৃত হচ্ছে (Cloud Firestore বন্ধ)।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            SettingToggleRow(
+                                title = "ক্লাউড সিঙ্ক (Firebase RTDB)",
+                                subtitle = "চ্যাট, নোট, রিমাইন্ডার ও স্মৃতি Firebase-এ সিঙ্ক করুন (API Key কখনোই আপলোড হয় না)।",
+                                checked = settings.cloudSyncEnabled,
+                                onCheckedChange = onSetCloudSyncEnabled,
+                                testTag = "cloud_sync_switch"
+                            )
+                            OutlinedButton(
+                                onClick = onTestFirebaseBackend,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("test_firebase_button")
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Firebase সংযোগ পরীক্ষা ও সিঙ্ক")
+                            }
+                        }
+                    }
+                }
+
+                // 0C. API Connect Hub (User-supplied Keys via Android Keystore AES-GCM)
+                item {
+                    val geminiConnected = aiDiagnostics.geminiHealth is ProviderHealthStatus.Connected
+                    val grokConnected = aiDiagnostics.grokHealth is ProviderHealthStatus.Connected
+                    val cartesiaConnected = cartesiaStatus is CartesiaStatus.Connected
+
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraMetallicPurple.copy(alpha = 0.55f),
+                        modifier = Modifier.testTag("api_connect_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Filled.Key, contentDescription = null, tint = AyraCyanHighlight)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "API Connect (সুরক্ষিত লোকাল কী স্টোর)",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            Text(
+                                text = "আপনার নিজস্ব API Key দিন। সব কী কেবল এই ডিভাইসে Android Keystore AES-256-GCM দ্বারা এনক্রিপ্টেড অবস্থায় সংরক্ষিত থাকে।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            ApiKeyConnectBlock(
+                                title = "Google Gemini API",
+                                placeholder = "AIza... (Gemini API Key)",
+                                inputValue = geminiApiKeyInput,
+                                onInputChange = { geminiApiKeyInput = it },
+                                maskedSavedKey = geminiKeyMasked,
+                                isConnected = geminiConnected,
+                                isChecking = aiDiagnostics.geminiHealth is ProviderHealthStatus.Checking,
+                                statusDetail = when (val st = aiDiagnostics.geminiHealth) {
+                                    is ProviderHealthStatus.Connected -> st.detail
+                                    is ProviderHealthStatus.Failed -> st.error
+                                    ProviderHealthStatus.Checking -> "মডেল যাচাই চলছে..."
+                                    ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
+                                    ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+                                },
+                                isError = aiDiagnostics.geminiHealth is ProviderHealthStatus.Failed,
+                                testTagPrefix = "gemini_api",
+                                onConnect = {
+                                    val key = geminiApiKeyInput.trim()
+                                    if (key.isNotBlank()) {
+                                        onConnectGeminiApi(key)
+                                        geminiApiKeyInput = ""
+                                    } else {
+                                        onReconnectGeminiApi()
+                                    }
+                                },
+                                onDisconnect = {
+                                    geminiApiKeyInput = ""
+                                    onDisconnectGeminiApi()
+                                }
+                            )
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            ApiKeyConnectBlock(
+                                title = "xAI Grok API",
+                                placeholder = "xai-... (Grok API Key)",
+                                inputValue = grokApiKeyInput,
+                                onInputChange = { grokApiKeyInput = it },
+                                maskedSavedKey = grokKeyMasked,
+                                isConnected = grokConnected,
+                                isChecking = aiDiagnostics.grokHealth is ProviderHealthStatus.Checking,
+                                statusDetail = when (val st = aiDiagnostics.grokHealth) {
+                                    is ProviderHealthStatus.Connected -> st.detail
+                                    is ProviderHealthStatus.Failed -> st.error
+                                    ProviderHealthStatus.Checking -> "মডেল যাচাই চলছে..."
+                                    ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
+                                    ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+                                },
+                                isError = aiDiagnostics.grokHealth is ProviderHealthStatus.Failed,
+                                testTagPrefix = "grok_api",
+                                onConnect = {
+                                    val key = grokApiKeyInput.trim()
+                                    if (key.isNotBlank()) {
+                                        onConnectGrokApi(key)
+                                        grokApiKeyInput = ""
+                                    } else {
+                                        onReconnectGrokApi()
+                                    }
+                                },
+                                onDisconnect = {
+                                    grokApiKeyInput = ""
+                                    onDisconnectGrokApi()
+                                }
+                            )
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            ApiKeyConnectBlock(
+                                title = "Cartesia Voice API",
+                                placeholder = "sk_car_... (Cartesia API Key)",
+                                inputValue = cartesiaApiKeyInput,
+                                onInputChange = { cartesiaApiKeyInput = it },
+                                maskedSavedKey = cartesiaKeyMasked,
+                                isConnected = cartesiaConnected,
+                                isChecking = cartesiaStatus is CartesiaStatus.Connecting,
+                                statusDetail = when (cartesiaStatus) {
+                                    is CartesiaStatus.Connected ->
+                                        "সংযুক্ত • ${cartesiaStatus.voiceName} (${cartesiaStatus.ttsModelId.ifBlank { "auto" }})"
+                                    is CartesiaStatus.Error -> cartesiaStatus.message
+                                    CartesiaStatus.Connecting -> "ফিমেল ভয়েস ও TTS মডেল যাচাই চলছে..."
+                                    CartesiaStatus.Unconfigured -> "সংযুক্ত নয় (অফলাইন ফিমেল TTS ব্যাকআপ)"
+                                },
+                                isError = cartesiaStatus is CartesiaStatus.Error,
+                                testTagPrefix = "cartesia_api",
+                                onConnect = {
+                                    val key = cartesiaApiKeyInput.trim()
+                                    if (key.isNotBlank()) {
+                                        onConnectCartesiaApi(key)
+                                        cartesiaApiKeyInput = ""
+                                    } else {
+                                        onReconnectCartesiaApi()
+                                    }
+                                },
+                                onDisconnect = {
+                                    cartesiaApiKeyInput = ""
+                                    onDisconnectCartesiaApi()
+                                }
+                            )
+                        }
+                    }
                 }
 
                 // 1. Cartesia Sonic AI Female Voice Settings
@@ -302,6 +596,24 @@ fun SettingsBackendScreen(
                                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("ভয়েস টেস্ট")
+                                }
+                            }
+
+                            val activeCartesiaModels = cartesiaDetectedModels.ifEmpty { settings.cartesiaAvailableTtsModels }
+                            if (activeCartesiaModels.isNotEmpty()) {
+                                Text(
+                                    text = "সনাক্তকৃত Cartesia TTS মডেল",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    activeCartesiaModels.forEachIndexed { idx, modelId ->
+                                        FilterChip(
+                                            selected = settings.cartesiaTtsModelId == modelId,
+                                            onClick = { onSelectCartesiaTtsModel(modelId) },
+                                            label = { Text(modelId) },
+                                            modifier = Modifier.testTag("cartesia_tts_model_chip_$idx")
+                                        )
+                                    }
                                 }
                             }
 
@@ -922,26 +1234,61 @@ fun SettingsBackendScreen(
                                 }
                             }
 
+                            val geminiDetectedList = aiDiagnostics.detectedGeminiModels
+                            val geminiFallbackIds = settings.geminiAvailableModels
                             Text(
-                                text = "Google Gemini মডেল (Firebase AI Logic — কোনো API কী লাগে না)",
+                                text = "Google Gemini মডেল (স্বয়ংক্রিয়ভাবে সনাক্তকৃত)",
                                 style = MaterialTheme.typography.labelLarge
                             )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                AyraModelOption.entries.forEach { opt ->
-                                    FilterChip(
-                                        selected = settings.selectedModel == opt,
-                                        onClick = { onUpdateGeminiModel(opt) },
-                                        label = { Text(opt.displayName) },
-                                        modifier = Modifier.testTag("gemini_model_${opt.name.lowercase()}")
+                            if (geminiDetectedList.isEmpty() && geminiFallbackIds.isEmpty()) {
+                                Text(
+                                    text = "কোনো Gemini মডেল এখনো সনাক্ত হয়নি। উপরের API Connect কার্ড থেকে Gemini API Key দিয়ে Connect চাপুন।",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (geminiDetectedList.isNotEmpty()) {
+                                        geminiDetectedList.take(8).forEachIndexed { idx, model ->
+                                            FilterChip(
+                                                selected = settings.geminiModelId == model.id,
+                                                onClick = { onSelectGeminiModel(model.id) },
+                                                label = { Text(model.displayName) },
+                                                modifier = Modifier.testTag("gemini_model_chip_$idx")
+                                            )
+                                        }
+                                    } else {
+                                        geminiFallbackIds.take(8).forEachIndexed { idx, modelId ->
+                                            FilterChip(
+                                                selected = settings.geminiModelId == modelId,
+                                                onClick = { onSelectGeminiModel(modelId) },
+                                                label = { Text(modelId) },
+                                                modifier = Modifier.testTag("gemini_model_chip_$idx")
+                                            )
+                                        }
+                                    }
+                                }
+                                val selectedInfo = geminiDetectedList.firstOrNull { it.id == settings.geminiModelId }
+                                if (selectedInfo != null) {
+                                    val caps = buildList {
+                                        if (selectedInfo.supportsTextGeneration) add("Text")
+                                        if (selectedInfo.supportsStreaming) add("Stream")
+                                        if (selectedInfo.supportsJsonMode) add("JSON")
+                                        if (selectedInfo.supportsVision) add("Vision")
+                                    }.joinToString(" • ")
+                                    Text(
+                                        text = "নির্বাচিত: ${selectedInfo.id} ($caps)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AyraCyanHighlight
                                     )
                                 }
                             }
 
                             val geminiText = when (val st = aiDiagnostics.geminiHealth) {
-                                ProviderHealthStatus.Ready -> "Gemini: প্রস্তুত"
+                                ProviderHealthStatus.Ready -> "Gemini: কী সংরক্ষিত — পরীক্ষা করুন"
                                 ProviderHealthStatus.Checking -> "Gemini: পরীক্ষা চলছে..."
-                                ProviderHealthStatus.Unconfigured -> "Gemini: কনফিগার করা নেই"
-                                is ProviderHealthStatus.Connected -> "Gemini সংযুক্ত: ${st.detail}"
+                                ProviderHealthStatus.Unconfigured -> "Gemini: API Key সংযুক্ত নেই"
+                                is ProviderHealthStatus.Connected -> st.detail
                                 is ProviderHealthStatus.Failed -> "Gemini ত্রুটি: ${st.error}"
                             }
                             Text(
@@ -966,24 +1313,33 @@ fun SettingsBackendScreen(
 
                             SettingToggleRow(
                                 title = "xAI Grok চালু রাখুন",
-                                subtitle = "AI Studio Secrets-এ GROK_API_KEY সেট করা থাকলে ব্যাকআপ বা প্রাথমিক হিসেবে কাজ করবে।",
+                                subtitle = "API Connect-এ Grok API Key যুক্ত থাকলে প্রাথমিক বা স্বয়ংক্রিয় ব্যাকআপ হিসেবে কাজ করবে।",
                                 checked = settings.grokEnabled,
                                 onCheckedChange = onUpdateGrokEnabled,
                                 testTag = "grok_enabled_switch"
                             )
 
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                GrokModelOption.entries.forEach { opt ->
-                                    FilterChip(
-                                        selected = settings.grokModelId == opt.modelId,
-                                        onClick = {
-                                            grokModelDraft = opt.modelId
-                                            onUpdateGrokModelId(opt.modelId)
-                                        },
-                                        label = { Text(opt.displayName) },
-                                        modifier = Modifier.testTag("grok_model_${opt.name.lowercase()}")
-                                    )
+                            val grokDetected = aiDiagnostics.detectedGrokModels.ifEmpty { settings.grokAvailableModels }
+                            if (grokDetected.isNotEmpty()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    grokDetected.take(8).forEachIndexed { idx, modelId ->
+                                        FilterChip(
+                                            selected = settings.grokModelId == modelId,
+                                            onClick = {
+                                                grokModelDraft = modelId
+                                                onUpdateGrokModelId(modelId)
+                                            },
+                                            label = { Text(modelId) },
+                                            modifier = Modifier.testTag("grok_model_chip_$idx")
+                                        )
+                                    }
                                 }
+                            } else {
+                                Text(
+                                    text = "Grok Connect করলে উপলব্ধ মডেলগুলো এখানে স্বয়ংক্রিয়ভাবে দেখাবে।",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
 
                             Row(
@@ -994,7 +1350,7 @@ fun SettingsBackendScreen(
                                 OutlinedTextField(
                                     value = grokModelDraft,
                                     onValueChange = { grokModelDraft = it },
-                                    label = { Text("Grok Model ID") },
+                                    label = { Text("Grok Model ID (স্বয়ংক্রিয়/কাস্টম)") },
                                     singleLine = true,
                                     modifier = Modifier
                                         .weight(1f)
@@ -1012,10 +1368,10 @@ fun SettingsBackendScreen(
                             }
 
                             val grokStatusMsg = when (val st = aiDiagnostics.grokHealth) {
-                                ProviderHealthStatus.Ready -> "Grok: API কী প্রস্তুত"
+                                ProviderHealthStatus.Ready -> "Grok: কী সংরক্ষিত — পরীক্ষা করুন"
                                 ProviderHealthStatus.Checking -> "Grok: সংযোগ পরীক্ষা চলছে..."
-                                ProviderHealthStatus.Unconfigured -> "Grok: GROK_API_KEY সেট নেই (AI Studio Secrets ব্যবহার করুন)"
-                                is ProviderHealthStatus.Connected -> "Grok সংযুক্ত: ${st.detail}"
+                                ProviderHealthStatus.Unconfigured -> "Grok: API Key সংযুক্ত নেই"
+                                is ProviderHealthStatus.Connected -> st.detail
                                 is ProviderHealthStatus.Failed -> "Grok ত্রুটি: ${st.error}"
                             }
                             Text(
@@ -1257,6 +1613,145 @@ fun SettingsBackendScreen(
             }
         }
     }
+}
+
+@Composable
+private fun DashboardLine(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(end = 12.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            color = valueColor
+        )
+    }
+}
+
+@Composable
+private fun ApiKeyConnectBlock(
+    title: String,
+    placeholder: String,
+    inputValue: String,
+    onInputChange: (String) -> Unit,
+    maskedSavedKey: String,
+    isConnected: Boolean,
+    isChecking: Boolean,
+    statusDetail: String,
+    isError: Boolean,
+    testTagPrefix: String,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    var keyVisible by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = title, style = MaterialTheme.typography.labelLarge)
+            if (maskedSavedKey.isNotBlank()) {
+                Text(
+                    text = "সংরক্ষিত: $maskedSavedKey",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AyraCyanHighlight
+                )
+            }
+        }
+
+        Text(
+            text = statusDetail,
+            style = MaterialTheme.typography.bodySmall,
+            color = when {
+                isError -> AyraError
+                isConnected -> AyraSuccess
+                isChecking -> AyraCyanHighlight
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+        )
+
+        OutlinedTextField(
+            value = inputValue,
+            onValueChange = onInputChange,
+            label = { Text(placeholder) },
+            singleLine = true,
+            visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                IconButton(onClick = { keyVisible = !keyVisible }) {
+                    Icon(
+                        imageVector = if (keyVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                        contentDescription = if (keyVisible) "API Key লুকান" else "API Key দেখুন"
+                    )
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("${testTagPrefix}_input")
+        )
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            val canConnectOrReconnect = !isChecking && (inputValue.isNotBlank() || maskedSavedKey.isNotBlank())
+            Button(
+                onClick = onConnect,
+                enabled = canConnectOrReconnect,
+                colors = ButtonDefaults.buttonColors(containerColor = AyraSapphireBlue),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${testTagPrefix}_connect_button")
+            ) {
+                if (isChecking) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(
+                    when {
+                        isChecking -> "যাচাই হচ্ছে..."
+                        inputValue.isNotBlank() -> "Connect"
+                        isConnected -> "Reconnect"
+                        else -> "Connect"
+                    }
+                )
+            }
+
+            if (maskedSavedKey.isNotBlank() || isConnected) {
+                OutlinedButton(
+                    onClick = onDisconnect,
+                    enabled = !isChecking,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("${testTagPrefix}_disconnect_button")
+                ) {
+                    Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Disconnect")
+                }
+            }
+        }
+    }
+}
+
+private fun formatDashboardTimestamp(timeMs: Long?): String {
+    if (timeMs == null || timeMs <= 0L) return "এখনো পরীক্ষা হয়নি"
+    return runCatching {
+        SimpleDateFormat("dd MMM, hh:mm:ss a", Locale("bn", "BD")).format(Date(timeMs))
+    }.getOrDefault("পরীক্ষিত")
 }
 
 @Composable

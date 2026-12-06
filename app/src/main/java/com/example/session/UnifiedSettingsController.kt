@@ -138,8 +138,8 @@ class UnifiedSettingsController(
         val flag = { on: Boolean -> if (on) "চালু" else "বন্ধ" }
         return buildString {
             appendLine("AYRA AI-এর বর্তমান সেটিংস:")
-            appendLine("• প্রাথমিক AI: ${settings.primaryAiProvider.label} (${settings.selectedModel.displayName})")
-            appendLine("• ব্যাকআপ AI: ${settings.fallbackAiProvider?.label ?: "নেই"} (${settings.grokModelId})")
+            appendLine("• প্রাথমিক AI: ${settings.primaryAiProvider.label} (${settings.effectiveGeminiModelLabel()})")
+            appendLine("• ব্যাকআপ AI: ${settings.fallbackAiProvider?.label ?: "নেই"} (${settings.effectiveGrokModelLabel()})")
             appendLine("• নীরব মোড: ${flag(settings.silentModeEnabled)}")
             appendLine("• Hey AYRA ওয়েক ওয়ার্ড: ${flag(settings.heyAyraWakeWordEnabled)}")
             appendLine("• অ্যাম্বিয়েন্ট লিসেনিং: ${flag(settings.ambientListeningEnabled)}")

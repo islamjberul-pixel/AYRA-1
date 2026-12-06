@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "829995766944",
+    "firebase_url": "https://earn-money-e8092-default-rtdb.firebaseio.com",
+    "project_id": "earn-money-e8092",
+    "storage_bucket": "earn-money-e8092.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:829995766944:android:5112faa191515f0f1ea5c5",
+        "android_client_info": {
+          "package_name": "com.aistudio.ayraai.k7m2px"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyACrSiHVymiFaJBzv4J2AA4_JmuHhvbaZA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

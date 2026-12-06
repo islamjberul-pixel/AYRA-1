@@ -64,6 +64,7 @@ data class BackendStatus(
     val rtdbState: RtdbConnectionState = RtdbConnectionState.Idle,
     val aiStatus: AiServiceStatus = AiServiceStatus.Ready,
     val lastSuccessfulSyncAt: Long? = null,
+    val lastTestedAt: Long? = null,
     val lastErrorMessage: String? = null
 )
 
@@ -342,26 +343,29 @@ class FirebaseManager(private val context: Context) {
                 "sdkInt" to Build.VERSION.SDK_INT,
                 "updatedAt" to System.currentTimeMillis()
             )
+            val now = System.currentTimeMillis()
             val writeOk = withTimeoutOrNull(10_000L) {
                 profileRef.updateChildren(payload).await()
+                profileRef.child("updatedAt").get().await()
                 true
             } ?: false
 
             if (writeOk) {
-                val now = System.currentTimeMillis()
                 _status.update {
                     it.copy(
                         rtdbState = RtdbConnectionState.Connected(dbUrl),
                         lastSuccessfulSyncAt = now,
+                        lastTestedAt = now,
                         lastErrorMessage = null
                     )
                 }
                 true
             } else {
-                val msg = "Realtime Database write timed out for $dbUrl. Ensure Realtime Database is created in Firebase Console and rules allow authenticated writes."
+                val msg = "Realtime Database write/read timed out for $dbUrl. Ensure Realtime Database is created in Firebase Console and rules allow authenticated writes."
                 _status.update {
                     it.copy(
                         rtdbState = RtdbConnectionState.NotConfigured(msg),
+                        lastTestedAt = now,
                         lastErrorMessage = msg
                     )
                 }
@@ -373,10 +377,21 @@ class FirebaseManager(private val context: Context) {
             _status.update {
                 it.copy(
                     rtdbState = RtdbConnectionState.Error(msg),
+                    lastTestedAt = System.currentTimeMillis(),
                     lastErrorMessage = msg
                 )
             }
             false
+        }
+    }
+
+    suspend fun testFirebaseConnection(customDbUrl: String = ""): Result<String> {
+        val ok = initializeAndConnect(customDbUrl)
+        val st = _status.value
+        return if (ok) {
+            Result.success("Firebase Auth + RTDB সংযুক্ত (${st.firebaseProjectId})")
+        } else {
+            Result.failure(IllegalStateException(st.lastErrorMessage ?: "Firebase সংযোগ ব্যর্থ হয়েছে।"))
         }
     }
 
@@ -546,7 +561,9 @@ class FirebaseManager(private val context: Context) {
         val root = getUserRootRef() ?: return@withContext false
         return@withContext runCatching {
             val map = mapOf(
-                "selectedModel" to settings.selectedModel.modelId,
+                "selectedModel" to settings.geminiModelId,
+                "grokModelId" to settings.grokModelId,
+                "primaryAiProvider" to settings.primaryAiProvider.name,
                 "responseStyle" to settings.responseStyle.name,
                 "languagePreference" to settings.languagePreference.code,
                 "autoSpeakResponses" to settings.autoSpeakResponses,

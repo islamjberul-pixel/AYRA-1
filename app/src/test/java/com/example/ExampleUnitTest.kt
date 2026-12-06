@@ -12,7 +12,6 @@ import com.example.ai.LiveInfoService
 import com.example.ai.SentenceStreamSplitter
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AyraSettings
-import com.example.data.repository.GrokModelOption
 import com.example.data.repository.LanguagePreference
 import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.SettingsRepository
@@ -55,7 +54,16 @@ class ExampleUnitTest {
         assertTrue(defaults.greetingEnabled)
         assertEquals(AiProviderType.GEMINI, defaults.primaryAiProvider)
         assertEquals(AiProviderType.GROK, defaults.fallbackAiProvider)
-        assertEquals(GrokModelOption.GROK_3_MINI.modelId, defaults.grokModelId)
+        assertEquals("", defaults.geminiModelId)
+        assertEquals("", defaults.grokModelId)
+        assertEquals("", defaults.cartesiaTtsModelId)
+        assertFalse(defaults.geminiConnectedMeta)
+        assertFalse(defaults.grokEnabled)
+        assertFalse(defaults.grokConnectedMeta)
+        assertFalse(defaults.cartesiaConnectedMeta)
+        assertTrue(defaults.geminiAvailableModels.isEmpty())
+        assertTrue(defaults.grokAvailableModels.isEmpty())
+        assertTrue(defaults.cartesiaAvailableTtsModels.isEmpty())
         assertEquals(LowEndModeOption.AUTO, defaults.lowEndModeOption)
         assertFalse(defaults.silentModeEnabled)
         assertFalse(defaults.proactiveScreenAwarenessEnabled)
@@ -78,12 +86,20 @@ class ExampleUnitTest {
             grokEnabled = true
         )
         assertEquals(
+            emptyList<AiProviderType>(),
+            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = false, hasGrokReady = false)
+        )
+        assertEquals(
             listOf(AiProviderType.GEMINI, AiProviderType.GROK),
-            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGrokKey = true)
+            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = true, hasGrokReady = true)
         )
         assertEquals(
             listOf(AiProviderType.GEMINI),
-            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGrokKey = false)
+            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = true, hasGrokReady = false)
+        )
+        assertEquals(
+            listOf(AiProviderType.GROK),
+            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = false, hasGrokReady = true)
         )
 
         val grokPrimary = AyraSettings(
@@ -93,7 +109,7 @@ class ExampleUnitTest {
         )
         assertEquals(
             listOf(AiProviderType.GROK, AiProviderType.GEMINI),
-            AIEngine.resolveProviderOrder(grokPrimary, hasGrokKey = true)
+            AIEngine.resolveProviderOrder(grokPrimary, hasGeminiReady = true, hasGrokReady = true)
         )
     }
 

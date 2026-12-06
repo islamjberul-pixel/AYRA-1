@@ -15,12 +15,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
 
 private const val TAG = "AmbientWakeAudio"
@@ -45,17 +47,49 @@ class AmbientWakeAudioEngine(
     val state: StateFlow<AmbientWakeState> = _state.asStateFlow()
 
     private var monitorJob: Job? = null
+
+    @Volatile
+    private var activeAudioRecord: AudioRecord? = null
+
     @Volatile
     private var suppressTriggersUntilMs: Long = 0L
+
+    @Volatile
+    private var pausedForRecognition: Boolean = false
 
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
     }
 
-    fun suppressTemporarily(durationMs: Long = 2200L) {
+    fun suppressTemporarily(durationMs: Long = DEFAULT_COOLDOWN_MS) {
         suppressTriggersUntilMs = System.currentTimeMillis() + durationMs
     }
+
+    /**
+     * Releases any active AudioRecord before SpeechRecognizer acquires the microphone,
+     * eliminating hardware contention (ERROR_AUDIO / ERROR_RECOGNIZER_BUSY) and repeated mic chimes.
+     */
+    suspend fun pauseForRecognition() {
+        pausedForRecognition = true
+        suppressTemporarily(DEFAULT_COOLDOWN_MS)
+        val job = monitorJob
+        monitorJob = null
+        if (job != null) {
+            runCatching { job.cancelAndJoin() }
+        }
+        withContext(Dispatchers.IO) {
+            activeAudioRecord?.let { rec ->
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
+            activeAudioRecord = null
+        }
+        // Small hardware settle delay on Android 11 / Nokia C30 before SpeechRecognizer starts
+        delay(70L)
+    }
+
+    fun isPausedForRecognition(): Boolean = pausedForRecognition
 
     @SuppressLint("MissingPermission")
     fun startMonitoring(
@@ -64,6 +98,7 @@ class AmbientWakeAudioEngine(
         isSpeakingOrBusy: () -> Boolean,
         onSpeechOnsetDetected: () -> Unit
     ): Boolean {
+        pausedForRecognition = false
         if (!ambientMode && !wakeWordMode) {
             stopMonitoring()
             return false
@@ -114,6 +149,7 @@ class AmbientWakeAudioEngine(
             )
             return false
         }
+        activeAudioRecord = audioRecord
 
         _state.value = _state.value.copy(
             isActive = true,
@@ -139,7 +175,7 @@ class AmbientWakeAudioEngine(
 
             try {
                 audioRecord.startRecording()
-                while (isActive) {
+                while (isActive && !pausedForRecognition) {
                     val now = System.currentTimeMillis()
                     if (isSpeakingOrBusy() || now < suppressTriggersUntilMs) {
                         consecutiveVoiceFrames = 0
@@ -152,9 +188,9 @@ class AmbientWakeAudioEngine(
                         val rms = computeAudioFrameRms(buffer, read)
                         if (rms >= SPEECH_ONSET_THRESHOLD) {
                             consecutiveVoiceFrames++
-                            if (consecutiveVoiceFrames >= 2) {
+                            if (consecutiveVoiceFrames >= REQUIRED_CONSECUTIVE_FRAMES) {
                                 consecutiveVoiceFrames = 0
-                                suppressTemporarily(3200L)
+                                suppressTemporarily(DEFAULT_COOLDOWN_MS)
                                 onSpeechOnsetDetected()
                             }
                         } else {
@@ -163,7 +199,7 @@ class AmbientWakeAudioEngine(
                     } else {
                         delay(120L)
                     }
-                    delay(45L)
+                    delay(50L)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Ambient VAD monitor stopped cleanly", e)
@@ -172,11 +208,14 @@ class AmbientWakeAudioEngine(
                 runCatching { ns?.release() }
                 runCatching { aec?.release() }
                 runCatching { audioRecord.release() }
+                if (activeAudioRecord === audioRecord) {
+                    activeAudioRecord = null
+                }
                 _state.value = _state.value.copy(
                     isActive = false,
                     isAmbientMode = false,
                     isWakeWordMode = false,
-                    statusLabel = "বন্ধ"
+                    statusLabel = if (pausedForRecognition) "ভয়েস ইনপুটের জন্য বিরতি" else "বন্ধ"
                 )
             }
         }
@@ -184,8 +223,14 @@ class AmbientWakeAudioEngine(
     }
 
     fun stopMonitoring() {
+        pausedForRecognition = false
         monitorJob?.cancel()
         monitorJob = null
+        activeAudioRecord?.let { rec ->
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+        }
+        activeAudioRecord = null
         _state.value = _state.value.copy(
             isActive = false,
             isAmbientMode = false,
@@ -195,7 +240,9 @@ class AmbientWakeAudioEngine(
     }
 
     companion object {
-        private const val SPEECH_ONSET_THRESHOLD = 0.045f
+        internal const val SPEECH_ONSET_THRESHOLD = 0.065f
+        internal const val REQUIRED_CONSECUTIVE_FRAMES = 3
+        internal const val DEFAULT_COOLDOWN_MS = 4500L
 
         fun computeAudioFrameRms(samples: ShortArray, count: Int): Float {
             if (count <= 0) return 0f

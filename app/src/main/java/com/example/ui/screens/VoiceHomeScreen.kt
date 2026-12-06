@@ -295,7 +295,7 @@ fun VoiceHomeScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     CompactModePill(
-                        label = "AI: ${aiDiagnostics.lastUsedProvider.label}",
+                        label = "AI: ${aiDiagnostics.lastUsedProvider?.label ?: "API সংযুক্ত নয়"}",
                         color = AyraCyanHighlight,
                         testTag = "home_ai_provider_pill"
                     )

@@ -5,25 +5,11 @@ import android.util.Log
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.MemoryEntity
 import com.example.data.repository.AiProviderType
-import com.example.data.repository.AyraModelOption
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.ResponseStyle
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
+import com.example.security.SecretRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,23 +18,10 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val TAG = "AIEngine"
-private const val PRIMARY_TIMEOUT_MS = 22_000L
+private const val PRIMARY_TIMEOUT_MS = 24_000L
 private const val FALLBACK_TIMEOUT_MS = 30_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val BENGALI_CHAR_REGEX = Regex("[\\u0980-\\u09FF]")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded"
-)
 
 enum class AyraIntentType {
     CHAT,
@@ -123,12 +96,19 @@ sealed interface ProviderHealthStatus {
 }
 
 data class AiProviderDiagnostics(
-    val geminiHealth: ProviderHealthStatus = ProviderHealthStatus.Ready,
+    val geminiHealth: ProviderHealthStatus = ProviderHealthStatus.Unconfigured,
+    val geminiDetectedModel: String = "",
+    val geminiModelDisplayName: String = "",
+    val detectedGeminiModels: List<GeminiModelInfo> = emptyList(),
+    val geminiLastTestedAt: Long? = null,
     val geminiLastError: String? = null,
     val grokHealth: ProviderHealthStatus = ProviderHealthStatus.Unconfigured,
-    val grokLastError: String? = null,
+    val grokDetectedModel: String = "",
     val detectedGrokModels: List<String> = emptyList(),
-    val lastUsedProvider: AiProviderType = AiProviderType.GEMINI,
+    val grokLastTestedAt: Long? = null,
+    val grokLastError: String? = null,
+    val lastUsedProvider: AiProviderType? = null,
+    val lastAiTestAt: Long? = null,
     val failoverNotice: String? = null
 )
 
@@ -137,110 +117,266 @@ sealed interface AiTurnOutcome {
     data class Error(
         val message: String,
         val isQuotaOrRateLimit: Boolean = false,
-        val isAppCheckOrConfig: Boolean = false
+        val isAppCheckOrConfig: Boolean = false,
+        val alreadyStreamedPartial: Boolean = false
     ) : AiTurnOutcome
 }
 
 class AIEngine(
+    val geminiClient: GeminiClient = GeminiClient(),
     val grokClient: GrokClient = GrokClient()
 ) {
 
     private val _diagnostics = MutableStateFlow(
         AiProviderDiagnostics(
-            geminiHealth = ProviderHealthStatus.Ready,
-            grokHealth = if (grokClient.isConfigured()) {
-                ProviderHealthStatus.Ready
-            } else {
-                ProviderHealthStatus.Unconfigured
-            }
+            geminiHealth = if (geminiClient.isConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured,
+            grokHealth = if (grokClient.isConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured
         )
     )
     val diagnostics: StateFlow<AiProviderDiagnostics> = _diagnostics.asStateFlow()
 
-    private val turnPlanSchema = Schema.obj(
-        properties = mapOf(
-            "intent" to Schema.enumeration(
-                values = AyraIntentType.entries.map { it.name },
-                description = "The action or conversation intent requested by the user"
-            ),
-            "replyText" to Schema.string(
-                description = "Warm, friendly conversational reply STRICTLY in Bengali (বাংলা script) ONLY. Never reply in English or romanized Banglish. Never claim an unverified phone action already succeeded; say you are preparing or checking it."
-            ),
-            "responseLanguage" to Schema.enumeration(
-                values = listOf("bn"),
-                description = "Always bn (Bengali)"
-            ),
-            "targetAppOrContact" to Schema.string(
-                description = "App name (e.g. YouTube, TikTok, Facebook, Chrome, WhatsApp) or contact name (e.g. শাহীন)",
-                nullable = true
-            ),
-            "phoneNumber" to Schema.string(
-                description = "Explicit phone number if spoken or typed",
-                nullable = true
-            ),
-            "messageBody" to Schema.string(
-                description = "Message body for SMS or WhatsApp, or text to type on screen",
-                nullable = true
-            ),
-            "urlOrQuery" to Schema.string(
-                description = "URL to open, weather city, news query, or search query for web/YouTube",
-                nullable = true
-            ),
-            "alarmHour" to Schema.integer(
-                description = "Hour 0-23 if SET_ALARM, else -1"
-            ),
-            "alarmMinute" to Schema.integer(
-                description = "Minute 0-59 if SET_ALARM, else -1"
-            ),
-            "reminderMinutesFromNow" to Schema.integer(
-                description = "Minutes from now if CREATE_REMINDER (default 15 if unspecified), else 0"
-            ),
-            "memoryContent" to Schema.string(
-                description = "Fact or preference to save if SAVE_MEMORY",
-                nullable = true
-            ),
-            "memoryCategory" to Schema.string(
-                description = "Category: preference, fact, contact_note, user_name, or general",
-                nullable = true
-            ),
-            "noteTitle" to Schema.string(
-                description = "Short title in Bengali if SAVE_NOTE or CREATE_REMINDER",
-                nullable = true
-            ),
-            "noteContent" to Schema.string(
-                description = "Body text if SAVE_NOTE",
-                nullable = true
-            ),
-            "screenTargetText" to Schema.string(
-                description = "Button/field text, setting name, or scroll direction (forward/backward) for screen/setting assistance",
-                nullable = true
-            ),
-            "isGroupChat" to Schema.boolean(
-                description = "True if user wants to open or message a WhatsApp group chat"
-            ),
-            "needsClarification" to Schema.boolean(
-                description = "True if the instruction is ambiguous and AYRA is asking for clarification"
-            )
-        ),
-        optionalProperties = listOf(
-            "targetAppOrContact",
-            "phoneNumber",
-            "messageBody",
-            "urlOrQuery",
-            "memoryContent",
-            "memoryCategory",
-            "noteTitle",
-            "noteContent",
-            "screenTargetText",
-            "isGroupChat"
-        )
-    )
+    fun restorePersistedConnections(settings: AyraSettings) {
+        val geminiHasKey = geminiClient.isConfigured()
+        val grokHasKey = grokClient.isConfigured()
 
-    private fun thinkingLevelFor(modelId: String): ThinkingLevel {
-        return when (modelId) {
-            AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId -> ThinkingLevel.MINIMAL
-            else -> ThinkingLevel.LOW
+        _diagnostics.update { current ->
+            val nextGeminiHealth = when {
+                !geminiHasKey -> ProviderHealthStatus.Unconfigured
+                settings.geminiModelId.isNotBlank() && settings.geminiConnectedMeta ->
+                    ProviderHealthStatus.Connected("Gemini (${settings.effectiveGeminiModelLabel()})")
+                else -> ProviderHealthStatus.Ready
+            }
+            val nextGrokHealth = when {
+                !grokHasKey -> ProviderHealthStatus.Unconfigured
+                settings.grokModelId.isNotBlank() && settings.grokConnectedMeta ->
+                    ProviderHealthStatus.Connected("Grok (${settings.grokModelId})")
+                else -> ProviderHealthStatus.Ready
+            }
+
+            val restoredGeminiList = if (current.detectedGeminiModels.isNotEmpty()) {
+                current.detectedGeminiModels
+            } else {
+                settings.geminiAvailableModels.map { id ->
+                    GeminiModelInfo(
+                        id = id,
+                        displayName = if (id == settings.geminiModelId && settings.geminiModelDisplayName.isNotBlank()) {
+                            settings.geminiModelDisplayName
+                        } else {
+                            id
+                        },
+                        supportsJsonMode = !GeminiClient.isGemmaModel(id),
+                        supportsVision = !GeminiClient.isGemmaModel(id)
+                    )
+                }
+            }
+
+            current.copy(
+                geminiHealth = nextGeminiHealth,
+                geminiDetectedModel = if (geminiHasKey) settings.geminiModelId else "",
+                geminiModelDisplayName = if (geminiHasKey) settings.geminiModelDisplayName else "",
+                detectedGeminiModels = if (geminiHasKey) restoredGeminiList else emptyList(),
+                grokHealth = nextGrokHealth,
+                grokDetectedModel = if (grokHasKey) settings.grokModelId else "",
+                detectedGrokModels = if (grokHasKey) {
+                    current.detectedGrokModels.ifEmpty { settings.grokAvailableModels }
+                } else {
+                    emptyList()
+                }
+            )
         }
+    }
+
+    suspend fun connectGemini(
+        apiKeyOverride: String? = null,
+        preferredModelId: String = ""
+    ): Result<GeminiConnectionResult> {
+        _diagnostics.update {
+            it.copy(
+                geminiHealth = ProviderHealthStatus.Checking,
+                geminiLastError = null
+            )
+        }
+        val res = geminiClient.connectAndDetect(
+            apiKeyOverride = apiKeyOverride,
+            preferredModelId = preferredModelId
+        )
+        return res.fold(
+            onSuccess = { conn ->
+                val label = "Gemini সংযুক্ত (${conn.selectedModel.displayName})"
+                _diagnostics.update {
+                    it.copy(
+                        geminiHealth = ProviderHealthStatus.Connected(label),
+                        geminiDetectedModel = conn.selectedModel.id,
+                        geminiModelDisplayName = conn.selectedModel.displayName,
+                        detectedGeminiModels = conn.availableModels,
+                        geminiLastTestedAt = conn.testedAtMs,
+                        lastAiTestAt = conn.testedAtMs,
+                        geminiLastError = null
+                    )
+                }
+                Result.success(conn)
+            },
+            onFailure = { err ->
+                val safeMsg = SecretRedactor.sanitize(
+                    err.localizedMessage ?: "Gemini সংযোগ ব্যর্থ হয়েছে।",
+                    apiKeyOverride.orEmpty()
+                )
+                _diagnostics.update {
+                    it.copy(
+                        geminiHealth = ProviderHealthStatus.Failed(safeMsg),
+                        geminiLastTestedAt = System.currentTimeMillis(),
+                        lastAiTestAt = System.currentTimeMillis(),
+                        geminiLastError = safeMsg
+                    )
+                }
+                Result.failure(IllegalStateException(safeMsg))
+            }
+        )
+    }
+
+    fun disconnectGemini() {
+        _diagnostics.update { current ->
+            current.copy(
+                geminiHealth = ProviderHealthStatus.Unconfigured,
+                geminiDetectedModel = "",
+                geminiModelDisplayName = "",
+                detectedGeminiModels = emptyList(),
+                geminiLastError = null,
+                lastUsedProvider = if (current.lastUsedProvider == AiProviderType.GEMINI) null else current.lastUsedProvider,
+                failoverNotice = null
+            )
+        }
+    }
+
+    fun selectGeminiModelDiagnostics(modelId: String, displayName: String) {
+        _diagnostics.update { current ->
+            val updatedHealth = if (current.geminiHealth is ProviderHealthStatus.Connected) {
+                ProviderHealthStatus.Connected("Gemini সংযুক্ত ($displayName)")
+            } else {
+                current.geminiHealth
+            }
+            current.copy(
+                geminiHealth = updatedHealth,
+                geminiDetectedModel = modelId,
+                geminiModelDisplayName = displayName
+            )
+        }
+    }
+
+    suspend fun connectGrok(
+        apiKeyOverride: String? = null,
+        preferredModelId: String = ""
+    ): Result<GrokConnectionResult> {
+        _diagnostics.update {
+            it.copy(
+                grokHealth = ProviderHealthStatus.Checking,
+                grokLastError = null
+            )
+        }
+        val res = grokClient.connectAndDetect(
+            apiKeyOverride = apiKeyOverride,
+            preferredModel = preferredModelId
+        )
+        return res.fold(
+            onSuccess = { conn ->
+                val label = "Grok সংযুক্ত (${conn.selectedModel})"
+                _diagnostics.update {
+                    it.copy(
+                        grokHealth = ProviderHealthStatus.Connected(label),
+                        grokDetectedModel = conn.selectedModel,
+                        detectedGrokModels = conn.availableModels,
+                        grokLastTestedAt = conn.testedAtMs,
+                        lastAiTestAt = conn.testedAtMs,
+                        grokLastError = null
+                    )
+                }
+                Result.success(conn)
+            },
+            onFailure = { err ->
+                val safeMsg = SecretRedactor.sanitize(
+                    err.localizedMessage ?: "Grok সংযোগ ব্যর্থ হয়েছে।",
+                    apiKeyOverride.orEmpty()
+                )
+                _diagnostics.update {
+                    it.copy(
+                        grokHealth = ProviderHealthStatus.Failed(safeMsg),
+                        grokLastTestedAt = System.currentTimeMillis(),
+                        lastAiTestAt = System.currentTimeMillis(),
+                        grokLastError = safeMsg
+                    )
+                }
+                Result.failure(IllegalStateException(safeMsg))
+            }
+        )
+    }
+
+    fun disconnectGrok() {
+        _diagnostics.update { current ->
+            current.copy(
+                grokHealth = ProviderHealthStatus.Unconfigured,
+                grokDetectedModel = "",
+                detectedGrokModels = emptyList(),
+                grokLastError = null,
+                lastUsedProvider = if (current.lastUsedProvider == AiProviderType.GROK) null else current.lastUsedProvider,
+                failoverNotice = null
+            )
+        }
+    }
+
+    fun selectGrokModelDiagnostics(modelId: String) {
+        _diagnostics.update { current ->
+            val updatedHealth = if (current.grokHealth is ProviderHealthStatus.Connected) {
+                ProviderHealthStatus.Connected("Grok সংযুক্ত ($modelId)")
+            } else {
+                current.grokHealth
+            }
+            current.copy(
+                grokHealth = updatedHealth,
+                grokDetectedModel = modelId
+            )
+        }
+    }
+
+    suspend fun testGeminiConnection(settings: AyraSettings): Result<String> {
+        if (!geminiClient.isConfigured()) {
+            val msg = "Gemini API Key সংযুক্ত নেই। Settings → API Connect থেকে কী দিন।"
+            _diagnostics.update {
+                it.copy(geminiHealth = ProviderHealthStatus.Unconfigured, geminiLastError = msg)
+            }
+            return Result.failure(IllegalStateException(msg))
+        }
+        return connectGemini(preferredModelId = effectiveGeminiModel(settings)).map { conn ->
+            "Gemini সংযুক্ত: ${conn.selectedModel.displayName} (${conn.latencyMs}ms)"
+        }
+    }
+
+    suspend fun testGrokConnection(preferredModel: String): Result<String> {
+        if (!grokClient.isConfigured()) {
+            val msg = "Grok API Key সংযুক্ত নেই। Settings → API Connect থেকে কী দিন।"
+            _diagnostics.update {
+                it.copy(grokHealth = ProviderHealthStatus.Unconfigured, grokLastError = msg)
+            }
+            return Result.failure(IllegalStateException(msg))
+        }
+        return connectGrok(preferredModelId = preferredModel).map { conn ->
+            "Grok সংযুক্ত: ${conn.selectedModel} (${conn.latencyMs}ms)"
+        }
+    }
+
+    private fun effectiveGeminiModel(settings: AyraSettings): String =
+        settings.geminiModelId.trim().ifBlank { _diagnostics.value.geminiDetectedModel.trim() }
+
+    private fun effectiveGrokModel(settings: AyraSettings): String =
+        settings.grokModelId.trim().ifBlank { _diagnostics.value.grokDetectedModel.trim() }
+
+    private fun effectiveProviderOrder(settings: AyraSettings): List<AiProviderType> {
+        val hasGemini = geminiClient.isConfigured() && effectiveGeminiModel(settings).isNotBlank()
+        val hasGrok = settings.grokEnabled && grokClient.isConfigured() && effectiveGrokModel(settings).isNotBlank()
+        return resolveProviderOrder(
+            settings = settings,
+            hasGeminiReady = hasGemini,
+            hasGrokReady = hasGrok
+        )
     }
 
     private fun buildSystemPromptText(
@@ -304,94 +440,12 @@ class AIEngine(
         """.trimIndent()
     }
 
-    private fun buildSystemInstruction(
-        settings: AyraSettings,
-        memories: List<MemoryEntity>
-    ): Content = content("system") {
-        text(buildSystemPromptText(settings, memories, extraJsonInstruction = false))
-    }
-
-    private fun createStructuredModel(
-        modelId: String,
-        systemInstruction: Content
-    ): GenerativeModel {
-        return Firebase.ai.generativeModel(
-            modelName = modelId,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = turnPlanSchema
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = thinkingLevelFor(modelId)
-                }
-            },
-            systemInstruction = systemInstruction
-        )
-    }
-
-    private fun createStreamingTextModel(
-        modelId: String,
-        systemInstruction: Content
-    ): GenerativeModel {
-        return Firebase.ai.generativeModel(
-            modelName = modelId,
-            generationConfig = generationConfig {
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = thinkingLevelFor(modelId)
-                }
-            },
-            systemInstruction = systemInstruction
-        )
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
-
-    private suspend fun <T> runGeminiWithInternalFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        if (primary == fallback) {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        }
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary Gemini model timed out; failing over to Flash-Lite", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary Gemini model hit transient error; failing over to Flash-Lite", e)
-        }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
-    }
-
-    private fun buildHistoryContent(history: List<ChatMessageEntity>): List<Content> {
-        return history
+    private fun buildGeminiMessages(history: List<ChatMessageEntity>, userText: String): List<GeminiChatMessage> {
+        val prev = history
             .filter { !it.isError && it.text.isNotBlank() && (it.role == "user" || it.role == "assistant") }
             .takeLast(12)
-            .map { msg ->
-                val role = if (msg.role == "user") "user" else "model"
-                content(role) { text(msg.text) }
-            }
+            .map { GeminiChatMessage(if (it.role == "user") "user" else "model", it.text) }
+        return prev + GeminiChatMessage("user", userText)
     }
 
     private fun buildGrokMessages(history: List<ChatMessageEntity>, userText: String): List<GrokChatMessage> {
@@ -402,110 +456,52 @@ class AIEngine(
         return prev + GrokChatMessage("user", userText)
     }
 
-    suspend fun testGeminiConnection(settings: AyraSettings): Result<String> {
-        _diagnostics.update { it.copy(geminiHealth = ProviderHealthStatus.Checking) }
-        return try {
-            val model = createStreamingTextModel(
-                AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId,
-                content("system") { text("Reply ONLY with: সংযোগ সফল") }
-            )
-            val reply = withTimeout(15_000L) {
-                val acc = StringBuilder()
-                model.generateContentStream("সংযোগ পরীক্ষা").collect { chunk ->
-                    acc.append(chunk.text.orEmpty())
-                }
-                acc.toString().trim()
-            }
-            if (reply.isBlank()) {
-                val err = "Gemini কোনো উত্তর দেয়নি।"
-                _diagnostics.update {
-                    it.copy(geminiHealth = ProviderHealthStatus.Failed(err), geminiLastError = err)
-                }
-                Result.failure(IllegalStateException(err))
-            } else {
-                val label = "Gemini সংযুক্ত (${settings.selectedModel.displayName})"
-                _diagnostics.update {
-                    it.copy(geminiHealth = ProviderHealthStatus.Connected(label), geminiLastError = null)
-                }
-                Result.success(label)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val errMsg = classifyError(e).message
-            _diagnostics.update {
-                it.copy(geminiHealth = ProviderHealthStatus.Failed(errMsg), geminiLastError = errMsg)
-            }
-            Result.failure(IllegalStateException(errMsg))
-        }
-    }
-
-    suspend fun testGrokConnection(preferredModel: String): Result<String> {
-        if (!grokClient.isConfigured()) {
-            val msg = "GROK_API_KEY সেট করা নেই।"
-            _diagnostics.update {
-                it.copy(grokHealth = ProviderHealthStatus.Unconfigured, grokLastError = msg)
-            }
-            return Result.failure(IllegalStateException(msg))
-        }
-        _diagnostics.update { it.copy(grokHealth = ProviderHealthStatus.Checking) }
-        val res = grokClient.testConnectionAndFetchModels(preferredModel)
-        return res.fold(
-            onSuccess = { (chosen, available) ->
-                val msg = "Grok সংযুক্ত ($chosen)"
-                _diagnostics.update {
-                    it.copy(
-                        grokHealth = ProviderHealthStatus.Connected(msg),
-                        grokLastError = null,
-                        detectedGrokModels = available
-                    )
-                }
-                Result.success(msg)
-            },
-            onFailure = { err ->
-                val msg = err.localizedMessage ?: "Grok সংযোগ ব্যর্থ"
-                _diagnostics.update {
-                    it.copy(grokHealth = ProviderHealthStatus.Failed(msg), grokLastError = msg)
-                }
-                Result.failure(err)
-            }
-        )
-    }
-
     suspend fun translateToBengaliIfNeeded(text: String, settings: AyraSettings): String {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return "আমি সাহায্য করতে প্রস্তুত।"
         if (containsBengaliScript(trimmed)) return trimmed
 
-        return try {
-            val translator = createStreamingTextModel(
-                AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId,
-                content("system") {
-                    text("Translate the assistant response into natural, friendly Bengali (বাংলা script). Return ONLY the translated Bengali text without explanation.")
+        val order = effectiveProviderOrder(settings)
+        val systemRule = "Translate the assistant response into natural, friendly Bengali (বাংলা script). Return ONLY the translated Bengali text without explanation."
+
+        for (provider in order) {
+            try {
+                when (provider) {
+                    AiProviderType.GEMINI -> {
+                        val modelId = effectiveGeminiModel(settings)
+                        val res = withTimeout(10_000L) {
+                            geminiClient.requestStructuredJson(
+                                modelId = modelId,
+                                systemPrompt = systemRule,
+                                messages = listOf(GeminiChatMessage("user", trimmed)),
+                                supportsJsonMode = false
+                            )
+                        }
+                        val out = res.getOrNull()?.trim().orEmpty()
+                        if (containsBengaliScript(out)) return out
+                    }
+                    AiProviderType.GROK -> {
+                        val modelId = effectiveGrokModel(settings)
+                        val res = withTimeout(10_000L) {
+                            grokClient.streamChatCompletion(
+                                modelId = modelId,
+                                systemPrompt = systemRule,
+                                messages = listOf(GrokChatMessage("user", trimmed)),
+                                onDelta = {}
+                            )
+                        }
+                        val out = res.getOrNull()?.trim().orEmpty()
+                        if (containsBengaliScript(out)) return out
+                    }
                 }
-            )
-            val buffer = StringBuilder()
-            withTimeout(10_000L) {
-                translator.generateContentStream(trimmed).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
-                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Try next configured provider if available
             }
-            val translated = buffer.toString().trim()
-            if (containsBengaliScript(translated)) translated else "আমি বিষয়টি বাংলায় প্রস্তুত করেছি: $trimmed"
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            if (settings.grokEnabled && grokClient.isConfigured()) {
-                val grokRes = grokClient.streamChatCompletion(
-                    modelId = settings.grokModelId,
-                    systemPrompt = "Translate into natural Bengali (বাংলা script) ONLY. Output just the Bengali text.",
-                    messages = listOf(GrokChatMessage("user", trimmed)),
-                    onDelta = {}
-                )
-                grokRes.getOrNull()?.takeIf { containsBengaliScript(it) }?.let { return it }
-            }
-            "আমি বিষয়টি বাংলায় প্রস্তুত করেছি।"
         }
+
+        return "আমি বিষয়টি বাংলায় প্রস্তুত করেছি: $trimmed"
     }
 
     suspend fun processTurn(
@@ -514,7 +510,14 @@ class AIEngine(
         memories: List<MemoryEntity>,
         settings: AyraSettings
     ): AiTurnOutcome {
-        val providersOrder = resolveProviderOrder(settings)
+        val providersOrder = effectiveProviderOrder(settings)
+        if (providersOrder.isEmpty()) {
+            return AiTurnOutcome.Error(
+                message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini বা Grok API Key যুক্ত করুন।",
+                isAppCheckOrConfig = true
+            )
+        }
+
         var lastError: AiTurnOutcome.Error? = null
 
         for ((index, provider) in providersOrder.withIndex()) {
@@ -542,9 +545,9 @@ class AIEngine(
     }
 
     /**
-     * Low-latency streaming path for pure conversational turns (chat/story/companion talk).
-     * Emits partial display text AND complete sentences immediately so TTS starts speaking
-     * Sentence #1 without waiting for the entire response.
+     * Low-latency streaming path for pure conversational turns.
+     * Supports Gemini only, Grok only, or Primary -> Automatic Fallback on genuine failure BEFORE any sentence emits.
+     * NEVER triggers fallback on a valid short response, and NEVER duplicates streamed text/TTS.
      */
     suspend fun streamConversationalReply(
         userText: String,
@@ -554,63 +557,88 @@ class AIEngine(
         onPartialDisplay: (String) -> Unit,
         onSentenceReady: suspend (String) -> Unit
     ): Result<Pair<String, AiProviderType>> {
-        val providersOrder = resolveProviderOrder(settings)
+        val providersOrder = effectiveProviderOrder(settings)
+        if (providersOrder.isEmpty()) {
+            return Result.failure(
+                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini বা Grok API Key যুক্ত করুন।")
+            )
+        }
+
         val systemText = buildSystemPromptText(settings, memories, extraJsonInstruction = false)
         var lastException: Exception? = null
 
         for ((index, provider) in providersOrder.withIndex()) {
             val splitter = SentenceStreamSplitter()
-            var emittedAnySentence = false
+            var emittedAnyDisplayOrSentence = false
+            val acc = StringBuilder()
+
             try {
                 val fullText = when (provider) {
                     AiProviderType.GEMINI -> {
-                        val primaryId = settings.selectedModel.modelId
-                        val fallbackId = AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId
-                        val sysContent = content("system") { text(systemText) }
-                        val primaryModel by lazy { createStreamingTextModel(primaryId, sysContent) }
-                        val fallbackModel by lazy {
-                            if (primaryId == fallbackId) primaryModel else createStreamingTextModel(fallbackId, sysContent)
-                        }
-                        runGeminiWithInternalFallback(primaryModel, fallbackModel) { model ->
-                            val chat = model.startChat(history = buildHistoryContent(history))
-                            val acc = StringBuilder()
-                            chat.sendMessageStream(userText).collect { chunk ->
-                                val delta = chunk.text
-                                if (!delta.isNullOrEmpty()) {
-                                    acc.append(delta)
-                                    onPartialDisplay(acc.toString())
-                                    splitter.append(delta).forEach { sentence ->
-                                        emittedAnySentence = true
-                                        onSentenceReady(sentence)
+                        val modelId = effectiveGeminiModel(settings)
+                        val timeoutMs = if (index == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
+                        val res = withTimeout(timeoutMs) {
+                            geminiClient.streamChatCompletion(
+                                modelId = modelId,
+                                systemPrompt = systemText,
+                                messages = buildGeminiMessages(history, userText),
+                                onDelta = { delta ->
+                                    if (delta.isNotEmpty()) {
+                                        emittedAnyDisplayOrSentence = true
+                                        acc.append(delta)
+                                        onPartialDisplay(acc.toString())
+                                        splitter.append(delta).forEach { sentence ->
+                                            onSentenceReady(sentence)
+                                        }
                                     }
                                 }
-                            }
-                            acc.toString()
+                            )
                         }
+                        val out = res.getOrThrow()
+                        _diagnostics.update {
+                            it.copy(
+                                geminiHealth = ProviderHealthStatus.Connected("Gemini (${settings.effectiveGeminiModelLabel()})"),
+                                geminiLastError = null
+                            )
+                        }
+                        out
                     }
 
                     AiProviderType.GROK -> {
-                        val acc = StringBuilder()
-                        val res = grokClient.streamChatCompletion(
-                            modelId = settings.grokModelId,
-                            systemPrompt = systemText,
-                            messages = buildGrokMessages(history, userText),
-                            onDelta = { delta ->
-                                acc.append(delta)
-                                onPartialDisplay(acc.toString())
-                                splitter.append(delta).forEach { sentence ->
-                                    emittedAnySentence = true
-                                    onSentenceReady(sentence)
+                        val modelId = effectiveGrokModel(settings)
+                        val timeoutMs = if (index == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
+                        val res = withTimeout(timeoutMs) {
+                            grokClient.streamChatCompletion(
+                                modelId = modelId,
+                                systemPrompt = systemText,
+                                messages = buildGrokMessages(history, userText),
+                                onDelta = { delta ->
+                                    if (delta.isNotEmpty()) {
+                                        emittedAnyDisplayOrSentence = true
+                                        acc.append(delta)
+                                        onPartialDisplay(acc.toString())
+                                        splitter.append(delta).forEach { sentence ->
+                                            onSentenceReady(sentence)
+                                        }
+                                    }
                                 }
-                            }
-                        )
-                        res.getOrThrow()
+                            )
+                        }
+                        val out = res.getOrThrow()
+                        _diagnostics.update {
+                            it.copy(
+                                grokHealth = ProviderHealthStatus.Connected("Grok ($modelId)"),
+                                grokLastError = null
+                            )
+                        }
+                        out
                     }
                 }
 
+                // Short valid response guard: flush whatever arrived and return success WITHOUT triggering fallback
                 val trailing = splitter.flushRemaining()
                 if (trailing.isNotBlank()) {
-                    emittedAnySentence = true
+                    emittedAnyDisplayOrSentence = true
                     onSentenceReady(trailing)
                 }
 
@@ -632,17 +660,47 @@ class AIEngine(
                 }
                 return Result.success(cleanReply to provider)
             } catch (ce: CancellationException) {
+                if (ce is TimeoutCancellationException && !emittedAnyDisplayOrSentence) {
+                    val timeoutMsg = "${provider.label} উত্তর দিতে সময় বেশি নিয়েছে।"
+                    markProviderFailure(provider, timeoutMsg)
+                    lastException = ce
+                    continue
+                }
                 throw ce
             } catch (e: Exception) {
-                Log.w(TAG, "Streaming conversational reply failed for $provider", e)
-                lastException = e
-                // Strict no-duplicate rule: if first sentence already streamed out to user, don't replay from fallback
-                if (emittedAnySentence) {
-                    return Result.failure(e)
+                val safeMsg = SecretRedactor.sanitize(
+                    e.localizedMessage ?: "${provider.label} থেকে উত্তর পাওয়া যায়নি।",
+                    geminiClient.configuredApiKey(),
+                    grokClient.configuredApiKey()
+                )
+                Log.w(TAG, "Streaming conversational reply failed for $provider: $safeMsg")
+                markProviderFailure(provider, safeMsg)
+                lastException = IllegalStateException(safeMsg)
+
+                // Strict no-duplicate rule: if partial text/speech already streamed out, do NOT fail over
+                if (emittedAnyDisplayOrSentence) {
+                    return Result.failure(AlreadyStreamedException(safeMsg))
                 }
             }
         }
         return Result.failure(lastException ?: IllegalStateException("AI উত্তর পাওয়া যায়নি।"))
+    }
+
+    private fun markProviderFailure(provider: AiProviderType, safeMsg: String) {
+        when (provider) {
+            AiProviderType.GEMINI -> _diagnostics.update {
+                it.copy(
+                    geminiHealth = ProviderHealthStatus.Failed(safeMsg),
+                    geminiLastError = safeMsg
+                )
+            }
+            AiProviderType.GROK -> _diagnostics.update {
+                it.copy(
+                    grokHealth = ProviderHealthStatus.Failed(safeMsg),
+                    grokLastError = safeMsg
+                )
+            }
+        }
     }
 
     private suspend fun runGeminiTurnPlan(
@@ -651,47 +709,59 @@ class AIEngine(
         memories: List<MemoryEntity>,
         settings: AyraSettings
     ): AiTurnOutcome {
-        val sysInstruction = buildSystemInstruction(settings, memories)
-        val primaryId = settings.selectedModel.modelId
-        val fallbackId = AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId
-        val chatHistory = buildHistoryContent(history)
+        if (!geminiClient.isConfigured()) {
+            val err = "Gemini API Key সংযুক্ত নেই।"
+            _diagnostics.update { it.copy(geminiHealth = ProviderHealthStatus.Unconfigured, geminiLastError = err) }
+            return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
+        }
+        val modelId = effectiveGeminiModel(settings)
+        if (modelId.isBlank()) {
+            val err = "Gemini মডেল এখনো নির্বাচন করা হয়নি। Settings → API Connect থেকে সংযোগ করুন।"
+            _diagnostics.update { it.copy(geminiHealth = ProviderHealthStatus.Unconfigured, geminiLastError = err) }
+            return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
+        }
+
+        val sysText = buildSystemPromptText(settings, memories, extraJsonInstruction = true)
+        val modelInfo = _diagnostics.value.detectedGeminiModels.firstOrNull { it.id == modelId }
+        val supportsJson = modelInfo?.supportsJsonMode ?: !GeminiClient.isGemmaModel(modelId)
 
         return try {
-            val primaryModel by lazy { createStructuredModel(primaryId, sysInstruction) }
-            val fallbackModel by lazy {
-                if (primaryId == fallbackId) primaryModel else createStructuredModel(fallbackId, sysInstruction)
+            val res = withTimeout(PRIMARY_TIMEOUT_MS) {
+                geminiClient.requestStructuredJson(
+                    modelId = modelId,
+                    systemPrompt = sysText,
+                    messages = buildGeminiMessages(history, userText),
+                    supportsJsonMode = supportsJson
+                )
             }
-
-            val jsonString = runGeminiWithInternalFallback(primaryModel, fallbackModel) { model ->
-                val chat = model.startChat(history = chatHistory)
-                val buffer = StringBuilder()
-                chat.sendMessageStream(userText).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+            res.fold(
+                onSuccess = { jsonStr ->
+                    val parsed = parseTurnPlanJson(jsonStr, settings, AiProviderType.GEMINI)
+                    if (parsed is AiTurnOutcome.PlanSuccess) {
+                        _diagnostics.update {
+                            it.copy(
+                                geminiHealth = ProviderHealthStatus.Connected("Gemini (${settings.effectiveGeminiModelLabel()})"),
+                                geminiLastError = null
+                            )
+                        }
+                    }
+                    parsed
+                },
+                onFailure = { err ->
+                    val classified = classifyError(err)
+                    markProviderFailure(AiProviderType.GEMINI, classified.message)
+                    classified
                 }
-                buffer.toString()
-            }
-
-            val outcome = parseTurnPlanJson(jsonString, settings, AiProviderType.GEMINI)
-            if (outcome is AiTurnOutcome.PlanSuccess) {
-                _diagnostics.update {
-                    it.copy(
-                        geminiHealth = ProviderHealthStatus.Connected("Gemini (${settings.selectedModel.displayName})"),
-                        geminiLastError = null
-                    )
-                }
-            }
-            outcome
-        } catch (e: TimeoutCancellationException) {
+            )
+        } catch (_: TimeoutCancellationException) {
             val err = "Gemini উত্তর দিতে সময় বেশি নিয়েছে।"
-            _diagnostics.update { it.copy(geminiHealth = ProviderHealthStatus.Failed(err), geminiLastError = err) }
+            markProviderFailure(AiProviderType.GEMINI, err)
             AiTurnOutcome.Error(err)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val classified = classifyError(e)
-            _diagnostics.update {
-                it.copy(geminiHealth = ProviderHealthStatus.Failed(classified.message), geminiLastError = classified.message)
-            }
+            markProviderFailure(AiProviderType.GEMINI, classified.message)
             classified
         }
     }
@@ -703,39 +773,56 @@ class AIEngine(
         settings: AyraSettings
     ): AiTurnOutcome {
         if (!grokClient.isConfigured()) {
-            val err = "GROK_API_KEY সেট করা নেই।"
+            val err = "Grok API Key সংযুক্ত নেই।"
             _diagnostics.update { it.copy(grokHealth = ProviderHealthStatus.Unconfigured, grokLastError = err) }
-            return AiTurnOutcome.Error(err)
+            return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
         }
+        val modelId = effectiveGrokModel(settings)
+        if (modelId.isBlank()) {
+            val err = "Grok মডেল নির্ধারিত নেই।"
+            _diagnostics.update { it.copy(grokHealth = ProviderHealthStatus.Unconfigured, grokLastError = err) }
+            return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
+        }
+
         val sysText = buildSystemPromptText(settings, memories, extraJsonInstruction = true)
-        val res = withTimeout(FALLBACK_TIMEOUT_MS) {
-            grokClient.requestStructuredJson(
-                modelId = settings.grokModelId,
-                systemPrompt = sysText,
-                messages = buildGrokMessages(history, userText)
-            )
-        }
-        return res.fold(
-            onSuccess = { jsonStr ->
-                val parsed = parseTurnPlanJson(jsonStr, settings, AiProviderType.GROK)
-                if (parsed is AiTurnOutcome.PlanSuccess) {
-                    _diagnostics.update {
-                        it.copy(
-                            grokHealth = ProviderHealthStatus.Connected("Grok (${settings.grokModelId})"),
-                            grokLastError = null
-                        )
-                    }
-                }
-                parsed
-            },
-            onFailure = { err ->
-                val msg = err.localizedMessage ?: "Grok থেকে উত্তর পাওয়া যায়নি।"
-                _diagnostics.update {
-                    it.copy(grokHealth = ProviderHealthStatus.Failed(msg), grokLastError = msg)
-                }
-                AiTurnOutcome.Error(msg)
+        return try {
+            val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                grokClient.requestStructuredJson(
+                    modelId = modelId,
+                    systemPrompt = sysText,
+                    messages = buildGrokMessages(history, userText)
+                )
             }
-        )
+            res.fold(
+                onSuccess = { jsonStr ->
+                    val parsed = parseTurnPlanJson(jsonStr, settings, AiProviderType.GROK)
+                    if (parsed is AiTurnOutcome.PlanSuccess) {
+                        _diagnostics.update {
+                            it.copy(
+                                grokHealth = ProviderHealthStatus.Connected("Grok ($modelId)"),
+                                grokLastError = null
+                            )
+                        }
+                    }
+                    parsed
+                },
+                onFailure = { err ->
+                    val classified = classifyError(err)
+                    markProviderFailure(AiProviderType.GROK, classified.message)
+                    classified
+                }
+            )
+        } catch (_: TimeoutCancellationException) {
+            val err = "Grok উত্তর দিতে সময় বেশি নিয়েছে।"
+            markProviderFailure(AiProviderType.GROK, err)
+            AiTurnOutcome.Error(err)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val classified = classifyError(e)
+            markProviderFailure(AiProviderType.GROK, classified.message)
+            classified
+        }
     }
 
     private suspend fun parseTurnPlanJson(
@@ -778,7 +865,6 @@ class AIEngine(
                 )
             )
         } catch (_: Exception) {
-            // If Grok or Gemini returned plain Bengali text instead of JSON, still use it cleanly as CHAT
             if (containsBengaliScript(rawJson)) {
                 AiTurnOutcome.PlanSuccess(
                     AyraTurnPlan(
@@ -801,71 +887,94 @@ class AIEngine(
         settings: AyraSettings,
         onChunk: (String) -> Unit
     ): Result<String> {
-        val sysInstruction = buildSystemInstruction(settings, memories)
-        val primaryId = settings.selectedModel.modelId
-        val fallbackId = AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId
         val scaledBitmap = bitmap?.let { downscaleBitmap(it, maxDimension = 1024) }
-
-        val geminiResult = try {
-            val primaryModel by lazy { createStreamingTextModel(primaryId, sysInstruction) }
-            val fallbackModel by lazy {
-                if (primaryId == fallbackId) primaryModel else createStreamingTextModel(fallbackId, sysInstruction)
-            }
-
-            val fullText = runGeminiWithInternalFallback(primaryModel, fallbackModel) { model ->
-                val acc = StringBuilder()
-                val flow = if (scaledBitmap != null) {
-                    val promptContent = content {
-                        image(scaledBitmap)
-                        text(promptText)
-                    }
-                    model.generateContentStream(promptContent)
-                } else {
-                    val chat = model.startChat(history = buildHistoryContent(history))
-                    chat.sendMessageStream(promptText)
-                }
-                flow.collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        acc.append(delta)
-                        onChunk(acc.toString())
-                    }
-                }
-                acc.toString()
-            }
-            if (fullText.isBlank()) {
-                Result.failure(IllegalStateException("উত্তর পাওয়া যায়নি।"))
-            } else {
-                _diagnostics.update { it.copy(lastUsedProvider = AiProviderType.GEMINI, failoverNotice = null) }
-                Result.success(translateToBengaliIfNeeded(fullText, settings))
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Gemini multimodal/text failed", e)
-            Result.failure(Exception(classifyError(e).message))
+        val order = effectiveProviderOrder(settings)
+        if (order.isEmpty()) {
+            return Result.failure(
+                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে API Key যুক্ত করুন।")
+            )
+        }
+        if (scaledBitmap != null && AiProviderType.GEMINI !in order) {
+            return Result.failure(
+                IllegalStateException("ছবি বিশ্লেষণের জন্য Settings → API Connect থেকে Gemini API Key সংযুক্ত করুন।")
+            )
         }
 
-        // Fallback to Grok for text/document analysis if Gemini failed
-        if (geminiResult.isFailure && scaledBitmap == null && settings.grokEnabled && grokClient.isConfigured()) {
-            val grokTextRes = grokClient.streamChatCompletion(
-                modelId = settings.grokModelId,
-                systemPrompt = buildSystemPromptText(settings, memories, extraJsonInstruction = false),
-                messages = buildGrokMessages(history, promptText),
-                onDelta = { delta -> onChunk(delta) }
-            )
-            grokTextRes.onSuccess { raw ->
+        val systemText = buildSystemPromptText(settings, memories, extraJsonInstruction = false)
+        var lastFailure: Exception? = null
+
+        for ((index, provider) in order.withIndex()) {
+            if (scaledBitmap != null && provider != AiProviderType.GEMINI) continue
+            val acc = StringBuilder()
+            var emitted = false
+
+            try {
+                val rawReply = when (provider) {
+                    AiProviderType.GEMINI -> {
+                        val modelId = effectiveGeminiModel(settings)
+                        val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                            geminiClient.streamChatCompletion(
+                                modelId = modelId,
+                                systemPrompt = systemText,
+                                messages = buildGeminiMessages(history, promptText),
+                                bitmap = scaledBitmap,
+                                onDelta = { delta ->
+                                    if (delta.isNotEmpty()) {
+                                        emitted = true
+                                        acc.append(delta)
+                                        onChunk(acc.toString())
+                                    }
+                                }
+                            )
+                        }
+                        res.getOrThrow()
+                    }
+
+                    AiProviderType.GROK -> {
+                        val modelId = effectiveGrokModel(settings)
+                        val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                            grokClient.streamChatCompletion(
+                                modelId = modelId,
+                                systemPrompt = systemText,
+                                messages = buildGrokMessages(history, promptText),
+                                onDelta = { delta ->
+                                    if (delta.isNotEmpty()) {
+                                        emitted = true
+                                        acc.append(delta)
+                                        onChunk(acc.toString())
+                                    }
+                                }
+                            )
+                        }
+                        res.getOrThrow()
+                    }
+                }
+
+                val failoverNotice = if (index > 0) {
+                    "${order.first().label} ব্যর্থ হওয়ায় ${provider.label} দিয়ে বিশ্লেষণ করা হয়েছে।"
+                } else null
                 _diagnostics.update {
                     it.copy(
-                        lastUsedProvider = AiProviderType.GROK,
-                        failoverNotice = "Gemini ব্যর্থ হওয়ায় Grok দিয়ে বিশ্লেষণ করা হয়েছে।"
+                        lastUsedProvider = provider,
+                        failoverNotice = failoverNotice
                     )
                 }
-                return Result.success(translateToBengaliIfNeeded(raw, settings))
+                return Result.success(translateToBengaliIfNeeded(rawReply, settings))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val safe = SecretRedactor.sanitize(
+                    e.localizedMessage ?: "বিশ্লেষণ ব্যর্থ হয়েছে।",
+                    geminiClient.configuredApiKey(),
+                    grokClient.configuredApiKey()
+                )
+                markProviderFailure(provider, safe)
+                lastFailure = IllegalStateException(safe)
+                if (emitted) return Result.failure(lastFailure)
             }
         }
 
-        return geminiResult
+        return Result.failure(lastFailure ?: IllegalStateException("ফাইল বিশ্লেষণ করা যায়নি।"))
     }
 
     suspend fun summarizeScreenContext(
@@ -873,6 +982,13 @@ class AIEngine(
         userPrompt: String,
         settings: AyraSettings
     ): Result<String> {
+        val order = effectiveProviderOrder(settings)
+        if (order.isEmpty()) {
+            return Result.failure(
+                IllegalStateException("স্ক্রিন সারাংশের জন্য Settings → API Connect থেকে AI API Key যুক্ত করুন।")
+            )
+        }
+
         val promptRule = """
             You are AYRA AI, a personal Bengali voice assistant.
             Explain or summarize the Android screen strictly using ONLY the verified text and UI elements provided below.
@@ -883,42 +999,49 @@ class AIEngine(
         """.trimIndent()
         val prompt = "User request: $userPrompt\n\nVerified Screen Data:\n$structuredContext"
 
-        val primaryId = settings.selectedModel.modelId
-        val fallbackId = AyraModelOption.GEMINI_3_5_FLASH_LITE.modelId
-        val sysInstruction = content("system") { text(promptRule) }
-
-        val geminiRes = try {
-            val primaryModel by lazy { createStreamingTextModel(primaryId, sysInstruction) }
-            val fallbackModel by lazy {
-                if (primaryId == fallbackId) primaryModel else createStreamingTextModel(fallbackId, sysInstruction)
-            }
-            val reply = runGeminiWithInternalFallback(primaryModel, fallbackModel) { model ->
-                val acc = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    acc.append(chunk.text.orEmpty())
+        var lastFailure: Exception? = null
+        for ((index, provider) in order.withIndex()) {
+            try {
+                val reply = when (provider) {
+                    AiProviderType.GEMINI -> {
+                        val modelId = effectiveGeminiModel(settings)
+                        withTimeout(PRIMARY_TIMEOUT_MS) {
+                            geminiClient.requestStructuredJson(
+                                modelId = modelId,
+                                systemPrompt = promptRule,
+                                messages = listOf(GeminiChatMessage("user", prompt)),
+                                supportsJsonMode = false
+                            )
+                        }.getOrThrow()
+                    }
+                    AiProviderType.GROK -> {
+                        val modelId = effectiveGrokModel(settings)
+                        withTimeout(FALLBACK_TIMEOUT_MS) {
+                            grokClient.streamChatCompletion(
+                                modelId = modelId,
+                                systemPrompt = promptRule,
+                                messages = listOf(GrokChatMessage("user", prompt)),
+                                onDelta = {}
+                            )
+                        }.getOrThrow()
+                    }
                 }
-                acc.toString()
-            }
-            if (reply.isBlank()) Result.failure(IllegalStateException("খালি উত্তর"))
-            else Result.success(translateToBengaliIfNeeded(reply, settings))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-
-        if (geminiRes.isFailure && settings.grokEnabled && grokClient.isConfigured()) {
-            val grokRes = grokClient.streamChatCompletion(
-                modelId = settings.grokModelId,
-                systemPrompt = promptRule,
-                messages = listOf(GrokChatMessage("user", prompt)),
-                onDelta = {}
-            )
-            grokRes.onSuccess { raw ->
-                return Result.success(translateToBengaliIfNeeded(raw, settings))
+                if (reply.isNotBlank()) {
+                    _diagnostics.update {
+                        it.copy(
+                            lastUsedProvider = provider,
+                            failoverNotice = if (index > 0) "${order.first().label} ব্যর্থ হওয়ায় ${provider.label} ব্যবহার হয়েছে।" else null
+                        )
+                    }
+                    return Result.success(translateToBengaliIfNeeded(reply, settings))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastFailure = e
             }
         }
-        return geminiRes
+        return Result.failure(lastFailure ?: IllegalStateException("স্ক্রিন বিশ্লেষণ ব্যর্থ হয়েছে।"))
     }
 
     private fun downscaleBitmap(source: Bitmap, maxDimension: Int): Bitmap {
@@ -931,13 +1054,18 @@ class AIEngine(
         return Bitmap.createScaledBitmap(source, newW, newH, true)
     }
 
-    private fun classifyError(e: Exception): AiTurnOutcome.Error {
-        val raw = e.localizedMessage.orEmpty()
+    private fun classifyError(e: Throwable): AiTurnOutcome.Error {
+        val raw = SecretRedactor.sanitize(
+            e.localizedMessage.orEmpty(),
+            geminiClient.configuredApiKey(),
+            grokClient.configuredApiKey()
+        )
         val lower = raw.lowercase()
-        val isQuota = e is QuotaExceededException || "429" in lower || "quota" in lower || "rate limit" in lower
-        val isAppCheck = "403" in lower || "app check" in lower || "attestation" in lower
+        val isQuota = "429" in lower || "quota" in lower || "সীমা" in lower || "rate limit" in lower
+        val isAuthOrConfig = "401" in lower || "403" in lower || "সংযুক্ত নেই" in lower || "সঠিক নয়" in lower
         val message = when {
-            isAppCheck -> "AI যাচাইকরণ সম্পন্ন হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করো।"
+            raw.isNotBlank() && containsBengaliScript(raw) -> raw
+            isAuthOrConfig -> "AI API Key সঠিক নয় বা সংযুক্ত নেই। Settings → API Connect পরীক্ষা করুন।"
             isQuota -> "AI ব্যবহারের সীমা সাময়িকভাবে পূর্ণ হয়েছে। একটু পরে আবার চেষ্টা করো।"
             "network" in lower || "unable to resolve host" in lower || "timeout" in lower ->
                 "ইন্টারনেট সংযোগে সমস্যা হচ্ছে। নেটওয়ার্ক পরীক্ষা করে আবার চেষ্টা করো।"
@@ -946,7 +1074,7 @@ class AIEngine(
         return AiTurnOutcome.Error(
             message = message,
             isQuotaOrRateLimit = isQuota,
-            isAppCheckOrConfig = isAppCheck
+            isAppCheckOrConfig = isAuthOrConfig
         )
     }
 
@@ -955,21 +1083,38 @@ class AIEngine(
             return BENGALI_CHAR_REGEX.containsMatchIn(text)
         }
 
-        fun resolveProviderOrder(settings: AyraSettings, hasGrokKey: Boolean? = null): List<AiProviderType> {
-            val grokUsable = settings.grokEnabled && (hasGrokKey ?: true)
+        /**
+         * API-first routing:
+         * - Zero connected providers -> emptyList() (fail fast without network calls)
+         * - Only Gemini -> [GEMINI]
+         * - Only Grok -> [GROK]
+         * - Both connected -> Primary first, Fallback second (unless fallback == null)
+         */
+        fun resolveProviderOrder(
+            settings: AyraSettings,
+            hasGeminiReady: Boolean? = null,
+            hasGrokReady: Boolean? = null
+        ): List<AiProviderType> {
+            val geminiUsable = hasGeminiReady ?: (settings.geminiConnectedMeta && settings.geminiModelId.isNotBlank())
+            val grokUsable = hasGrokReady ?: (settings.grokEnabled && settings.grokConnectedMeta && settings.grokModelId.isNotBlank())
+            if (!geminiUsable && !grokUsable) return emptyList()
+
             val ordered = mutableListOf<AiProviderType>()
-            if (settings.primaryAiProvider == AiProviderType.GROK && grokUsable) {
-                ordered.add(AiProviderType.GROK)
-            } else {
-                ordered.add(AiProviderType.GEMINI)
-            }
-            val fb = settings.fallbackAiProvider
-            if (fb != null && fb !in ordered) {
-                if (fb == AiProviderType.GEMINI || grokUsable) {
-                    ordered.add(fb)
+            fun tryAdd(provider: AiProviderType) {
+                if (provider in ordered) return
+                when (provider) {
+                    AiProviderType.GEMINI -> if (geminiUsable) ordered.add(AiProviderType.GEMINI)
+                    AiProviderType.GROK -> if (grokUsable) ordered.add(AiProviderType.GROK)
                 }
             }
-            if (AiProviderType.GEMINI !in ordered) ordered.add(AiProviderType.GEMINI)
+
+            tryAdd(settings.primaryAiProvider)
+            settings.fallbackAiProvider?.let { tryAdd(it) }
+
+            if (ordered.isEmpty()) {
+                if (geminiUsable) ordered.add(AiProviderType.GEMINI)
+                if (grokUsable) ordered.add(AiProviderType.GROK)
+            }
             return ordered
         }
 
@@ -998,6 +1143,8 @@ class AIEngine(
         }
     }
 }
+
+class AlreadyStreamedException(message: String) : IllegalStateException(message)
 
 class SentenceStreamSplitter {
     private val buffer = StringBuilder()

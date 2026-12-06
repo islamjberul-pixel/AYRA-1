@@ -20,6 +20,7 @@ import com.example.action.PendingSensitiveAction
 import com.example.ai.AIEngine
 import com.example.ai.AiProviderDiagnostics
 import com.example.ai.AiTurnOutcome
+import com.example.ai.AlreadyStreamedException
 import com.example.ai.AyraIdentityHelper
 import com.example.ai.AyraIntentType
 import com.example.ai.AyraTurnPlan
@@ -36,7 +37,6 @@ import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
 import com.example.data.repository.AiProviderType
-import com.example.data.repository.AyraModelOption
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.ConversationRepository
 import com.example.data.repository.LanguagePreference
@@ -57,6 +57,9 @@ import com.example.screen.MissingScreenPermission
 import com.example.screen.ScreenCaptureManager
 import com.example.screen.ScreenUnderstandingEngine
 import com.example.screen.ScreenUnderstandingOutcome
+import com.example.security.ApiKeyStore
+import com.example.security.ApiProviderKey
+import com.example.security.SecretRedactor
 import com.example.voice.AmbientWakeAudioEngine
 import com.example.voice.AmbientWakeState
 import com.example.voice.CartesiaStatus
@@ -115,6 +118,7 @@ data class MissingPermissionPrompt(
 
 class AssistantCoordinator(
     private val appContext: Context,
+    val apiKeyStore: ApiKeyStore,
     val settingsRepo: SettingsRepository,
     val firebaseManager: FirebaseManager,
     val memoryEngine: MemoryEngine,
@@ -170,6 +174,17 @@ class AssistantCoordinator(
     val aiDiagnostics: StateFlow<AiProviderDiagnostics> = aiEngine.diagnostics
     val ambientWakeState: StateFlow<AmbientWakeState> = ambientWakeAudioEngine.state
 
+    val cartesiaDetectedModels: StateFlow<List<String>> = voiceEngine.cartesiaDetectedModels
+
+    private val _geminiKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.GEMINI))
+    val geminiKeyMasked: StateFlow<String> = _geminiKeyMasked.asStateFlow()
+
+    private val _grokKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.GROK))
+    val grokKeyMasked: StateFlow<String> = _grokKeyMasked.asStateFlow()
+
+    private val _cartesiaKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA))
+    val cartesiaKeyMasked: StateFlow<String> = _cartesiaKeyMasked.asStateFlow()
+
     private val _callCapabilities = MutableStateFlow(callControlManager.probeCapabilities())
     val callCapabilities: StateFlow<CallControlCapabilities> = _callCapabilities.asStateFlow()
 
@@ -217,12 +232,21 @@ class AssistantCoordinator(
         if (initialized) return
         initialized = true
         voiceEngine.initializeTtsIfNeeded()
+        voiceEngine.onBeforeStartListening = {
+            ambientWakeAudioEngine.pauseForRecognition()
+        }
+        voiceEngine.onRecognitionEnded = {
+            syncAmbientAndWakeWordMonitor(settings.value)
+        }
         refreshPermissions()
 
         scope.launch {
             val initialSettings = settingsRepo.settingsFlow.first()
             ScreenEngine.setUserAssistanceEnabled(initialSettings.screenAssistanceEnabled)
             NotificationBridge.setUserAccessEnabled(initialSettings.notificationAccessEnabled)
+            aiEngine.restorePersistedConnections(initialSettings)
+            refreshMaskedKeyStates()
+
             firebaseManager.refreshLocalModeStatus(
                 cloudSyncEnabled = initialSettings.cloudSyncEnabled,
                 customDbUrl = initialSettings.realtimeDbUrl
@@ -233,10 +257,19 @@ class AssistantCoordinator(
             if (initialSettings.silentModeEnabled) {
                 sessionState.setSilent()
             }
-            // Verify Cartesia connection and pick Female default voice in background
-            voiceEngine.verifyCartesiaConnection(initialSettings.cartesiaDefaultVoiceId) { selected ->
-                scope.launch {
-                    settingsRepo.setCartesiaDefaultVoice(selected.voiceId, selected.name)
+            // API-first rule: NEVER trigger Cartesia API calls on startup unless user already saved a key
+            if (apiKeyStore.hasKey(ApiProviderKey.CARTESIA)) {
+                voiceEngine.connectCartesia(
+                    preferredVoiceId = initialSettings.cartesiaDefaultVoiceId,
+                    preferredModelId = initialSettings.cartesiaTtsModelId
+                ).onSuccess { det ->
+                    settingsRepo.saveCartesiaConnectionMetadata(
+                        voiceId = det.selectedVoice.voiceId,
+                        voiceName = det.selectedVoice.name,
+                        ttsModelId = det.selectedTtsModelId,
+                        availableTtsModels = det.availableTtsModels,
+                        connected = true
+                    )
                 }
             }
         }
@@ -250,7 +283,7 @@ class AssistantCoordinator(
                     sessionState.updateOperationalFlags(
                         isSilentMode = st.silentModeEnabled,
                         isProactiveWatching = st.proactiveScreenAwarenessEnabled && !st.silentModeEnabled && !inShutdown,
-                        activeProviderLabel = diag.lastUsedProvider.label
+                        activeProviderLabel = diag.lastUsedProvider?.label ?: "API সংযুক্ত নয়"
                     )
                     if (!inShutdown) {
                         syncAmbientAndWakeWordMonitor(st)
@@ -347,6 +380,10 @@ class AssistantCoordinator(
                 isAmbientListening = false,
                 isWakeWordActive = false
             )
+            return
+        }
+
+        if (ambientWakeAudioEngine.isPausedForRecognition() || voiceEngine.isCurrentlyListening) {
             return
         }
 
@@ -559,13 +596,24 @@ class AssistantCoordinator(
 
     fun verifyCartesiaConnection() {
         scope.launch {
-            val res = voiceEngine.verifyCartesiaConnection(settings.value.cartesiaDefaultVoiceId) { selected ->
-                scope.launch {
-                    settingsRepo.setCartesiaDefaultVoice(selected.voiceId, selected.name)
-                }
+            if (!apiKeyStore.hasKey(ApiProviderKey.CARTESIA)) {
+                _toastBanner.value = "Cartesia API Key সংযুক্ত নেই। Settings → API Connect থেকে কী যুক্ত করুন।"
+                return@launch
             }
-            res.onSuccess { chosen ->
-                _toastBanner.value = "Cartesia ফিমেল ভয়েস যুক্ত হয়েছে: ${chosen.name}"
+            val cur = settings.value
+            val res = voiceEngine.connectCartesia(
+                preferredVoiceId = cur.cartesiaDefaultVoiceId,
+                preferredModelId = cur.cartesiaTtsModelId
+            )
+            res.onSuccess { det ->
+                settingsRepo.saveCartesiaConnectionMetadata(
+                    voiceId = det.selectedVoice.voiceId,
+                    voiceName = det.selectedVoice.name,
+                    ttsModelId = det.selectedTtsModelId,
+                    availableTtsModels = det.availableTtsModels,
+                    connected = true
+                )
+                _toastBanner.value = "Cartesia সংযুক্ত: ${det.selectedVoice.name} (${det.selectedTtsModelId})"
             }.onFailure { err ->
                 _toastBanner.value = err.localizedMessage ?: "Cartesia সংযোগ পরীক্ষা ব্যর্থ হয়েছে।"
             }
@@ -588,6 +636,7 @@ class AssistantCoordinator(
             languageTag = "bn",
             preferredVoiceName = settings.value.preferredVoiceName,
             preferredCartesiaVoiceId = cleanId,
+            ttsModelId = settings.value.cartesiaTtsModelId,
             isCustomVoiceActive = isCustom,
             speechSpeed = settings.value.voiceSpeed,
             allowRepeat = true
@@ -903,15 +952,26 @@ class AssistantCoordinator(
 
                 // Low-latency conversational streaming path (sentence-by-sentence TTS)
                 if (AIEngine.looksLikePureConversationalChat(effectiveText)) {
-                    val streamedOk = runStreamingConversationalChat(
+                    when (val streamOutcome = runStreamingConversationalChat(
                         effectiveText = effectiveText,
                         history = history,
                         topMemories = topMemories,
                         currentSettings = currentSettings
-                    )
-                    if (streamedOk) {
-                        firebaseManager.reportAiResult(success = true)
-                        return@launch
+                    )) {
+                        StreamingChatResult.Success -> {
+                            firebaseManager.reportAiResult(success = true)
+                            return@launch
+                        }
+                        is StreamingChatResult.PartialFailure -> {
+                            // Never re-run processTurn if partial text/speech already emitted to user!
+                            firebaseManager.reportAiResult(success = false, errorMessage = streamOutcome.message)
+                            sessionState.setError(streamOutcome.message)
+                            saveAndSpeakAssistantReply(streamOutcome.message, "bn", isError = true)
+                            return@launch
+                        }
+                        StreamingChatResult.PreStreamFailure -> {
+                            // Safe to attempt structured turn planning fallback if nothing was streamed
+                        }
                     }
                 }
 
@@ -926,6 +986,17 @@ class AssistantCoordinator(
                         saveAndSpeakAssistantReply(outcome.message, "bn", isError = true)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val safeErr = SecretRedactor.sanitize(
+                    e.localizedMessage ?: "অপ্রত্যাশিত ত্রুটি হয়েছে। আবার চেষ্টা করো।",
+                    apiKeyStore.getKey(ApiProviderKey.GEMINI),
+                    apiKeyStore.getKey(ApiProviderKey.GROK),
+                    apiKeyStore.getKey(ApiProviderKey.CARTESIA)
+                )
+                sessionState.setError(safeErr)
+                saveAndSpeakAssistantReply(safeErr, "bn", isError = true)
             } finally {
                 _isThinking.value = false
                 _streamingText.value = null
@@ -933,18 +1004,25 @@ class AssistantCoordinator(
         }
     }
 
+    private sealed interface StreamingChatResult {
+        data object Success : StreamingChatResult
+        data object PreStreamFailure : StreamingChatResult
+        data class PartialFailure(val message: String) : StreamingChatResult
+    }
+
     private suspend fun runStreamingConversationalChat(
         effectiveText: String,
         history: List<ChatMessageEntity>,
         topMemories: List<MemoryEntity>,
         currentSettings: AyraSettings
-    ): Boolean {
+    ): StreamingChatResult {
         val speakStreamed = currentSettings.autoSpeakResponses && !currentSettings.silentModeEnabled
         if (speakStreamed) {
             voiceEngine.beginStreamingSpeechSession(
                 languageTag = "bn",
                 preferredVoiceName = currentSettings.preferredVoiceName,
                 preferredCartesiaVoiceId = currentSettings.effectiveCartesiaVoiceId(),
+                ttsModelId = currentSettings.cartesiaTtsModelId,
                 isCustomVoiceActive = currentSettings.isCustomVoiceActive,
                 speechSpeed = currentSettings.voiceSpeed,
                 onCartesiaDefaultResolved = { chosen ->
@@ -982,13 +1060,19 @@ class AssistantCoordinator(
                     )
                 )
                 sessionState.setIdle()
-                true
+                StreamingChatResult.Success
             },
-            onFailure = {
+            onFailure = { err ->
                 if (speakStreamed) {
                     voiceEngine.stopSpeaking()
                 }
-                false
+                if (err is AlreadyStreamedException) {
+                    StreamingChatResult.PartialFailure(
+                        err.localizedMessage ?: "স্ট্রিম উত্তর সম্পূর্ণ হওয়ার আগেই সংযোগ বিচ্ছিন্ন হয়েছে।"
+                    )
+                } else {
+                    StreamingChatResult.PreStreamFailure
+                }
             }
         )
     }
@@ -1924,6 +2008,7 @@ class AssistantCoordinator(
             languageTag = "bn",
             preferredVoiceName = currentSettings.preferredVoiceName,
             preferredCartesiaVoiceId = activeVoiceId,
+            ttsModelId = currentSettings.cartesiaTtsModelId,
             isCustomVoiceActive = currentSettings.isCustomVoiceActive,
             speechSpeed = currentSettings.voiceSpeed,
             allowRepeat = allowRepeat,
@@ -2037,10 +2122,185 @@ class AssistantCoordinator(
         NotificationBridge.setUserAccessEnabled(enabled)
     }
 
-    fun updateModel(option: AyraModelOption) {
+    private fun refreshMaskedKeyStates() {
+        _geminiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GEMINI)
+        _grokKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GROK)
+        _cartesiaKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA)
+    }
+
+    fun testFirebaseBackend() {
         scope.launch {
-            settingsRepo.setSelectedModel(option)
+            settingsRepo.setCloudSyncEnabled(true)
+            val res = firebaseManager.testFirebaseConnection(settings.value.realtimeDbUrl)
+            res.onSuccess { msg ->
+                firebaseManager.syncDeviceInfo(actionEngine.readDeviceInfo())
+                memoryEngine.syncFromCloud()
+                _toastBanner.value = msg
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Firebase সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun connectGeminiApi(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.length < 10) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Gemini API Key দিন।"
+            return
+        }
+        scope.launch {
+            val res = aiEngine.connectGemini(
+                apiKeyOverride = trimmed,
+                preferredModelId = settings.value.geminiModelId
+            )
+            res.onSuccess { conn ->
+                apiKeyStore.saveKey(ApiProviderKey.GEMINI, trimmed)
+                refreshMaskedKeyStates()
+                settingsRepo.saveGeminiConnectionMetadata(
+                    selectedModelId = conn.selectedModel.id,
+                    displayName = conn.selectedModel.displayName,
+                    availableModels = conn.availableModels.map { it.id },
+                    connected = true
+                )
+                firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                _toastBanner.value = "Gemini সংযুক্ত: ${conn.selectedModel.displayName}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Gemini API সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun reconnectGeminiApi() {
+        val existing = apiKeyStore.getKey(ApiProviderKey.GEMINI).orEmpty()
+        if (existing.isBlank()) {
+            _toastBanner.value = "সংরক্ষিত Gemini API Key পাওয়া যায়নি।"
+            return
+        }
+        connectGeminiApi(existing)
+    }
+
+    fun disconnectGeminiApi() {
+        scope.launch {
+            apiKeyStore.clearKey(ApiProviderKey.GEMINI)
+            refreshMaskedKeyStates()
+            settingsRepo.clearGeminiConnectionMetadata()
+            aiEngine.disconnectGemini()
             firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Gemini API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    fun selectGeminiModel(modelId: String) {
+        scope.launch {
+            val info = aiDiagnostics.value.detectedGeminiModels.firstOrNull { it.id == modelId }
+            val displayName = info?.displayName ?: modelId
+            settingsRepo.setSelectedGeminiModel(modelId, displayName)
+            aiEngine.selectGeminiModelDiagnostics(modelId, displayName)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Gemini মডেল নির্বাচিত: $displayName"
+        }
+    }
+
+    fun connectGrokApi(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Grok API Key দিন।"
+            return
+        }
+        scope.launch {
+            val res = aiEngine.connectGrok(
+                apiKeyOverride = trimmed,
+                preferredModelId = settings.value.grokModelId
+            )
+            res.onSuccess { conn ->
+                apiKeyStore.saveKey(ApiProviderKey.GROK, trimmed)
+                refreshMaskedKeyStates()
+                settingsRepo.saveGrokConnectionMetadata(
+                    selectedModelId = conn.selectedModel,
+                    availableModels = conn.availableModels,
+                    connected = true
+                )
+                firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                _toastBanner.value = "Grok সংযুক্ত: ${conn.selectedModel}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Grok API সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun reconnectGrokApi() {
+        val existing = apiKeyStore.getKey(ApiProviderKey.GROK).orEmpty()
+        if (existing.isBlank()) {
+            _toastBanner.value = "সংরক্ষিত Grok API Key পাওয়া যায়নি।"
+            return
+        }
+        connectGrokApi(existing)
+    }
+
+    fun disconnectGrokApi() {
+        scope.launch {
+            apiKeyStore.clearKey(ApiProviderKey.GROK)
+            refreshMaskedKeyStates()
+            settingsRepo.clearGrokConnectionMetadata()
+            aiEngine.disconnectGrok()
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Grok API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    fun connectCartesiaApi(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Cartesia API Key দিন।"
+            return
+        }
+        scope.launch {
+            val cur = settings.value
+            val res = voiceEngine.connectCartesia(
+                apiKeyOverride = trimmed,
+                preferredVoiceId = cur.cartesiaDefaultVoiceId,
+                preferredModelId = cur.cartesiaTtsModelId
+            )
+            res.onSuccess { det ->
+                apiKeyStore.saveKey(ApiProviderKey.CARTESIA, trimmed)
+                refreshMaskedKeyStates()
+                settingsRepo.saveCartesiaConnectionMetadata(
+                    voiceId = det.selectedVoice.voiceId,
+                    voiceName = det.selectedVoice.name,
+                    ttsModelId = det.selectedTtsModelId,
+                    availableTtsModels = det.availableTtsModels,
+                    connected = true
+                )
+                _toastBanner.value = "Cartesia সংযুক্ত: ${det.selectedVoice.name} (${det.selectedTtsModelId})"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Cartesia API সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun reconnectCartesiaApi() {
+        val existing = apiKeyStore.getKey(ApiProviderKey.CARTESIA).orEmpty()
+        if (existing.isBlank()) {
+            _toastBanner.value = "সংরক্ষিত Cartesia API Key পাওয়া যায়নি।"
+            return
+        }
+        connectCartesiaApi(existing)
+    }
+
+    fun disconnectCartesiaApi() {
+        scope.launch {
+            apiKeyStore.clearKey(ApiProviderKey.CARTESIA)
+            refreshMaskedKeyStates()
+            voiceEngine.disconnectCartesia()
+            settingsRepo.clearCartesiaConnectionMetadata()
+            _toastBanner.value = "Cartesia API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    fun selectCartesiaTtsModel(modelId: String) {
+        scope.launch {
+            settingsRepo.setCartesiaTtsModelId(modelId)
+            _toastBanner.value = "Cartesia TTS মডেল নির্বাচিত: $modelId"
         }
     }
 
@@ -2093,6 +2353,7 @@ class AssistantCoordinator(
     fun updatePrimaryAiProvider(provider: AiProviderType) {
         scope.launch {
             settingsRepo.setPrimaryAiProvider(provider)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
             _toastBanner.value = "প্রাথমিক AI প্রোভাইডার: ${provider.label}"
         }
     }
@@ -2112,8 +2373,11 @@ class AssistantCoordinator(
 
     fun updateGrokModelId(modelId: String) {
         scope.launch {
-            settingsRepo.setGrokModelId(modelId)
-            _toastBanner.value = "Grok মডেল নির্ধারিত হয়েছে: $modelId"
+            val clean = modelId.trim()
+            settingsRepo.setGrokModelId(clean)
+            aiEngine.selectGrokModelDiagnostics(clean)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Grok মডেল নির্ধারিত হয়েছে: $clean"
         }
     }
 

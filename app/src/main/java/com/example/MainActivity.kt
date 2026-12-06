@@ -68,7 +68,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.ai.configureAppCheck
 import com.example.data.firebase.RtdbConnectionState
 import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionKind
@@ -117,9 +116,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Configure Firebase App Check with launch Intent BEFORE any Compose UI or Firebase calls
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
 
@@ -189,6 +185,10 @@ private fun AyraRootApp(
     val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
     val browserSearchUrl by viewModel.lastBrowserSearchUrl.collectAsStateWithLifecycle()
     val aiDiagnostics by viewModel.aiDiagnostics.collectAsStateWithLifecycle()
+    val cartesiaDetectedModels by viewModel.cartesiaDetectedModels.collectAsStateWithLifecycle()
+    val geminiKeyMasked by viewModel.geminiKeyMasked.collectAsStateWithLifecycle()
+    val grokKeyMasked by viewModel.grokKeyMasked.collectAsStateWithLifecycle()
+    val cartesiaKeyMasked by viewModel.cartesiaKeyMasked.collectAsStateWithLifecycle()
     val ambientWakeState by viewModel.ambientWakeState.collectAsStateWithLifecycle()
     val callCapabilities by viewModel.callCapabilities.collectAsStateWithLifecycle()
     val notes by viewModel.notes.collectAsStateWithLifecycle()
@@ -307,6 +307,10 @@ private fun AyraRootApp(
                 pendingAttachment = pendingAttachment,
                 browserSearchUrl = browserSearchUrl,
                 aiDiagnostics = aiDiagnostics,
+                cartesiaDetectedModels = cartesiaDetectedModels,
+                geminiKeyMasked = geminiKeyMasked,
+                grokKeyMasked = grokKeyMasked,
+                cartesiaKeyMasked = cartesiaKeyMasked,
                 ambientWakeState = ambientWakeState,
                 callCapabilities = callCapabilities,
                 notes = notes,
@@ -353,6 +357,10 @@ private fun MainAuthenticatedShell(
     pendingAttachment: com.example.session.PendingAttachment?,
     browserSearchUrl: String?,
     aiDiagnostics: com.example.ai.AiProviderDiagnostics,
+    cartesiaDetectedModels: List<String>,
+    geminiKeyMasked: String,
+    grokKeyMasked: String,
+    cartesiaKeyMasked: String,
     ambientWakeState: com.example.voice.AmbientWakeState,
     callCapabilities: com.example.action.CallControlCapabilities,
     notes: List<com.example.data.local.NoteEntity>,
@@ -560,8 +568,10 @@ private fun MainAuthenticatedShell(
                     composable(AyraRoutes.SETTINGS) {
                         SettingsBackendScreen(
                             settings = settings,
+                            backendStatus = backendStatus,
                             cartesiaStatus = cartesiaStatus,
                             cartesiaFemaleVoices = cartesiaFemaleVoices,
+                            cartesiaDetectedModels = cartesiaDetectedModels,
                             voiceCloneClipState = voiceCloneClipState,
                             voiceCloneUiState = voiceCloneUiState,
                             nativeFemaleStatus = nativeFemaleStatus,
@@ -569,6 +579,9 @@ private fun MainAuthenticatedShell(
                             isScreenCaptureActive = isScreenCaptureActive,
                             screenCaptureStatusText = screenCaptureStatusText,
                             aiDiagnostics = aiDiagnostics,
+                            geminiKeyMasked = geminiKeyMasked,
+                            grokKeyMasked = grokKeyMasked,
+                            cartesiaKeyMasked = cartesiaKeyMasked,
                             ambientWakeState = ambientWakeState,
                             callCapabilities = callCapabilities,
                             onUpdatePreferredName = viewModel::updatePreferredName,
@@ -577,6 +590,7 @@ private fun MainAuthenticatedShell(
                             onUpdateFloatingOrb = { enabled -> viewModel.setFloatingOrbEnabled(enabled) },
                             onUpdatePreferredBackupVoice = viewModel::updatePreferredVoice,
                             onSelectCartesiaVoice = viewModel::selectCartesiaFemaleVoice,
+                            onSelectCartesiaTtsModel = viewModel::selectCartesiaTtsModel,
                             onUpdateVoiceSpeed = viewModel::updateVoiceSpeed,
                             onVerifyCartesia = viewModel::verifyCartesiaConnection,
                             onPreviewFemaleVoice = viewModel::previewFemaleVoice,
@@ -593,9 +607,20 @@ private fun MainAuthenticatedShell(
                             onStartScreenCapture = { onRequestMediaProjectionPermission() },
                             onStopScreenCapture = viewModel::stopMediaProjectionCapture,
                             onUpdateTrustedWhatsAppSend = viewModel::updateTrustedWhatsAppSend,
+                            onSetCloudSyncEnabled = viewModel::setCloudSyncEnabled,
+                            onTestFirebaseBackend = viewModel::testFirebaseBackend,
+                            onConnectGeminiApi = viewModel::connectGeminiApi,
+                            onReconnectGeminiApi = viewModel::reconnectGeminiApi,
+                            onDisconnectGeminiApi = viewModel::disconnectGeminiApi,
+                            onSelectGeminiModel = viewModel::selectGeminiModel,
+                            onConnectGrokApi = viewModel::connectGrokApi,
+                            onReconnectGrokApi = viewModel::reconnectGrokApi,
+                            onDisconnectGrokApi = viewModel::disconnectGrokApi,
+                            onConnectCartesiaApi = viewModel::connectCartesiaApi,
+                            onReconnectCartesiaApi = viewModel::reconnectCartesiaApi,
+                            onDisconnectCartesiaApi = viewModel::disconnectCartesiaApi,
                             onUpdatePrimaryAiProvider = viewModel::updatePrimaryAiProvider,
                             onUpdateFallbackAiProvider = viewModel::updateFallbackAiProvider,
-                            onUpdateGeminiModel = viewModel::updateModel,
                             onUpdateGrokEnabled = viewModel::updateGrokEnabled,
                             onUpdateGrokModelId = viewModel::updateGrokModelId,
                             onTestGeminiConnection = viewModel::testGeminiConnection,
