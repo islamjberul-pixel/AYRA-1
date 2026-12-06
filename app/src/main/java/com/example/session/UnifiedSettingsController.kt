@@ -103,22 +103,37 @@ class UnifiedSettingsController(
                 settingsRepo.setLowEndModeOption(mode)
                 SelfSettingOutcome.Applied("ডিভাইস পারফরম্যান্স মোড: ${mode.label} নির্ধারণ করা হয়েছে।")
             }
-            "grok" in lower || "গ্রক" in lower -> {
+            "groq" in lower || "grok" in lower || "গ্রক" in lower || "গ্রোক" in lower -> {
                 if ("primary" in lower || "প্রাথমিক" in lower || "মূল" in lower) {
-                    settingsRepo.setGrokEnabled(true)
-                    settingsRepo.setPrimaryAiProvider(AiProviderType.GROK)
+                    settingsRepo.setGroqEnabled(true)
+                    settingsRepo.setPrimaryAiProvider(AiProviderType.GROQ)
                     settingsRepo.setFallbackAiProvider(AiProviderType.GEMINI)
-                    SelfSettingOutcome.Applied("এখন থেকে প্রাথমিক AI প্রোভাইডার xAI Grok এবং ব্যাকআপ Gemini।")
+                    SelfSettingOutcome.Applied("এখন থেকে প্রাথমিক AI প্রোভাইডার Dedicated Groq এবং ব্যাকআপ Dedicated Gemini।")
                 } else {
-                    val target = enable ?: !current.grokEnabled
-                    settingsRepo.setGrokEnabled(target)
-                    SelfSettingOutcome.Applied(if (target) "Grok ব্যাকআপ চালু করা হয়েছে।" else "Grok বন্ধ করা হয়েছে।")
+                    val target = enable ?: !current.groqEnabled
+                    settingsRepo.setGroqEnabled(target)
+                    SelfSettingOutcome.Applied(if (target) "Groq প্রোভাইডার চালু করা হয়েছে।" else "Groq প্রোভাইডার বন্ধ করা হয়েছে।")
+                }
+            }
+            "optional ai" in lower || "অপশনাল" in lower -> {
+                if ("primary" in lower || "প্রাথমিক" in lower || "মূল" in lower) {
+                    settingsRepo.setOptionalEnabled(true)
+                    settingsRepo.setPrimaryAiProvider(AiProviderType.OPTIONAL)
+                    SelfSettingOutcome.Applied("এখন থেকে প্রাথমিক AI প্রোভাইডার ${current.effectiveOptionalProviderLabel()}।")
+                } else {
+                    val target = enable ?: !current.optionalEnabled
+                    settingsRepo.setOptionalEnabled(target)
+                    SelfSettingOutcome.Applied(if (target) "Optional AI চালু করা হয়েছে।" else "Optional AI বন্ধ করা হয়েছে।")
                 }
             }
             "gemini" in lower || "জেমিনি" in lower -> {
                 settingsRepo.setPrimaryAiProvider(AiProviderType.GEMINI)
-                if (current.grokEnabled) settingsRepo.setFallbackAiProvider(AiProviderType.GROK)
-                SelfSettingOutcome.Applied("এখন থেকে প্রাথমিক AI প্রোভাইডার Google Gemini।")
+                if (current.groqEnabled) {
+                    settingsRepo.setFallbackAiProvider(AiProviderType.GROQ)
+                } else if (current.optionalEnabled) {
+                    settingsRepo.setFallbackAiProvider(AiProviderType.OPTIONAL)
+                }
+                SelfSettingOutcome.Applied("এখন থেকে প্রাথমিক AI প্রোভাইডার Dedicated Gemini।")
             }
             "ভয়েস" in lower && ("উত্তর" in lower || "অটো" in lower) -> {
                 val target = enable ?: !current.autoSpeakResponses
@@ -139,7 +154,8 @@ class UnifiedSettingsController(
         return buildString {
             appendLine("AYRA AI-এর বর্তমান সেটিংস:")
             appendLine("• প্রাথমিক AI: ${settings.primaryAiProvider.label} (${settings.effectiveGeminiModelLabel()})")
-            appendLine("• ব্যাকআপ AI: ${settings.fallbackAiProvider?.label ?: "নেই"} (${settings.effectiveGrokModelLabel()})")
+            appendLine("• ব্যাকআপ AI: ${settings.fallbackAiProvider?.label ?: "বন্ধ"} (${settings.effectiveGroqModelLabel()})")
+            appendLine("• Optional AI: ${settings.effectiveOptionalProviderLabel()} (${settings.effectiveOptionalModelLabel()})")
             appendLine("• নীরব মোড: ${flag(settings.silentModeEnabled)}")
             appendLine("• Hey AYRA ওয়েক ওয়ার্ড: ${flag(settings.heyAyraWakeWordEnabled)}")
             appendLine("• অ্যাম্বিয়েন্ট লিসেনিং: ${flag(settings.ambientListeningEnabled)}")

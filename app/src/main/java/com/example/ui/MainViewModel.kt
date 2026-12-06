@@ -11,6 +11,8 @@ import com.example.action.CallControlCapabilities
 import com.example.action.ContactMatch
 import com.example.action.PendingSensitiveAction
 import com.example.ai.AiProviderDiagnostics
+import com.example.ai.OptionalAiProtocol
+import com.example.ai.OptionalProviderPreset
 import com.example.data.firebase.BackendStatus
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.MemoryEntity
@@ -65,7 +67,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val aiDiagnostics: StateFlow<AiProviderDiagnostics> = coordinator.aiDiagnostics
     val cartesiaDetectedModels: StateFlow<List<String>> = coordinator.cartesiaDetectedModels
     val geminiKeyMasked: StateFlow<String> = coordinator.geminiKeyMasked
-    val grokKeyMasked: StateFlow<String> = coordinator.grokKeyMasked
+    val groqKeyMasked: StateFlow<String> = coordinator.groqKeyMasked
+    val optionalKeyMasked: StateFlow<String> = coordinator.optionalKeyMasked
     val cartesiaKeyMasked: StateFlow<String> = coordinator.cartesiaKeyMasked
     val ambientWakeState: StateFlow<AmbientWakeState> = coordinator.ambientWakeState
     val callCapabilities: StateFlow<CallControlCapabilities> = coordinator.callCapabilities
@@ -181,11 +184,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun connectGeminiApi(rawKey: String) = coordinator.connectGeminiApi(rawKey)
     fun reconnectGeminiApi() = coordinator.reconnectGeminiApi()
     fun disconnectGeminiApi() = coordinator.disconnectGeminiApi()
+    fun refreshGeminiModels() = coordinator.refreshGeminiModels()
     fun selectGeminiModel(modelId: String) = coordinator.selectGeminiModel(modelId)
 
-    fun connectGrokApi(rawKey: String) = coordinator.connectGrokApi(rawKey)
-    fun reconnectGrokApi() = coordinator.reconnectGrokApi()
-    fun disconnectGrokApi() = coordinator.disconnectGrokApi()
+    fun connectGroqApi(rawKey: String) = coordinator.connectGroqApi(rawKey)
+    fun reconnectGroqApi() = coordinator.reconnectGroqApi()
+    fun disconnectGroqApi() = coordinator.disconnectGroqApi()
+    fun refreshGroqModels() = coordinator.refreshGroqModels()
+
+    fun connectOptionalAiApi(
+        rawKey: String,
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol,
+        manualModelId: String
+    ) = coordinator.connectOptionalAiApi(rawKey, preset, providerName, baseUrl, protocol, manualModelId)
+
+    fun reconnectOptionalAiApi(
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol,
+        manualModelId: String
+    ) = coordinator.reconnectOptionalAiApi(preset, providerName, baseUrl, protocol, manualModelId)
+
+    fun disconnectOptionalAiApi() = coordinator.disconnectOptionalAiApi()
+    fun refreshOptionalModels() = coordinator.refreshOptionalModels()
+    fun updateOptionalEnabled(enabled: Boolean) = coordinator.updateOptionalEnabled(enabled)
+    fun selectOptionalModel(modelId: String) = coordinator.selectOptionalModel(modelId)
+    fun updateOptionalConfigDraft(
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol
+    ) = coordinator.updateOptionalConfigDraft(preset, providerName, baseUrl, protocol)
+    fun testOptionalConnection() = coordinator.testOptionalConnection()
 
     fun connectCartesiaApi(rawKey: String) = coordinator.connectCartesiaApi(rawKey)
     fun reconnectCartesiaApi() = coordinator.reconnectCartesiaApi()
@@ -194,10 +228,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePrimaryAiProvider(provider: AiProviderType) = coordinator.updatePrimaryAiProvider(provider)
     fun updateFallbackAiProvider(provider: AiProviderType?) = coordinator.updateFallbackAiProvider(provider)
-    fun updateGrokEnabled(enabled: Boolean) = coordinator.updateGrokEnabled(enabled)
-    fun updateGrokModelId(modelId: String) = coordinator.updateGrokModelId(modelId)
+    fun updateGroqEnabled(enabled: Boolean) = coordinator.updateGroqEnabled(enabled)
+    fun updateGroqModelId(modelId: String) = coordinator.updateGroqModelId(modelId)
     fun testGeminiConnection() = coordinator.testGeminiConnection()
-    fun testGrokConnection() = coordinator.testGrokConnection()
+    fun testGroqConnection() = coordinator.testGroqConnection()
     fun updateSilentModeEnabled(enabled: Boolean) = coordinator.updateSilentModeEnabled(enabled)
     fun updateProactiveScreenAwareness(enabled: Boolean) = coordinator.updateProactiveScreenAwareness(enabled)
     fun updateAmbientListeningEnabled(enabled: Boolean) = coordinator.updateAmbientListeningEnabled(enabled)

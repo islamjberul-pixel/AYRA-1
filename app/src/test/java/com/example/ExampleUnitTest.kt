@@ -53,16 +53,20 @@ class ExampleUnitTest {
         assertEquals("AYRA AI", defaults.assistantName)
         assertTrue(defaults.greetingEnabled)
         assertEquals(AiProviderType.GEMINI, defaults.primaryAiProvider)
-        assertEquals(AiProviderType.GROK, defaults.fallbackAiProvider)
+        assertEquals(AiProviderType.GROQ, defaults.fallbackAiProvider)
         assertEquals("", defaults.geminiModelId)
-        assertEquals("", defaults.grokModelId)
+        assertEquals("", defaults.groqModelId)
+        assertEquals("", defaults.optionalModelId)
         assertEquals("", defaults.cartesiaTtsModelId)
         assertFalse(defaults.geminiConnectedMeta)
-        assertFalse(defaults.grokEnabled)
-        assertFalse(defaults.grokConnectedMeta)
+        assertFalse(defaults.groqEnabled)
+        assertFalse(defaults.groqConnectedMeta)
+        assertFalse(defaults.optionalEnabled)
+        assertFalse(defaults.optionalConnectedMeta)
         assertFalse(defaults.cartesiaConnectedMeta)
         assertTrue(defaults.geminiAvailableModels.isEmpty())
-        assertTrue(defaults.grokAvailableModels.isEmpty())
+        assertTrue(defaults.groqAvailableModels.isEmpty())
+        assertTrue(defaults.optionalAvailableModels.isEmpty())
         assertTrue(defaults.cartesiaAvailableTtsModels.isEmpty())
         assertEquals(LowEndModeOption.AUTO, defaults.lowEndModeOption)
         assertFalse(defaults.silentModeEnabled)
@@ -79,37 +83,73 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `dual AI provider ordering respects primary, fallback, and key availability`() {
-        val geminiPrimaryWithGrok = AyraSettings(
+    fun `three-slot AI provider ordering respects primary, fallback, and key availability`() {
+        val allConfigured = AyraSettings(
             primaryAiProvider = AiProviderType.GEMINI,
-            fallbackAiProvider = AiProviderType.GROK,
-            grokEnabled = true
+            fallbackAiProvider = AiProviderType.GROQ,
+            groqEnabled = true,
+            optionalEnabled = true
         )
         assertEquals(
             emptyList<AiProviderType>(),
-            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = false, hasGrokReady = false)
+            AIEngine.resolveProviderOrder(
+                allConfigured,
+                hasGeminiReady = false,
+                hasGroqReady = false,
+                hasOptionalReady = false
+            )
         )
         assertEquals(
-            listOf(AiProviderType.GEMINI, AiProviderType.GROK),
-            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = true, hasGrokReady = true)
+            listOf(AiProviderType.GEMINI, AiProviderType.GROQ, AiProviderType.OPTIONAL),
+            AIEngine.resolveProviderOrder(
+                allConfigured,
+                hasGeminiReady = true,
+                hasGroqReady = true,
+                hasOptionalReady = true
+            )
         )
         assertEquals(
-            listOf(AiProviderType.GEMINI),
-            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = true, hasGrokReady = false)
+            listOf(AiProviderType.GEMINI, AiProviderType.OPTIONAL),
+            AIEngine.resolveProviderOrder(
+                allConfigured,
+                hasGeminiReady = true,
+                hasGroqReady = false,
+                hasOptionalReady = true
+            )
         )
         assertEquals(
-            listOf(AiProviderType.GROK),
-            AIEngine.resolveProviderOrder(geminiPrimaryWithGrok, hasGeminiReady = false, hasGrokReady = true)
+            listOf(AiProviderType.GROQ),
+            AIEngine.resolveProviderOrder(
+                allConfigured,
+                hasGeminiReady = false,
+                hasGroqReady = true,
+                hasOptionalReady = false
+            )
+        )
+        assertEquals(
+            listOf(AiProviderType.OPTIONAL),
+            AIEngine.resolveProviderOrder(
+                allConfigured,
+                hasGeminiReady = false,
+                hasGroqReady = false,
+                hasOptionalReady = true
+            )
         )
 
-        val grokPrimary = AyraSettings(
-            primaryAiProvider = AiProviderType.GROK,
-            fallbackAiProvider = AiProviderType.GEMINI,
-            grokEnabled = true
+        val groqPrimary = AyraSettings(
+            primaryAiProvider = AiProviderType.GROQ,
+            fallbackAiProvider = AiProviderType.OPTIONAL,
+            groqEnabled = true,
+            optionalEnabled = true
         )
         assertEquals(
-            listOf(AiProviderType.GROK, AiProviderType.GEMINI),
-            AIEngine.resolveProviderOrder(grokPrimary, hasGeminiReady = true, hasGrokReady = true)
+            listOf(AiProviderType.GROQ, AiProviderType.OPTIONAL, AiProviderType.GEMINI),
+            AIEngine.resolveProviderOrder(
+                groqPrimary,
+                hasGeminiReady = true,
+                hasGroqReady = true,
+                hasOptionalReady = true
+            )
         )
     }
 
@@ -177,16 +217,16 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `personalized Bengali greeting matches required exact format and never switches to English`() {
+    fun `personalized Bengali greeting pronounces AYRA naturally and never switches to English`() {
         val unnamed = AyraSettings()
         assertEquals(
-            "হ্যালো, কেমন আছো? আমি তোমাকে কীভাবে সাহায্য করতে পারি বলো?",
+            "হ্যালো! আমি আয়রা। তোমাকে কীভাবে সাহায্য করতে পারি?",
             SettingsRepository.buildPersonalizedGreeting(unnamed)
         )
 
         val named = AyraSettings(userPreferredName = "শাহী")
         assertEquals(
-            "হ্যালো শাহী, কেমন আছো? আমি তোমাকে কীভাবে সাহায্য করতে পারি বলো?",
+            "হ্যালো শাহী! আমি আয়রা। তোমাকে কীভাবে সাহায্য করতে পারি?",
             SettingsRepository.buildPersonalizedGreeting(named)
         )
 

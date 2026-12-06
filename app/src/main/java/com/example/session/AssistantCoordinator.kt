@@ -28,6 +28,8 @@ import com.example.ai.IdentityResolution
 import com.example.ai.LiveInfoService
 import com.example.ai.LiveNewsResult
 import com.example.ai.LiveWeatherResult
+import com.example.ai.OptionalAiProtocol
+import com.example.ai.OptionalProviderPreset
 import com.example.ai.WebSearchResult
 import com.example.ai.WebSearchService
 import com.example.data.firebase.BackendStatus
@@ -179,8 +181,11 @@ class AssistantCoordinator(
     private val _geminiKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.GEMINI))
     val geminiKeyMasked: StateFlow<String> = _geminiKeyMasked.asStateFlow()
 
-    private val _grokKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.GROK))
-    val grokKeyMasked: StateFlow<String> = _grokKeyMasked.asStateFlow()
+    private val _groqKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.GROQ))
+    val groqKeyMasked: StateFlow<String> = _groqKeyMasked.asStateFlow()
+
+    private val _optionalKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.OPTIONAL_AI))
+    val optionalKeyMasked: StateFlow<String> = _optionalKeyMasked.asStateFlow()
 
     private val _cartesiaKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA))
     val cartesiaKeyMasked: StateFlow<String> = _cartesiaKeyMasked.asStateFlow()
@@ -247,6 +252,16 @@ class AssistantCoordinator(
             aiEngine.restorePersistedConnections(initialSettings)
             refreshMaskedKeyStates()
 
+            firebaseManager.onAutoSyncRequested = {
+                if (settings.value.cloudSyncEnabled) {
+                    syncAllFirebaseDataNow()
+                }
+            }
+            firebaseManager.onRemoteDataChanged = {
+                if (settings.value.cloudSyncEnabled) {
+                    pullRemoteFirebaseDataNow()
+                }
+            }
             firebaseManager.refreshLocalModeStatus(
                 cloudSyncEnabled = initialSettings.cloudSyncEnabled,
                 customDbUrl = initialSettings.realtimeDbUrl
@@ -621,7 +636,7 @@ class AssistantCoordinator(
     }
 
     fun previewFemaleVoice() {
-        val sample = "হ্যালো, আমি AYRA। বাংলায় তোমার ব্যক্তিগত ভয়েস অ্যাসিস্ট্যান্ট।"
+        val sample = "হ্যালো! আমি আয়রা। তোমাকে কীভাবে সাহায্য করতে পারি?"
         sessionState.startSession()
         speakWithSettings(sample, settings.value, allowRepeat = true)
     }
@@ -629,7 +644,7 @@ class AssistantCoordinator(
     fun previewSpecificCartesiaVoice(voiceId: String, isCustom: Boolean = true) {
         val cleanId = voiceId.trim()
         if (cleanId.isBlank()) return
-        val sample = "হ্যালো, এটি আমার বাংলা কণ্ঠের একটি নমুনা। আমি AYRA AI।"
+        val sample = "হ্যালো, এটি আমার বাংলা কণ্ঠের একটি নমুনা। আমি আয়রা।"
         sessionState.startSession()
         voiceEngine.speak(
             text = sample,
@@ -804,10 +819,39 @@ class AssistantCoordinator(
             val urlToUse = customUrl ?: settings.value.realtimeDbUrl
             val connected = firebaseManager.initializeAndConnect(urlToUse)
             if (connected) {
-                firebaseManager.syncDeviceInfo(actionEngine.readDeviceInfo())
-                memoryEngine.syncFromCloud()
+                syncAllFirebaseDataNow()
             }
         }
+    }
+
+    suspend fun syncAllFirebaseDataNow() {
+        firebaseManager.syncDeviceInfo(actionEngine.readDeviceInfo())
+        memoryEngine.syncFromCloud()
+        conversationRepo.syncWithCloud()
+        firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+        applyRemoteSettingsFromFirebase()
+    }
+
+    suspend fun pullRemoteFirebaseDataNow() {
+        memoryEngine.pullAndMergeFromCloud()
+        conversationRepo.pullAndMergeFromCloud()
+        applyRemoteSettingsFromFirebase()
+    }
+
+    private suspend fun applyRemoteSettingsFromFirebase() {
+        val map = firebaseManager.fetchRemoteSettingsMap()
+        if (map.isEmpty()) return
+        settingsRepo.applyRemoteSettingsPatch(
+            userPreferredName = map["userPreferredName"] as? String,
+            responseStyleName = map["responseStyle"] as? String,
+            autoSpeak = map["autoSpeakResponses"] as? Boolean,
+            primaryProviderName = map["primaryAiProvider"] as? String,
+            fallbackProviderName = map["fallbackAiProvider"] as? String,
+            geminiModelId = (map["geminiModelId"] ?: map["selectedModel"]) as? String,
+            groqModelId = (map["groqModelId"] ?: map["grokModelId"]) as? String,
+            optionalModelId = map["optionalModelId"] as? String,
+            optionalProviderName = map["optionalProviderName"] as? String
+        )
     }
 
     fun attachImageUri(uri: Uri) {
@@ -992,7 +1036,8 @@ class AssistantCoordinator(
                 val safeErr = SecretRedactor.sanitize(
                     e.localizedMessage ?: "অপ্রত্যাশিত ত্রুটি হয়েছে। আবার চেষ্টা করো।",
                     apiKeyStore.getKey(ApiProviderKey.GEMINI),
-                    apiKeyStore.getKey(ApiProviderKey.GROK),
+                    apiKeyStore.getKey(ApiProviderKey.GROQ),
+                    apiKeyStore.getKey(ApiProviderKey.OPTIONAL_AI),
                     apiKeyStore.getKey(ApiProviderKey.CARTESIA)
                 )
                 sessionState.setError(safeErr)
@@ -2124,7 +2169,8 @@ class AssistantCoordinator(
 
     private fun refreshMaskedKeyStates() {
         _geminiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GEMINI)
-        _grokKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GROK)
+        _groqKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GROQ)
+        _optionalKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPTIONAL_AI)
         _cartesiaKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA)
     }
 
@@ -2133,9 +2179,8 @@ class AssistantCoordinator(
             settingsRepo.setCloudSyncEnabled(true)
             val res = firebaseManager.testFirebaseConnection(settings.value.realtimeDbUrl)
             res.onSuccess { msg ->
-                firebaseManager.syncDeviceInfo(actionEngine.readDeviceInfo())
-                memoryEngine.syncFromCloud()
-                _toastBanner.value = msg
+                syncAllFirebaseDataNow()
+                _toastBanner.value = "$msg — সম্পূর্ণ সিঙ্ক সম্পন্ন"
             }.onFailure { err ->
                 _toastBanner.value = err.localizedMessage ?: "Firebase সংযোগ ব্যর্থ হয়েছে।"
             }
@@ -2190,6 +2235,27 @@ class AssistantCoordinator(
         }
     }
 
+    fun refreshGeminiModels() {
+        scope.launch {
+            val res = aiEngine.refreshGeminiModels(settings.value.geminiModelId)
+            res.onSuccess { list ->
+                val chosenId = aiDiagnostics.value.geminiDetectedModel.ifBlank {
+                    list.firstOrNull()?.id.orEmpty()
+                }
+                val chosenName = list.firstOrNull { it.id == chosenId }?.displayName ?: chosenId
+                settingsRepo.saveGeminiConnectionMetadata(
+                    selectedModelId = chosenId,
+                    displayName = chosenName,
+                    availableModels = list.map { it.id },
+                    connected = true
+                )
+                _toastBanner.value = "${list.size}টি Gemini মডেল রিফ্রেশ হয়েছে"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Gemini মডেল তালিকা আনা যায়নি।"
+            }
+        }
+    }
+
     fun selectGeminiModel(modelId: String) {
         scope.launch {
             val info = aiDiagnostics.value.detectedGeminiModels.firstOrNull { it.id == modelId }
@@ -2201,50 +2267,197 @@ class AssistantCoordinator(
         }
     }
 
-    fun connectGrokApi(rawKey: String) {
+    fun connectGroqApi(rawKey: String) {
         val trimmed = rawKey.trim()
         if (trimmed.length < 8) {
-            _toastBanner.value = "অনুগ্রহ করে সঠিক Grok API Key দিন।"
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Groq API Key দিন।"
             return
         }
         scope.launch {
-            val res = aiEngine.connectGrok(
+            val res = aiEngine.connectGroq(
                 apiKeyOverride = trimmed,
-                preferredModelId = settings.value.grokModelId
+                preferredModelId = settings.value.groqModelId
             )
             res.onSuccess { conn ->
-                apiKeyStore.saveKey(ApiProviderKey.GROK, trimmed)
+                apiKeyStore.saveKey(ApiProviderKey.GROQ, trimmed)
                 refreshMaskedKeyStates()
-                settingsRepo.saveGrokConnectionMetadata(
+                settingsRepo.saveGroqConnectionMetadata(
                     selectedModelId = conn.selectedModel,
                     availableModels = conn.availableModels,
                     connected = true
                 )
                 firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
-                _toastBanner.value = "Grok সংযুক্ত: ${conn.selectedModel}"
+                _toastBanner.value = "Groq সংযুক্ত: ${conn.selectedModel}"
             }.onFailure { err ->
-                _toastBanner.value = err.localizedMessage ?: "Grok API সংযোগ ব্যর্থ হয়েছে।"
+                _toastBanner.value = err.localizedMessage ?: "Groq API সংযোগ ব্যর্থ হয়েছে।"
             }
         }
     }
 
-    fun reconnectGrokApi() {
-        val existing = apiKeyStore.getKey(ApiProviderKey.GROK).orEmpty()
+    fun reconnectGroqApi() {
+        val existing = apiKeyStore.getKey(ApiProviderKey.GROQ).orEmpty()
         if (existing.isBlank()) {
-            _toastBanner.value = "সংরক্ষিত Grok API Key পাওয়া যায়নি।"
+            _toastBanner.value = "সংরক্ষিত Groq API Key পাওয়া যায়নি।"
             return
         }
-        connectGrokApi(existing)
+        connectGroqApi(existing)
     }
 
-    fun disconnectGrokApi() {
+    fun disconnectGroqApi() {
         scope.launch {
-            apiKeyStore.clearKey(ApiProviderKey.GROK)
+            apiKeyStore.clearKey(ApiProviderKey.GROQ)
             refreshMaskedKeyStates()
-            settingsRepo.clearGrokConnectionMetadata()
-            aiEngine.disconnectGrok()
+            settingsRepo.clearGroqConnectionMetadata()
+            aiEngine.disconnectGroq()
             firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
-            _toastBanner.value = "Grok API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+            _toastBanner.value = "Groq API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    fun refreshGroqModels() {
+        scope.launch {
+            val res = aiEngine.refreshGroqModels(settings.value.groqModelId)
+            res.onSuccess { infos ->
+                val ids = infos.map { it.id }
+                val chosen = aiDiagnostics.value.groqDetectedModel.ifBlank { ids.firstOrNull().orEmpty() }
+                settingsRepo.saveGroqConnectionMetadata(
+                    selectedModelId = chosen,
+                    availableModels = ids,
+                    connected = true
+                )
+                _toastBanner.value = "${ids.size}টি Groq মডেল রিফ্রেশ হয়েছে"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Groq মডেল তালিকা আনা যায়নি।"
+            }
+        }
+    }
+
+    fun connectOptionalAiApi(
+        rawKey: String,
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol,
+        manualModelId: String
+    ) {
+        val keyToUse = rawKey.trim().ifBlank { apiKeyStore.getKey(ApiProviderKey.OPTIONAL_AI).orEmpty() }
+        if (keyToUse.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Optional AI API Key দিন।"
+            return
+        }
+        scope.launch {
+            val res = aiEngine.connectOptionalAi(
+                apiKeyOverride = keyToUse,
+                preset = preset,
+                providerName = providerName,
+                baseUrl = baseUrl,
+                protocolOverride = protocol,
+                manualModelId = manualModelId,
+                preferredModelId = settings.value.optionalModelId
+            )
+            res.onSuccess { conn ->
+                apiKeyStore.saveKey(ApiProviderKey.OPTIONAL_AI, keyToUse)
+                refreshMaskedKeyStates()
+                settingsRepo.saveOptionalConnectionMetadata(
+                    preset = conn.preset,
+                    providerName = conn.providerName,
+                    baseUrl = conn.baseUrl,
+                    protocol = conn.protocol,
+                    selectedModelId = conn.selectedModel,
+                    availableModels = conn.availableModels.map { it.id },
+                    modelsApiSupported = conn.modelsApiSupported,
+                    connected = true
+                )
+                firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                _toastBanner.value = "${conn.providerName} সংযুক্ত: ${conn.selectedModel}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Optional AI সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun reconnectOptionalAiApi(
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol,
+        manualModelId: String
+    ) {
+        val existing = apiKeyStore.getKey(ApiProviderKey.OPTIONAL_AI).orEmpty()
+        if (existing.isBlank()) {
+            _toastBanner.value = "সংরক্ষিত Optional AI API Key পাওয়া যায়নি।"
+            return
+        }
+        connectOptionalAiApi(existing, preset, providerName, baseUrl, protocol, manualModelId)
+    }
+
+    fun disconnectOptionalAiApi() {
+        scope.launch {
+            apiKeyStore.clearKey(ApiProviderKey.OPTIONAL_AI)
+            refreshMaskedKeyStates()
+            settingsRepo.clearOptionalConnectionMetadata()
+            aiEngine.disconnectOptionalAi()
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Optional AI সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    fun refreshOptionalModels() {
+        scope.launch {
+            val cur = settings.value
+            val res = aiEngine.refreshOptionalModels(cur)
+            res.onSuccess { list ->
+                val chosen = aiDiagnostics.value.optionalDetectedModel.ifBlank {
+                    list.firstOrNull()?.id.orEmpty()
+                }
+                settingsRepo.saveOptionalConnectionMetadata(
+                    preset = cur.optionalProviderPreset,
+                    providerName = cur.effectiveOptionalProviderLabel(),
+                    baseUrl = cur.effectiveOptionalBaseUrl(),
+                    protocol = cur.optionalProtocol,
+                    selectedModelId = chosen,
+                    availableModels = list.map { it.id },
+                    modelsApiSupported = true,
+                    connected = cur.optionalConnectedMeta
+                )
+                _toastBanner.value = "${list.size}টি মডেল রিফ্রেশ হয়েছে"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "মডেল তালিকা রিফ্রেশ করা যায়নি।"
+            }
+        }
+    }
+
+    fun updateOptionalEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setOptionalEnabled(enabled)
+        }
+    }
+
+    fun selectOptionalModel(modelId: String) {
+        scope.launch {
+            val clean = modelId.trim()
+            settingsRepo.setOptionalModelId(clean)
+            aiEngine.selectOptionalModelDiagnostics(clean, settings.value.effectiveOptionalProviderLabel())
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Optional AI মডেল নির্ধারিত: $clean"
+        }
+    }
+
+    fun updateOptionalConfigDraft(
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol
+    ) {
+        scope.launch {
+            settingsRepo.updateOptionalConfigDraft(preset, providerName, baseUrl, protocol)
+        }
+    }
+
+    fun testOptionalConnection() {
+        scope.launch {
+            val res = aiEngine.testOptionalConnection(settings.value)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Optional AI পরীক্ষা ব্যর্থ" }
         }
     }
 
@@ -2361,23 +2574,24 @@ class AssistantCoordinator(
     fun updateFallbackAiProvider(provider: AiProviderType?) {
         scope.launch {
             settingsRepo.setFallbackAiProvider(provider)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
             _toastBanner.value = "ব্যাকআপ AI: ${provider?.label ?: "বন্ধ"}"
         }
     }
 
-    fun updateGrokEnabled(enabled: Boolean) {
+    fun updateGroqEnabled(enabled: Boolean) {
         scope.launch {
-            settingsRepo.setGrokEnabled(enabled)
+            settingsRepo.setGroqEnabled(enabled)
         }
     }
 
-    fun updateGrokModelId(modelId: String) {
+    fun updateGroqModelId(modelId: String) {
         scope.launch {
             val clean = modelId.trim()
-            settingsRepo.setGrokModelId(clean)
-            aiEngine.selectGrokModelDiagnostics(clean)
+            settingsRepo.setGroqModelId(clean)
+            aiEngine.selectGroqModelDiagnostics(clean)
             firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
-            _toastBanner.value = "Grok মডেল নির্ধারিত হয়েছে: $clean"
+            _toastBanner.value = "Groq মডেল নির্ধারিত হয়েছে: $clean"
         }
     }
 
@@ -2388,10 +2602,10 @@ class AssistantCoordinator(
         }
     }
 
-    fun testGrokConnection() {
+    fun testGroqConnection() {
         scope.launch {
-            val res = aiEngine.testGrokConnection(settings.value.grokModelId)
-            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Grok পরীক্ষা ব্যর্থ" }
+            val res = aiEngine.testGroqConnection(settings.value.groqModelId)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Groq পরীক্ষা ব্যর্থ" }
         }
     }
 

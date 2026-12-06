@@ -76,6 +76,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.action.CallControlCapabilities
 import com.example.ai.AiProviderDiagnostics
+import com.example.ai.OptionalAiProtocol
+import com.example.ai.OptionalProviderPreset
 import com.example.ai.ProviderHealthStatus
 import com.example.data.firebase.AuthConnectionState
 import com.example.data.firebase.BackendStatus
@@ -121,7 +123,8 @@ fun SettingsBackendScreen(
     screenCaptureStatusText: String,
     aiDiagnostics: AiProviderDiagnostics = AiProviderDiagnostics(),
     geminiKeyMasked: String = "",
-    grokKeyMasked: String = "",
+    groqKeyMasked: String = "",
+    optionalKeyMasked: String = "",
     cartesiaKeyMasked: String = "",
     ambientWakeState: AmbientWakeState = AmbientWakeState(),
     callCapabilities: CallControlCapabilities = CallControlCapabilities(
@@ -160,19 +163,47 @@ fun SettingsBackendScreen(
     onConnectGeminiApi: (String) -> Unit = {},
     onReconnectGeminiApi: () -> Unit = {},
     onDisconnectGeminiApi: () -> Unit = {},
+    onRefreshGeminiModels: () -> Unit = {},
     onSelectGeminiModel: (String) -> Unit = {},
-    onConnectGrokApi: (String) -> Unit = {},
-    onReconnectGrokApi: () -> Unit = {},
-    onDisconnectGrokApi: () -> Unit = {},
+    onConnectGroqApi: (String) -> Unit = {},
+    onReconnectGroqApi: () -> Unit = {},
+    onDisconnectGroqApi: () -> Unit = {},
+    onRefreshGroqModels: () -> Unit = {},
+    onConnectOptionalAiApi: (
+        String,
+        OptionalProviderPreset,
+        String,
+        String,
+        OptionalAiProtocol,
+        String
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onReconnectOptionalAiApi: (
+        OptionalProviderPreset,
+        String,
+        String,
+        OptionalAiProtocol,
+        String
+    ) -> Unit = { _, _, _, _, _ -> },
+    onDisconnectOptionalAiApi: () -> Unit = {},
+    onRefreshOptionalModels: () -> Unit = {},
+    onUpdateOptionalEnabled: (Boolean) -> Unit = {},
+    onSelectOptionalModel: (String) -> Unit = {},
+    onUpdateOptionalConfigDraft: (
+        OptionalProviderPreset,
+        String,
+        String,
+        OptionalAiProtocol
+    ) -> Unit = { _, _, _, _ -> },
+    onTestOptionalConnection: () -> Unit = {},
     onConnectCartesiaApi: (String) -> Unit = {},
     onReconnectCartesiaApi: () -> Unit = {},
     onDisconnectCartesiaApi: () -> Unit = {},
     onUpdatePrimaryAiProvider: (AiProviderType) -> Unit = {},
     onUpdateFallbackAiProvider: (AiProviderType?) -> Unit = {},
-    onUpdateGrokEnabled: (Boolean) -> Unit = {},
-    onUpdateGrokModelId: (String) -> Unit = {},
+    onUpdateGroqEnabled: (Boolean) -> Unit = {},
+    onUpdateGroqModelId: (String) -> Unit = {},
     onTestGeminiConnection: () -> Unit = {},
-    onTestGrokConnection: () -> Unit = {},
+    onTestGroqConnection: () -> Unit = {},
     onUpdateSilentMode: (Boolean) -> Unit = {},
     onUpdateProactiveScreenAwareness: (Boolean) -> Unit = {},
     onUpdateAmbientListening: (Boolean) -> Unit = {},
@@ -184,12 +215,29 @@ fun SettingsBackendScreen(
     modifier: Modifier = Modifier
 ) {
     var nameDraft by remember(settings.userPreferredName) { mutableStateOf(settings.userPreferredName) }
-    var cloneVoiceNameDraft by remember { mutableStateOf("আমার AYRA ভয়েস") }
+    var cloneVoiceNameDraft by remember { mutableStateOf("আমার আয়রা ভয়েস") }
     var privateVoiceIdDraft by remember(settings.customVoiceId) { mutableStateOf(settings.customVoiceId) }
     var geminiApiKeyInput by remember { mutableStateOf("") }
-    var grokApiKeyInput by remember { mutableStateOf("") }
+    var groqApiKeyInput by remember { mutableStateOf("") }
+    var optionalApiKeyInput by remember { mutableStateOf("") }
+    var optionalPresetDraft by remember(settings.optionalProviderPreset) {
+        mutableStateOf(settings.optionalProviderPreset)
+    }
+    var optionalProviderNameDraft by remember(settings.optionalProviderName, settings.optionalProviderPreset) {
+        mutableStateOf(settings.effectiveOptionalProviderLabel())
+    }
+    var optionalBaseUrlDraft by remember(settings.optionalBaseUrl, settings.optionalProviderPreset) {
+        mutableStateOf(settings.effectiveOptionalBaseUrl())
+    }
+    var optionalProtocolDraft by remember(settings.optionalProtocol) {
+        mutableStateOf(settings.optionalProtocol)
+    }
+    var optionalManualModelDraft by remember(settings.optionalModelId) {
+        mutableStateOf(settings.optionalModelId)
+    }
+    var optionalKeyVisible by remember { mutableStateOf(false) }
     var cartesiaApiKeyInput by remember { mutableStateOf("") }
-    var grokModelDraft by remember(settings.grokModelId) { mutableStateOf(settings.grokModelId) }
+    var groqModelDraft by remember(settings.groqModelId) { mutableStateOf(settings.groqModelId) }
     var consentChecked by remember { mutableStateOf(false) }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
@@ -246,11 +294,18 @@ fun SettingsBackendScreen(
                         is ProviderHealthStatus.Connected -> "সংযুক্ত"
                         is ProviderHealthStatus.Failed -> "ব্যর্থ"
                     }
-                    val grokSummary = when (val g = aiDiagnostics.grokHealth) {
+                    val groqSummary = when (aiDiagnostics.groqHealth) {
                         ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
                         ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
                         ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
                         is ProviderHealthStatus.Connected -> "সংযুক্ত"
+                        is ProviderHealthStatus.Failed -> "ব্যর্থ"
+                    }
+                    val optionalSummary = when (aiDiagnostics.optionalHealth) {
+                        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+                        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
+                        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
+                        is ProviderHealthStatus.Connected -> "সংযুক্ত (${settings.effectiveOptionalProviderLabel()})"
                         is ProviderHealthStatus.Failed -> "ব্যর্থ"
                     }
                     val cartesiaSummary = when (cartesiaStatus) {
@@ -261,7 +316,8 @@ fun SettingsBackendScreen(
                     }
                     val sanitizedErrors = listOfNotNull(
                         aiDiagnostics.geminiLastError?.let { "Gemini: $it" },
-                        aiDiagnostics.grokLastError?.let { "Grok: $it" },
+                        aiDiagnostics.groqLastError?.let { "Groq: $it" },
+                        aiDiagnostics.optionalLastError?.let { "Optional AI: $it" },
                         (cartesiaStatus as? CartesiaStatus.Error)?.message?.let { "Cartesia: $it" },
                         backendStatus.lastErrorMessage?.takeIf { backendStatus.cloudSyncEnabled }?.let { "Firebase: $it" }
                     ).joinToString(" | ")
@@ -284,10 +340,16 @@ fun SettingsBackendScreen(
                                 )
                             }
                             DashboardLine("Firebase", firebaseSummary)
-                            DashboardLine("Gemini", geminiSummary)
+                            DashboardLine("সর্বশেষ সিঙ্ক", formatDashboardTimestamp(backendStatus.lastSuccessfulSyncAt))
+                            DashboardLine("Dedicated Gemini", geminiSummary)
                             DashboardLine("Gemini মডেল", settings.effectiveGeminiModelLabel())
-                            DashboardLine("Grok", grokSummary)
-                            DashboardLine("Grok মডেল", settings.effectiveGrokModelLabel())
+                            DashboardLine("Dedicated Groq", groqSummary)
+                            DashboardLine("Groq মডেল", settings.effectiveGroqModelLabel())
+                            DashboardLine("Optional AI", optionalSummary)
+                            DashboardLine(
+                                "Optional মডেল",
+                                "${settings.effectiveOptionalModelLabel()} (${settings.optionalProtocol.label})"
+                            )
                             DashboardLine("Primary AI", settings.primaryAiProvider.label)
                             DashboardLine("Fallback AI", settings.fallbackAiProvider?.label ?: "বন্ধ")
                             DashboardLine("Cartesia", cartesiaSummary)
@@ -354,7 +416,9 @@ fun SettingsBackendScreen(
                 // 0C. API Connect Hub (User-supplied Keys via Android Keystore AES-GCM)
                 item {
                     val geminiConnected = aiDiagnostics.geminiHealth is ProviderHealthStatus.Connected
-                    val grokConnected = aiDiagnostics.grokHealth is ProviderHealthStatus.Connected
+                    val groqConnected = aiDiagnostics.groqHealth is ProviderHealthStatus.Connected
+                    val optionalConnected = aiDiagnostics.optionalHealth is ProviderHealthStatus.Connected
+                    val optionalChecking = aiDiagnostics.optionalHealth is ProviderHealthStatus.Checking
                     val cartesiaConnected = cartesiaStatus is CartesiaStatus.Connected
 
                     AyraGlassCard(
@@ -381,7 +445,7 @@ fun SettingsBackendScreen(
                             )
 
                             ApiKeyConnectBlock(
-                                title = "Google Gemini API",
+                                title = "Google Gemini API (Dedicated)",
                                 placeholder = "AIza... (Gemini API Key)",
                                 inputValue = geminiApiKeyInput,
                                 onInputChange = { geminiApiKeyInput = it },
@@ -415,36 +479,236 @@ fun SettingsBackendScreen(
                             HorizontalDivider(color = AyraGlassBorder)
 
                             ApiKeyConnectBlock(
-                                title = "xAI Grok API",
-                                placeholder = "xai-... (Grok API Key)",
-                                inputValue = grokApiKeyInput,
-                                onInputChange = { grokApiKeyInput = it },
-                                maskedSavedKey = grokKeyMasked,
-                                isConnected = grokConnected,
-                                isChecking = aiDiagnostics.grokHealth is ProviderHealthStatus.Checking,
-                                statusDetail = when (val st = aiDiagnostics.grokHealth) {
+                                title = "Groq Cloud API (Dedicated Official)",
+                                placeholder = "gsk_... (Groq API Key)",
+                                inputValue = groqApiKeyInput,
+                                onInputChange = { groqApiKeyInput = it },
+                                maskedSavedKey = groqKeyMasked,
+                                isConnected = groqConnected,
+                                isChecking = aiDiagnostics.groqHealth is ProviderHealthStatus.Checking,
+                                statusDetail = when (val st = aiDiagnostics.groqHealth) {
                                     is ProviderHealthStatus.Connected -> st.detail
                                     is ProviderHealthStatus.Failed -> st.error
                                     ProviderHealthStatus.Checking -> "মডেল যাচাই চলছে..."
                                     ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
-                                    ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+                                    ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয় (https://api.groq.com/openai/v1)"
                                 },
-                                isError = aiDiagnostics.grokHealth is ProviderHealthStatus.Failed,
-                                testTagPrefix = "grok_api",
+                                isError = aiDiagnostics.groqHealth is ProviderHealthStatus.Failed,
+                                testTagPrefix = "groq_api",
                                 onConnect = {
-                                    val key = grokApiKeyInput.trim()
+                                    val key = groqApiKeyInput.trim()
                                     if (key.isNotBlank()) {
-                                        onConnectGrokApi(key)
-                                        grokApiKeyInput = ""
+                                        onConnectGroqApi(key)
+                                        groqApiKeyInput = ""
                                     } else {
-                                        onReconnectGrokApi()
+                                        onReconnectGroqApi()
                                     }
                                 },
                                 onDisconnect = {
-                                    grokApiKeyInput = ""
-                                    onDisconnectGrokApi()
+                                    groqApiKeyInput = ""
+                                    onDisconnectGroqApi()
                                 }
                             )
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            // Universal Optional AI (3rd Independent Provider Slot)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Universal Optional AI (৩য় AI স্লট)",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                    if (optionalKeyMasked.isNotBlank()) {
+                                        Text(
+                                            text = "সংরক্ষিত: $optionalKeyMasked",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AyraCyanHighlight
+                                        )
+                                    }
+                                }
+
+                                val optionalStatusDetail = when (val st = aiDiagnostics.optionalHealth) {
+                                    is ProviderHealthStatus.Connected -> st.detail
+                                    is ProviderHealthStatus.Failed -> st.error
+                                    ProviderHealthStatus.Checking -> "মডেল ও এন্ডপয়েন্ট যাচাই চলছে..."
+                                    ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
+                                    ProviderHealthStatus.Unconfigured -> "ঐচ্ছিক — OpenAI, xAI Grok, OpenRouter, আরেকটি Gemini/Groq বা যেকোনো HTTPS Endpoint"
+                                }
+                                Text(
+                                    text = optionalStatusDetail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        aiDiagnostics.optionalHealth is ProviderHealthStatus.Failed -> AyraError
+                                        optionalConnected -> AyraSuccess
+                                        optionalChecking -> AyraCyanHighlight
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OptionalProviderPreset.entries.forEach { preset ->
+                                        FilterChip(
+                                            selected = optionalPresetDraft == preset,
+                                            onClick = {
+                                                optionalPresetDraft = preset
+                                                optionalProviderNameDraft = preset.label
+                                                optionalProtocolDraft = preset.defaultProtocol
+                                                if (!preset.requiresCustomUrl) {
+                                                    optionalBaseUrlDraft = preset.defaultBaseUrl
+                                                }
+                                                onUpdateOptionalConfigDraft(
+                                                    preset,
+                                                    preset.label,
+                                                    if (preset.requiresCustomUrl) optionalBaseUrlDraft else preset.defaultBaseUrl,
+                                                    preset.defaultProtocol
+                                                )
+                                            },
+                                            label = { Text(preset.label) },
+                                            modifier = Modifier.testTag("optional_preset_${preset.name.lowercase()}")
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = optionalProviderNameDraft,
+                                    onValueChange = { optionalProviderNameDraft = it },
+                                    label = { Text("Provider Name (যেমন: OpenAI / My Server)") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("optional_provider_name_input")
+                                )
+
+                                OutlinedTextField(
+                                    value = optionalBaseUrlDraft,
+                                    onValueChange = { optionalBaseUrlDraft = it },
+                                    label = { Text("HTTPS Base URL") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("optional_base_url_input")
+                                )
+
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OptionalAiProtocol.entries.forEach { proto ->
+                                        FilterChip(
+                                            selected = optionalProtocolDraft == proto,
+                                            onClick = { optionalProtocolDraft = proto },
+                                            label = { Text(proto.label) },
+                                            modifier = Modifier.testTag("optional_protocol_${proto.name.lowercase()}")
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = optionalApiKeyInput,
+                                    onValueChange = { optionalApiKeyInput = it },
+                                    label = { Text("Optional AI API Key") },
+                                    singleLine = true,
+                                    visualTransformation = if (optionalKeyVisible) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { optionalKeyVisible = !optionalKeyVisible }) {
+                                            Icon(
+                                                imageVector = if (optionalKeyVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                                contentDescription = if (optionalKeyVisible) "API Key লুকান" else "API Key দেখুন"
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("optional_api_input")
+                                )
+
+                                OutlinedTextField(
+                                    value = optionalManualModelDraft,
+                                    onValueChange = { optionalManualModelDraft = it },
+                                    label = { Text("Manual Model ID (যদি endpoint /models না দেয়)") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("optional_manual_model_input")
+                                )
+
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    val canConnectOptional = !optionalChecking &&
+                                        (optionalApiKeyInput.isNotBlank() || optionalKeyMasked.isNotBlank()) &&
+                                        optionalBaseUrlDraft.isNotBlank()
+                                    Button(
+                                        onClick = {
+                                            val key = optionalApiKeyInput.trim()
+                                            if (key.isNotBlank()) {
+                                                onConnectOptionalAiApi(
+                                                    key,
+                                                    optionalPresetDraft,
+                                                    optionalProviderNameDraft,
+                                                    optionalBaseUrlDraft,
+                                                    optionalProtocolDraft,
+                                                    optionalManualModelDraft
+                                                )
+                                                optionalApiKeyInput = ""
+                                            } else {
+                                                onReconnectOptionalAiApi(
+                                                    optionalPresetDraft,
+                                                    optionalProviderNameDraft,
+                                                    optionalBaseUrlDraft,
+                                                    optionalProtocolDraft,
+                                                    optionalManualModelDraft
+                                                )
+                                            }
+                                        },
+                                        enabled = canConnectOptional,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AyraSapphireBlue),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("optional_api_connect_button")
+                                    ) {
+                                        if (optionalChecking) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                        }
+                                        Text(
+                                            when {
+                                                optionalChecking -> "যাচাই হচ্ছে..."
+                                                optionalApiKeyInput.isNotBlank() -> "Connect"
+                                                optionalConnected -> "Reconnect"
+                                                else -> "Connect"
+                                            }
+                                        )
+                                    }
+
+                                    if (optionalKeyMasked.isNotBlank() || optionalConnected) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                optionalApiKeyInput = ""
+                                                onDisconnectOptionalAiApi()
+                                            },
+                                            enabled = !optionalChecking,
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.testTag("optional_api_disconnect_button")
+                                        ) {
+                                            Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Disconnect")
+                                        }
+                                    }
+                                }
+                            }
 
                             HorizontalDivider(color = AyraGlassBorder)
 
@@ -1178,7 +1442,7 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 7. Dual AI Providers (Gemini Primary + xAI Grok Optional Fallback)
+                // 7. 3-Slot Unified AI Engine (Dedicated Gemini + Dedicated Groq + Universal Optional AI)
                 item {
                     AyraGlassCard(
                         cornerRadius = 20.dp,
@@ -1193,7 +1457,7 @@ fun SettingsBackendScreen(
                                 Icon(Icons.Filled.SmartToy, contentDescription = null, tint = AyraCyanHighlight)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "AI প্রোভাইডার (Gemini + xAI Grok)",
+                                    text = "AI প্রোভাইডার (Gemini + Groq + Optional AI)",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
@@ -1236,10 +1500,22 @@ fun SettingsBackendScreen(
 
                             val geminiDetectedList = aiDiagnostics.detectedGeminiModels
                             val geminiFallbackIds = settings.geminiAvailableModels
-                            Text(
-                                text = "Google Gemini মডেল (স্বয়ংক্রিয়ভাবে সনাক্তকৃত)",
-                                style = MaterialTheme.typography.labelLarge
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Google Gemini মডেল",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                IconButton(
+                                    onClick = onRefreshGeminiModels,
+                                    modifier = Modifier.testTag("refresh_gemini_models_button")
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Gemini মডেল রিফ্রেশ করুন")
+                                }
+                            }
                             if (geminiDetectedList.isEmpty() && geminiFallbackIds.isEmpty()) {
                                 Text(
                                     text = "কোনো Gemini মডেল এখনো সনাক্ত হয়নি। উপরের API Connect কার্ড থেকে Gemini API Key দিয়ে Connect চাপুন।",
@@ -1312,31 +1588,48 @@ fun SettingsBackendScreen(
                             HorizontalDivider(color = AyraGlassBorder)
 
                             SettingToggleRow(
-                                title = "xAI Grok চালু রাখুন",
-                                subtitle = "API Connect-এ Grok API Key যুক্ত থাকলে প্রাথমিক বা স্বয়ংক্রিয় ব্যাকআপ হিসেবে কাজ করবে।",
-                                checked = settings.grokEnabled,
-                                onCheckedChange = onUpdateGrokEnabled,
+                                title = "Groq Cloud চালু রাখুন",
+                                subtitle = "API Connect-এ Groq API Key (gsk_...) যুক্ত থাকলে প্রাথমিক বা স্বয়ংক্রিয় ব্যাকআপ হিসেবে কাজ করবে।",
+                                checked = settings.groqEnabled,
+                                onCheckedChange = onUpdateGroqEnabled,
                                 testTag = "grok_enabled_switch"
                             )
 
-                            val grokDetected = aiDiagnostics.detectedGrokModels.ifEmpty { settings.grokAvailableModels }
-                            if (grokDetected.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Groq মডেল তালিকা",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                IconButton(
+                                    onClick = onRefreshGroqModels,
+                                    modifier = Modifier.testTag("refresh_groq_models_button")
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Groq মডেল রিফ্রেশ করুন")
+                                }
+                            }
+
+                            val groqDetected = aiDiagnostics.detectedGroqModels.ifEmpty { settings.groqAvailableModels }
+                            if (groqDetected.isNotEmpty()) {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    grokDetected.take(8).forEachIndexed { idx, modelId ->
+                                    groqDetected.take(8).forEachIndexed { idx, modelId ->
                                         FilterChip(
-                                            selected = settings.grokModelId == modelId,
+                                            selected = settings.groqModelId == modelId,
                                             onClick = {
-                                                grokModelDraft = modelId
-                                                onUpdateGrokModelId(modelId)
+                                                groqModelDraft = modelId
+                                                onUpdateGroqModelId(modelId)
                                             },
                                             label = { Text(modelId) },
-                                            modifier = Modifier.testTag("grok_model_chip_$idx")
+                                            modifier = Modifier.testTag("groq_model_chip_$idx")
                                         )
                                     }
                                 }
                             } else {
                                 Text(
-                                    text = "Grok Connect করলে উপলব্ধ মডেলগুলো এখানে স্বয়ংক্রিয়ভাবে দেখাবে।",
+                                    text = "Groq Connect করলে উপলব্ধ মডেলগুলো এখানে স্বয়ংক্রিয়ভাবে দেখাবে।",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1348,36 +1641,36 @@ fun SettingsBackendScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 OutlinedTextField(
-                                    value = grokModelDraft,
-                                    onValueChange = { grokModelDraft = it },
-                                    label = { Text("Grok Model ID (স্বয়ংক্রিয়/কাস্টম)") },
+                                    value = groqModelDraft,
+                                    onValueChange = { groqModelDraft = it },
+                                    label = { Text("Groq Model ID (স্বয়ংক্রিয়/কাস্টম)") },
                                     singleLine = true,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .testTag("grok_model_input")
+                                        .testTag("groq_model_input")
                                 )
                                 Button(
-                                    onClick = { onUpdateGrokModelId(grokModelDraft.trim()) },
-                                    enabled = grokModelDraft.isNotBlank(),
+                                    onClick = { onUpdateGroqModelId(groqModelDraft.trim()) },
+                                    enabled = groqModelDraft.isNotBlank(),
                                     colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
                                     shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.testTag("save_grok_model_button")
+                                    modifier = Modifier.testTag("save_groq_model_button")
                                 ) {
                                     Text("সেট")
                                 }
                             }
 
-                            val grokStatusMsg = when (val st = aiDiagnostics.grokHealth) {
-                                ProviderHealthStatus.Ready -> "Grok: কী সংরক্ষিত — পরীক্ষা করুন"
-                                ProviderHealthStatus.Checking -> "Grok: সংযোগ পরীক্ষা চলছে..."
-                                ProviderHealthStatus.Unconfigured -> "Grok: API Key সংযুক্ত নেই"
+                            val groqStatusMsg = when (val st = aiDiagnostics.groqHealth) {
+                                ProviderHealthStatus.Ready -> "Groq: কী সংরক্ষিত — পরীক্ষা করুন"
+                                ProviderHealthStatus.Checking -> "Groq: সংযোগ পরীক্ষা চলছে..."
+                                ProviderHealthStatus.Unconfigured -> "Groq: API Key সংযুক্ত নেই"
                                 is ProviderHealthStatus.Connected -> st.detail
-                                is ProviderHealthStatus.Failed -> "Grok ত্রুটি: ${st.error}"
+                                is ProviderHealthStatus.Failed -> "Groq ত্রুটি: ${st.error}"
                             }
                             Text(
-                                text = grokStatusMsg,
+                                text = groqStatusMsg,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = when (aiDiagnostics.grokHealth) {
+                                color = when (aiDiagnostics.groqHealth) {
                                     is ProviderHealthStatus.Connected -> AyraSuccess
                                     is ProviderHealthStatus.Failed -> AyraError
                                     ProviderHealthStatus.Unconfigured -> AyraWarning
@@ -1386,15 +1679,131 @@ fun SettingsBackendScreen(
                             )
 
                             OutlinedButton(
-                                onClick = onTestGrokConnection,
+                                onClick = onTestGroqConnection,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("test_grok_connection_button")
+                                    .testTag("test_groq_connection_button")
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Grok সংযোগ পরীক্ষা")
+                                Text("Groq সংযোগ পরীক্ষা")
+                            }
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            SettingToggleRow(
+                                title = "Optional AI (${settings.effectiveOptionalProviderLabel()}) চালু রাখুন",
+                                subtitle = "৩য় স্বাধীন AI স্লট — প্রাথমিক বা Failover হিসেবে ব্যবহার হবে।",
+                                checked = settings.optionalEnabled,
+                                onCheckedChange = onUpdateOptionalEnabled,
+                                testTag = "optional_enabled_switch"
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Optional AI মডেল (${if (settings.optionalModelsApiSupported) "Auto / Selectable" else "Manual Model ID"})",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                IconButton(
+                                    onClick = onRefreshOptionalModels,
+                                    modifier = Modifier.testTag("refresh_optional_models_button")
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Optional AI মডেল রিফ্রেশ করুন")
+                                }
+                            }
+
+                            val optDetected = aiDiagnostics.detectedOptionalModels
+                            val optFallbackIds = settings.optionalAvailableModels
+                            if (optDetected.isNotEmpty() || optFallbackIds.isNotEmpty()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (optDetected.isNotEmpty()) {
+                                        optDetected.take(8).forEachIndexed { idx, info ->
+                                            FilterChip(
+                                                selected = settings.optionalModelId == info.id,
+                                                onClick = {
+                                                    optionalManualModelDraft = info.id
+                                                    onSelectOptionalModel(info.id)
+                                                },
+                                                label = { Text(info.displayName) },
+                                                modifier = Modifier.testTag("optional_model_chip_$idx")
+                                            )
+                                        }
+                                    } else {
+                                        optFallbackIds.take(8).forEachIndexed { idx, modelId ->
+                                            FilterChip(
+                                                selected = settings.optionalModelId == modelId,
+                                                onClick = {
+                                                    optionalManualModelDraft = modelId
+                                                    onSelectOptionalModel(modelId)
+                                                },
+                                                label = { Text(modelId) },
+                                                modifier = Modifier.testTag("optional_model_chip_$idx")
+                                            )
+                                        }
+                                    }
+                                }
+                                val selOptInfo = optDetected.firstOrNull { it.id == settings.optionalModelId }
+                                if (selOptInfo != null) {
+                                    val optCaps = buildList {
+                                        if (selOptInfo.supportsTextGeneration) add("Text")
+                                        if (selOptInfo.supportsStreaming) add("Stream")
+                                        if (selOptInfo.supportsJsonMode) add("JSON")
+                                        if (selOptInfo.supportsVision) add("Vision")
+                                    }.joinToString(" • ")
+                                    Text(
+                                        text = "নির্বাচিত: ${selOptInfo.id} ($optCaps)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AyraCyanHighlight
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "উপরের Universal Optional AI সেকশন থেকে Connect করলে মডেল তালিকা দেখাবে বা Manual Model ID ব্যবহার করা যাবে।",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedTextField(
+                                    value = optionalManualModelDraft,
+                                    onValueChange = { optionalManualModelDraft = it },
+                                    label = { Text("Optional Model ID (কাস্টম/ম্যানুয়াল)") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("optional_model_override_input")
+                                )
+                                Button(
+                                    onClick = { onSelectOptionalModel(optionalManualModelDraft.trim()) },
+                                    enabled = optionalManualModelDraft.isNotBlank(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("save_optional_model_button")
+                                ) {
+                                    Text("সেট")
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = onTestOptionalConnection,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("test_optional_connection_button")
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Optional AI সংযোগ পরীক্ষা")
                             }
 
                             if (!aiDiagnostics.failoverNotice.isNullOrBlank()) {

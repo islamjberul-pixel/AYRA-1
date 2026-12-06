@@ -45,11 +45,58 @@ class MemoryEngine(
         memoryDao.clearAll()
     }
 
-    suspend fun syncFromCloud() {
-        val remoteMemories = firebaseManager.fetchRemoteMemories()
-        remoteMemories.forEach { remote ->
-            memoryDao.insertMemory(remote)
+    suspend fun syncPendingToCloud(): Int {
+        var synced = 0
+        for (mem in memoryDao.getUnsyncedMemories()) {
+            if (firebaseManager.syncMemory(mem)) {
+                memoryDao.markSynced(mem.id)
+                synced++
+            }
         }
+        for (note in noteDao.getUnsyncedNotes()) {
+            if (firebaseManager.syncNote(note)) {
+                noteDao.markSynced(note.id)
+                synced++
+            }
+        }
+        for (rem in reminderDao.getUnsyncedReminders()) {
+            if (firebaseManager.syncReminder(rem)) {
+                reminderDao.markSynced(rem.id)
+                synced++
+            }
+        }
+        return synced
+    }
+
+    suspend fun pullAndMergeFromCloud(): Int {
+        var merged = 0
+        for (remote in firebaseManager.fetchRemoteMemories()) {
+            val local = memoryDao.getMemoryById(remote.id)
+            if (local == null || (local.syncedToCloud && remote.updatedAt >= local.updatedAt)) {
+                memoryDao.insertMemory(remote)
+                merged++
+            }
+        }
+        for (remote in firebaseManager.fetchRemoteNotes()) {
+            val local = noteDao.getNoteById(remote.id)
+            if (local == null || (local.syncedToCloud && remote.updatedAt >= local.updatedAt)) {
+                noteDao.upsertNote(remote)
+                merged++
+            }
+        }
+        for (remote in firebaseManager.fetchRemoteReminders()) {
+            val local = reminderDao.getReminderById(remote.id)
+            if (local == null || local.syncedToCloud) {
+                reminderDao.upsertReminder(remote)
+                merged++
+            }
+        }
+        return merged
+    }
+
+    suspend fun syncFromCloud() {
+        syncPendingToCloud()
+        pullAndMergeFromCloud()
     }
 
     suspend fun upsertNote(title: String, content: String, existingId: String? = null): NoteEntity {

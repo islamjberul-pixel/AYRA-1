@@ -657,7 +657,7 @@ class VoiceEngine(
     }
 
     private fun sanitizeSpeechText(raw: String): String {
-        return raw
+        return normalizeBrandPronunciation(raw)
             .replace("```", " ")
             .replace("**", "")
             .replace("##", "")
@@ -824,6 +824,20 @@ class VoiceEngine(
             "khulo", "kholo", "khule", "dekhao", "pathao", "mone", "rakho", "bhalo", "valo",
             "hobe", "na", "eta", "ota", "kal", "ajke", "ekhon", "sokal", "rat", "ke", "jonno"
         )
+
+        private val AYRA_AI_SPOKEN_REGEX = Regex("\\bAYRA\\s+AI\\b", RegexOption.IGNORE_CASE)
+        private val AYRA_SPOKEN_REGEX = Regex("\\bAYRA\\b", RegexOption.IGNORE_CASE)
+        private val AYRA_BAD_BENGALI_REGEX = Regex(
+            "(এ\\s*[ওযয়][া]?\\s*ই\\s*আর\\s*এ|এ\\s*আই\\s*আ[ই]?রা|এ\\s*ওয়াই\\s*আইরা|এ\\s*ওয়াই\\s*আর\\s*এ)"
+        )
+
+        fun normalizeBrandPronunciation(text: String): String {
+            return text
+                .replace(AYRA_AI_SPOKEN_REGEX, "আয়রা")
+                .replace(AYRA_SPOKEN_REGEX, "আয়রা")
+                .replace(AYRA_BAD_BENGALI_REGEX, "আয়রা")
+                .replace("আয়রা", "আয়রা")
+        }
 
         fun detectLanguage(input: String): DetectedLanguage {
             if (BENGALI_SCRIPT_REGEX.containsMatchIn(input)) {

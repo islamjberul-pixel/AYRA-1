@@ -31,6 +31,37 @@ class ConversationRepository(
         }
     }
 
+    suspend fun syncPendingToCloud(): Int {
+        val pending = chatDao.getUnsyncedMessages()
+        var syncedCount = 0
+        for (msg in pending) {
+            if (firebaseManager.syncChatMessage(msg)) {
+                chatDao.markSynced(msg.id)
+                syncedCount++
+            }
+        }
+        return syncedCount
+    }
+
+    suspend fun pullAndMergeFromCloud(limit: Int = 60): Int {
+        val remoteMessages = firebaseManager.fetchRemoteChatHistory(limit)
+        var mergedCount = 0
+        for (remote in remoteMessages) {
+            val existing = chatDao.getMessageById(remote.id)
+            if (existing == null || existing.syncedToCloud) {
+                chatDao.insertMessage(remote)
+                mergedCount++
+            }
+        }
+        return mergedCount
+    }
+
+    suspend fun syncWithCloud(): Int {
+        val pushed = syncPendingToCloud()
+        val pulled = pullAndMergeFromCloud()
+        return pushed + pulled
+    }
+
     suspend fun clearConversation(): Boolean {
         chatDao.clearAll()
         return firebaseManager.clearCloudChatHistory()

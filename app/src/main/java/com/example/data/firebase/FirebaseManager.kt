@@ -14,16 +14,23 @@ import com.example.data.repository.AyraSettings
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -76,12 +83,34 @@ class FirebaseManager(private val context: Context) {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    var onAutoSyncRequested: (suspend () -> Unit)? = null
+    var onRemoteDataChanged: (suspend () -> Unit)? = null
+
     private var infoConnectedListener: ValueEventListener? = null
     private var infoConnectedRef: DatabaseReference? = null
 
+    private var authStateListener: FirebaseAuth.AuthStateListener? = null
+    private var attachedAuth: FirebaseAuth? = null
+
+    private var observedUserRoot: DatabaseReference? = null
+    private val observedChildren = mutableListOf<Pair<DatabaseReference, ChildEventListener>>()
+    private var autoSyncJob: Job? = null
+    private var remotePullJob: Job? = null
+
+    @Volatile
+    private var wasRtdbConnected: Boolean = false
+
+    @Volatile
+    private var lastAutoSyncTriggerMs: Long = 0L
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            refreshInternetState()
+            val online = refreshInternetState()
+            if (online && _status.value.cloudSyncEnabled) {
+                scheduleAutoSync(delayMs = 800L)
+            }
         }
 
         override fun onLost(network: Network) {
@@ -89,7 +118,11 @@ class FirebaseManager(private val context: Context) {
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            refreshInternetState()
+            val wasOnline = _status.value.isInternetAvailable
+            val nowOnline = refreshInternetState()
+            if (!wasOnline && nowOnline && _status.value.cloudSyncEnabled) {
+                scheduleAutoSync(delayMs = 800L)
+            }
         }
     }
 
@@ -111,7 +144,7 @@ class FirebaseManager(private val context: Context) {
                 isFirebaseAppInitialized = hasFirebase,
                 aiStatus = when {
                     !online -> AiServiceStatus.Offline
-                    !hasFirebase -> AiServiceStatus.Error("AI service not configured (missing Firebase config)")
+                    !hasFirebase -> AiServiceStatus.Error("Firebase configuration missing")
                     current.aiStatus is AiServiceStatus.Offline -> AiServiceStatus.Ready
                     else -> current.aiStatus
                 }
@@ -145,7 +178,7 @@ class FirebaseManager(private val context: Context) {
                 rtdbState = if (cloudSyncEnabled) {
                     current.rtdbState
                 } else {
-                    RtdbConnectionState.Disconnected("Cloud Sync Unavailable")
+                    RtdbConnectionState.Disconnected("Cloud Sync Disabled")
                 },
                 lastErrorMessage = if (cloudSyncEnabled) current.lastErrorMessage else null
             )
@@ -153,16 +186,19 @@ class FirebaseManager(private val context: Context) {
     }
 
     fun disableCloudSync() {
+        stopRealtimeObservers()
+        detachAuthListener()
         infoConnectedListener?.let { listener ->
             infoConnectedRef?.removeEventListener(listener)
         }
         infoConnectedListener = null
         infoConnectedRef = null
+        wasRtdbConnected = false
         _status.update { current ->
             current.copy(
                 cloudSyncEnabled = false,
                 authState = AuthConnectionState.Idle,
-                rtdbState = RtdbConnectionState.Disconnected("Cloud Sync Unavailable"),
+                rtdbState = RtdbConnectionState.Disconnected("Cloud Sync Disabled"),
                 lastErrorMessage = null
             )
         }
@@ -172,8 +208,11 @@ class FirebaseManager(private val context: Context) {
         val cm = connectivityManager ?: return false
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val hasTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        return hasTransport && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     fun reportAiResult(success: Boolean, errorMessage: String? = null) {
@@ -221,6 +260,46 @@ class FirebaseManager(private val context: Context) {
         }
     }
 
+    private fun getDatabase(app: FirebaseApp, dbUrl: String): FirebaseDatabase {
+        val db = FirebaseDatabase.getInstance(app, dbUrl)
+        ensurePersistenceEnabled(db)
+        return db
+    }
+
+    private fun attachAuthListener(auth: FirebaseAuth, dbUrl: String) {
+        if (attachedAuth === auth && authStateListener != null) return
+        detachAuthListener()
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            val currentUser = firebaseAuth.currentUser
+            if (currentUser != null) {
+                _status.update { st ->
+                    if (st.cloudSyncEnabled) {
+                        st.copy(authState = AuthConnectionState.Authenticated(currentUser.uid))
+                    } else st
+                }
+                val app = runCatching { FirebaseApp.getApps(context).firstOrNull() }.getOrNull()
+                if (app != null && dbUrl.isNotBlank() && _status.value.cloudSyncEnabled) {
+                    runCatching {
+                        val root = getDatabase(app, dbUrl).getReference("users/${currentUser.uid}")
+                        root.keepSynced(true)
+                        startRealtimeObservers(root)
+                    }
+                }
+            }
+        }
+        auth.addAuthStateListener(listener)
+        attachedAuth = auth
+        authStateListener = listener
+    }
+
+    private fun detachAuthListener() {
+        authStateListener?.let { listener ->
+            runCatching { attachedAuth?.removeAuthStateListener(listener) }
+        }
+        authStateListener = null
+        attachedAuth = null
+    }
+
     suspend fun initializeAndConnect(customDbUrl: String = ""): Boolean = withContext(Dispatchers.IO) {
         val online = refreshInternetState()
         val app = runCatching {
@@ -251,21 +330,43 @@ class FirebaseManager(private val context: Context) {
             )
         }
 
-        if (!online) {
+        if (dbUrl.isBlank()) {
             _status.update {
                 it.copy(
-                    authState = AuthConnectionState.Idle,
-                    rtdbState = RtdbConnectionState.Disconnected("Cloud Sync Unavailable (offline)"),
-                    lastErrorMessage = "Offline mode active."
+                    rtdbState = RtdbConnectionState.NotConfigured(
+                        "Realtime Database URL is not configured."
+                    )
                 )
             }
             return@withContext false
         }
 
-        // 1. Authenticate anonymously
+        val db = getDatabase(app, dbUrl)
+
+        if (!online) {
+            // Even when offline, keep local persistence active if Firebase already cached an authenticated uid.
+            val cachedUid = runCatching { FirebaseAuth.getInstance(app).currentUser?.uid }.getOrNull()
+            if (!cachedUid.isNullOrBlank()) {
+                runCatching {
+                    val root = db.getReference("users/$cachedUid")
+                    root.keepSynced(true)
+                }
+            }
+            _status.update {
+                it.copy(
+                    authState = cachedUid?.let { uid -> AuthConnectionState.Authenticated(uid) } ?: AuthConnectionState.Idle,
+                    rtdbState = RtdbConnectionState.Disconnected("Offline — লোকাল ক্যাশে সংরক্ষিত হচ্ছে"),
+                    lastErrorMessage = "অফলাইন মোড: ইন্টারনেট এলে অটো-সিঙ্ক হবে।"
+                )
+            }
+            return@withContext false
+        }
+
+        // 1. Authenticate with Firebase Auth
         _status.update { it.copy(authState = AuthConnectionState.Connecting) }
         val uid = try {
             val auth = FirebaseAuth.getInstance(app)
+            attachAuthListener(auth, dbUrl)
             val existingUser = auth.currentUser
             val user = existingUser ?: withTimeoutOrNull(12_000L) {
                 auth.signInAnonymously().await().user
@@ -273,8 +374,8 @@ class FirebaseManager(private val context: Context) {
             if (user == null) {
                 _status.update {
                     it.copy(
-                        authState = AuthConnectionState.Error("Anonymous sign-in timed out."),
-                        lastErrorMessage = "Anonymous sign-in timed out."
+                        authState = AuthConnectionState.Error("Firebase Auth sign-in timed out."),
+                        lastErrorMessage = "Firebase Auth sign-in timed out."
                     )
                 }
                 return@withContext false
@@ -297,7 +398,7 @@ class FirebaseManager(private val context: Context) {
         } catch (e: Exception) {
             val raw = e.message.orEmpty()
             if (isAuthConfigurationMissing(raw)) {
-                val msg = "Firebase Authentication is not enabled yet for project '$projectId'. Open Firebase Console > Authentication > Get Started, enable Anonymous Sign-In, then tap Connect & Sync."
+                val msg = "Firebase Authentication is not enabled yet for project '$projectId'. Open Firebase Console > Authentication > Sign-in method > Anonymous."
                 Log.w(TAG, "Firebase Auth configuration missing ($raw)")
                 _status.update {
                     it.copy(
@@ -320,37 +421,29 @@ class FirebaseManager(private val context: Context) {
             return@withContext false
         }
 
-        // 2. Verify Realtime Database connection & write device_info/profile
-        if (dbUrl.isBlank()) {
-            _status.update {
-                it.copy(
-                    rtdbState = RtdbConnectionState.NotConfigured(
-                        "Realtime Database URL is not configured. Create a Realtime Database in Firebase Console and set its URL in Settings."
-                    )
-                )
-            }
-            return@withContext false
-        }
-
+        // 2. Verify Realtime Database connection & keep users/$uid synced
         _status.update { it.copy(rtdbState = RtdbConnectionState.Connecting) }
         return@withContext try {
-            val db = FirebaseDatabase.getInstance(app, dbUrl)
             attachConnectionListener(db, dbUrl)
+            val userRoot = db.getReference("users/$uid")
+            userRoot.keepSynced(true)
+            startRealtimeObservers(userRoot)
 
-            val profileRef = db.getReference("users/$uid/profile")
+            val profileRef = userRoot.child("profile")
             val payload = mapOf(
                 "deviceModel" to "${Build.MANUFACTURER} ${Build.MODEL}",
                 "sdkInt" to Build.VERSION.SDK_INT,
                 "updatedAt" to System.currentTimeMillis()
             )
             val now = System.currentTimeMillis()
-            val writeOk = withTimeoutOrNull(10_000L) {
+            val writeOk = withTimeoutOrNull(12_000L) {
                 profileRef.updateChildren(payload).await()
                 profileRef.child("updatedAt").get().await()
                 true
             } ?: false
 
             if (writeOk) {
+                wasRtdbConnected = true
                 _status.update {
                     it.copy(
                         rtdbState = RtdbConnectionState.Connected(dbUrl),
@@ -395,6 +488,27 @@ class FirebaseManager(private val context: Context) {
         }
     }
 
+    private fun scheduleAutoSync(delayMs: Long = 500L) {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoSyncTriggerMs < 2_500L && autoSyncJob?.isActive == true) return
+        lastAutoSyncTriggerMs = now
+        autoSyncJob?.cancel()
+        autoSyncJob = syncScope.launch {
+            delay(delayMs)
+            runCatching { onAutoSyncRequested?.invoke() }
+                .onFailure { Log.w(TAG, "Auto-sync callback failed", it) }
+        }
+    }
+
+    private fun scheduleRemotePull(delayMs: Long = 700L) {
+        remotePullJob?.cancel()
+        remotePullJob = syncScope.launch {
+            delay(delayMs)
+            runCatching { onRemoteDataChanged?.invoke() }
+                .onFailure { Log.w(TAG, "Remote pull callback failed", it) }
+        }
+    }
+
     private fun attachConnectionListener(db: FirebaseDatabase, dbUrl: String) {
         infoConnectedListener?.let { oldListener ->
             infoConnectedRef?.removeEventListener(oldListener)
@@ -403,6 +517,8 @@ class FirebaseManager(private val context: Context) {
         val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val connected = snapshot.getValue(Boolean::class.java) ?: false
+                val reconnected = connected && !wasRtdbConnected
+                wasRtdbConnected = connected
                 _status.update { current ->
                     val nextRtdb = if (connected) {
                         RtdbConnectionState.Connected(dbUrl)
@@ -412,6 +528,9 @@ class FirebaseManager(private val context: Context) {
                         current.rtdbState
                     }
                     current.copy(rtdbState = nextRtdb)
+                }
+                if (reconnected && _status.value.cloudSyncEnabled) {
+                    scheduleAutoSync(delayMs = 500L)
                 }
             }
 
@@ -429,26 +548,80 @@ class FirebaseManager(private val context: Context) {
         infoConnectedListener = listener
     }
 
-    private fun getUserRootRef(): DatabaseReference? {
+    private fun startRealtimeObservers(userRoot: DatabaseReference) {
+        if (observedUserRoot?.toString() == userRoot.toString() && observedChildren.isNotEmpty()) {
+            return
+        }
+        stopRealtimeObservers()
+        observedUserRoot = userRoot
+        val watchedPaths = listOf("memories", "notes", "reminders", "chat_history")
+        for (path in watchedPaths) {
+            val childRef = userRoot.child(path)
+            val listener = object : ChildEventListener {
+                override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                    if (_status.value.rtdbState is RtdbConnectionState.Connected) {
+                        scheduleRemotePull()
+                    }
+                }
+
+                override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                    if (_status.value.rtdbState is RtdbConnectionState.Connected) {
+                        scheduleRemotePull()
+                    }
+                }
+
+                override fun onChildRemoved(snapshot: DataSnapshot) {}
+                override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) {}
+                override fun onCancelled(error: DatabaseError) {
+                    Log.w(TAG, "Realtime listener cancelled for $path: ${error.message}")
+                }
+            }
+            childRef.addChildEventListener(listener)
+            observedChildren += childRef to listener
+        }
+    }
+
+    private fun stopRealtimeObservers() {
+        observedChildren.forEach { (ref, listener) ->
+            runCatching { ref.removeEventListener(listener) }
+        }
+        observedChildren.clear()
+        observedUserRoot = null
+    }
+
+    private fun getUserRootRef(requireOnlineConnected: Boolean = true): DatabaseReference? {
         val st = _status.value
-        val uid = (st.authState as? AuthConnectionState.Authenticated)?.uid ?: return null
-        if (st.rtdbState !is RtdbConnectionState.Connected) return null
-        val app = FirebaseApp.getApps(context).firstOrNull() ?: return null
-        val dbUrl = st.configuredDatabaseUrl.takeIf { it.isNotBlank() } ?: return null
-        return FirebaseDatabase.getInstance(app, dbUrl).getReference("users/$uid")
+        val app = runCatching { FirebaseApp.getApps(context).firstOrNull() }.getOrNull() ?: return null
+        val uid = (st.authState as? AuthConnectionState.Authenticated)?.uid
+            ?: runCatching { FirebaseAuth.getInstance(app).currentUser?.uid }.getOrNull()
+            ?: return null
+        if (requireOnlineConnected && st.rtdbState !is RtdbConnectionState.Connected) return null
+        val dbUrl = st.configuredDatabaseUrl.takeIf { it.isNotBlank() }
+            ?: resolveDatabaseUrl("")
+        if (dbUrl.isBlank()) return null
+        return getDatabase(app, dbUrl).getReference("users/$uid")
     }
 
     suspend fun syncChatMessage(message: ChatMessageEntity): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = false) ?: return@withContext false
+        if (!_status.value.cloudSyncEnabled) return@withContext false
+        val safeRole = message.role.ifBlank { "user" }
+        val safeText = message.text.take(15_900).ifBlank { " " }
+        val map = mapOf(
+            "id" to message.id,
+            "role" to safeRole,
+            "text" to safeText,
+            "languageTag" to message.languageTag,
+            "actionSummary" to message.actionSummary,
+            "timestamp" to message.timestamp
+        )
+        val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
+        if (!isOnlineConnected) {
+            // Queue inside RTDB local persistence; return false so Room keeps syncedToCloud = false until server confirms.
+            runCatching { root.child("chat_history").child(message.id).setValue(map) }
+            return@withContext false
+        }
         return@withContext runCatching {
-            val map = mapOf(
-                "id" to message.id,
-                "role" to message.role,
-                "text" to message.text,
-                "languageTag" to message.languageTag,
-                "actionSummary" to message.actionSummary,
-                "timestamp" to message.timestamp
-            )
             withTimeoutOrNull(8_000L) {
                 root.child("chat_history").child(message.id).setValue(map).await()
                 _status.update { it.copy(lastSuccessfulSyncAt = System.currentTimeMillis()) }
@@ -461,7 +634,7 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun clearCloudChatHistory(): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
         return@withContext runCatching {
             withTimeoutOrNull(8_000L) {
                 root.child("chat_history").removeValue().await()
@@ -472,15 +645,22 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun syncMemory(memory: MemoryEntity): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = false) ?: return@withContext false
+        if (!_status.value.cloudSyncEnabled) return@withContext false
+        val safeContent = memory.content.take(1_950).ifBlank { return@withContext false }
+        val map = mapOf(
+            "id" to memory.id,
+            "content" to safeContent,
+            "category" to memory.category.ifBlank { "general" },
+            "createdAt" to memory.createdAt,
+            "updatedAt" to memory.updatedAt
+        )
+        val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
+        if (!isOnlineConnected) {
+            runCatching { root.child("memories").child(memory.id).setValue(map) }
+            return@withContext false
+        }
         return@withContext runCatching {
-            val map = mapOf(
-                "id" to memory.id,
-                "content" to memory.content,
-                "category" to memory.category,
-                "createdAt" to memory.createdAt,
-                "updatedAt" to memory.updatedAt
-            )
             withTimeoutOrNull(8_000L) {
                 root.child("memories").child(memory.id).setValue(map).await()
                 _status.update { it.copy(lastSuccessfulSyncAt = System.currentTimeMillis()) }
@@ -490,7 +670,7 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun deleteCloudMemory(id: String): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
         return@withContext runCatching {
             withTimeoutOrNull(8_000L) {
                 root.child("memories").child(id).removeValue().await()
@@ -500,15 +680,21 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun syncNote(note: NoteEntity): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = false) ?: return@withContext false
+        if (!_status.value.cloudSyncEnabled) return@withContext false
+        val map = mapOf(
+            "id" to note.id,
+            "title" to note.title.ifBlank { "Untitled Note" },
+            "content" to note.content,
+            "createdAt" to note.createdAt,
+            "updatedAt" to note.updatedAt
+        )
+        val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
+        if (!isOnlineConnected) {
+            runCatching { root.child("notes").child(note.id).setValue(map) }
+            return@withContext false
+        }
         return@withContext runCatching {
-            val map = mapOf(
-                "id" to note.id,
-                "title" to note.title,
-                "content" to note.content,
-                "createdAt" to note.createdAt,
-                "updatedAt" to note.updatedAt
-            )
             withTimeoutOrNull(8_000L) {
                 root.child("notes").child(note.id).setValue(map).await()
                 _status.update { it.copy(lastSuccessfulSyncAt = System.currentTimeMillis()) }
@@ -518,7 +704,7 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun deleteCloudNote(id: String): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
         return@withContext runCatching {
             withTimeoutOrNull(8_000L) {
                 root.child("notes").child(id).removeValue().await()
@@ -528,17 +714,24 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun syncReminder(reminder: ReminderEntity): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = false) ?: return@withContext false
+        if (!_status.value.cloudSyncEnabled) return@withContext false
+        val map = mapOf(
+            "id" to reminder.id,
+            "requestCode" to reminder.requestCode,
+            "title" to reminder.title.ifBlank { "রিমাইন্ডার" },
+            "notes" to reminder.notes,
+            "triggerAtMillis" to reminder.triggerAtMillis,
+            "isCompleted" to reminder.isCompleted,
+            "isCancelled" to reminder.isCancelled,
+            "createdAt" to reminder.createdAt
+        )
+        val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
+        if (!isOnlineConnected) {
+            runCatching { root.child("reminders").child(reminder.id).setValue(map) }
+            return@withContext false
+        }
         return@withContext runCatching {
-            val map = mapOf(
-                "id" to reminder.id,
-                "title" to reminder.title,
-                "notes" to reminder.notes,
-                "triggerAtMillis" to reminder.triggerAtMillis,
-                "isCompleted" to reminder.isCompleted,
-                "isCancelled" to reminder.isCancelled,
-                "createdAt" to reminder.createdAt
-            )
             withTimeoutOrNull(8_000L) {
                 root.child("reminders").child(reminder.id).setValue(map).await()
                 _status.update { it.copy(lastSuccessfulSyncAt = System.currentTimeMillis()) }
@@ -548,7 +741,7 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun deleteCloudReminder(id: String): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
         return@withContext runCatching {
             withTimeoutOrNull(8_000L) {
                 root.child("reminders").child(id).removeValue().await()
@@ -558,12 +751,17 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun syncSettings(settings: AyraSettings): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
         return@withContext runCatching {
+            // Never upload any API key or secret into Firebase RTDB.
             val map = mapOf(
                 "selectedModel" to settings.geminiModelId,
-                "grokModelId" to settings.grokModelId,
+                "geminiModelId" to settings.geminiModelId,
+                "groqModelId" to settings.groqModelId,
+                "optionalModelId" to settings.optionalModelId,
+                "optionalProviderName" to settings.optionalProviderName,
                 "primaryAiProvider" to settings.primaryAiProvider.name,
+                "fallbackAiProvider" to (settings.fallbackAiProvider?.name ?: "NONE"),
                 "responseStyle" to settings.responseStyle.name,
                 "languagePreference" to settings.languagePreference.code,
                 "autoSpeakResponses" to settings.autoSpeakResponses,
@@ -579,7 +777,7 @@ class FirebaseManager(private val context: Context) {
     }
 
     suspend fun syncDeviceInfo(infoMap: Map<String, Any>): Boolean = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext false
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
         return@withContext runCatching {
             withTimeoutOrNull(8_000L) {
                 root.child("device_info").setValue(infoMap).await()
@@ -588,8 +786,39 @@ class FirebaseManager(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    suspend fun fetchRemoteChatHistory(limit: Int = 60): List<ChatMessageEntity> = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyList()
+        return@withContext runCatching {
+            val snap = withTimeoutOrNull(8_000L) {
+                root.child("chat_history")
+                    .orderByChild("timestamp")
+                    .limitToLast(limit)
+                    .get()
+                    .await()
+            } ?: return@withContext emptyList()
+            snap.children.mapNotNull { child ->
+                val id = child.child("id").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
+                val role = child.child("role").getValue(String::class.java) ?: return@mapNotNull null
+                val text = child.child("text").getValue(String::class.java) ?: return@mapNotNull null
+                val languageTag = child.child("languageTag").getValue(String::class.java) ?: "bn"
+                val actionSummary = child.child("actionSummary").getValue(String::class.java)
+                val timestamp = child.child("timestamp").readLong() ?: System.currentTimeMillis()
+                ChatMessageEntity(
+                    id = id,
+                    role = role,
+                    text = text,
+                    languageTag = languageTag,
+                    actionSummary = actionSummary,
+                    isError = false,
+                    timestamp = timestamp,
+                    syncedToCloud = true
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun fetchRemoteMemories(): List<MemoryEntity> = withContext(Dispatchers.IO) {
-        val root = getUserRootRef() ?: return@withContext emptyList()
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyList()
         return@withContext runCatching {
             val snap = withTimeoutOrNull(8_000L) {
                 root.child("memories").get().await()
@@ -598,8 +827,8 @@ class FirebaseManager(private val context: Context) {
                 val id = child.child("id").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
                 val content = child.child("content").getValue(String::class.java) ?: return@mapNotNull null
                 val category = child.child("category").getValue(String::class.java) ?: "general"
-                val createdAt = child.child("createdAt").getValue(Long::class.java) ?: System.currentTimeMillis()
-                val updatedAt = child.child("updatedAt").getValue(Long::class.java) ?: createdAt
+                val createdAt = child.child("createdAt").readLong() ?: System.currentTimeMillis()
+                val updatedAt = child.child("updatedAt").readLong() ?: createdAt
                 MemoryEntity(
                     id = id,
                     content = content,
@@ -612,13 +841,98 @@ class FirebaseManager(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    suspend fun fetchRemoteNotes(): List<NoteEntity> = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyList()
+        return@withContext runCatching {
+            val snap = withTimeoutOrNull(8_000L) {
+                root.child("notes").get().await()
+            } ?: return@withContext emptyList()
+            snap.children.mapNotNull { child ->
+                val id = child.child("id").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
+                val title = child.child("title").getValue(String::class.java) ?: return@mapNotNull null
+                val content = child.child("content").getValue(String::class.java) ?: ""
+                val createdAt = child.child("createdAt").readLong() ?: System.currentTimeMillis()
+                val updatedAt = child.child("updatedAt").readLong() ?: createdAt
+                NoteEntity(
+                    id = id,
+                    title = title,
+                    content = content,
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                    syncedToCloud = true
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchRemoteReminders(): List<ReminderEntity> = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyList()
+        return@withContext runCatching {
+            val snap = withTimeoutOrNull(8_000L) {
+                root.child("reminders").get().await()
+            } ?: return@withContext emptyList()
+            snap.children.mapNotNull { child ->
+                val id = child.child("id").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
+                val title = child.child("title").getValue(String::class.java) ?: return@mapNotNull null
+                val notes = child.child("notes").getValue(String::class.java) ?: ""
+                val triggerAtMillis = child.child("triggerAtMillis").readLong() ?: return@mapNotNull null
+                val isCompleted = child.child("isCompleted").getValue(Boolean::class.java) ?: false
+                val isCancelled = child.child("isCancelled").getValue(Boolean::class.java) ?: false
+                val createdAt = child.child("createdAt").readLong() ?: System.currentTimeMillis()
+                val requestCode = child.child("requestCode").readLong()?.toInt()
+                    ?: (id.hashCode() and 0x7FFFFFFF)
+                ReminderEntity(
+                    id = id,
+                    requestCode = requestCode,
+                    title = title,
+                    notes = notes,
+                    triggerAtMillis = triggerAtMillis,
+                    isCompleted = isCompleted,
+                    isCancelled = isCancelled,
+                    createdAt = createdAt,
+                    syncedToCloud = true
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchRemoteSettingsMap(): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyMap()
+        return@withContext runCatching {
+            val snap = withTimeoutOrNull(8_000L) {
+                root.child("settings").get().await()
+            } ?: return@withContext emptyMap()
+            val out = mutableMapOf<String, Any?>()
+            snap.children.forEach { child ->
+                val k = child.key ?: return@forEach
+                out[k] = child.value
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun DataSnapshot.readLong(): Long? {
+        return when (val v = value) {
+            is Long -> v
+            is Int -> v.toLong()
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull()
+            else -> null
+        }
+    }
+
     fun release() {
+        stopRealtimeObservers()
+        detachAuthListener()
         infoConnectedListener?.let { listener ->
             infoConnectedRef?.removeEventListener(listener)
         }
+        infoConnectedListener = null
+        infoConnectedRef = null
         runCatching {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         }
+        syncScope.cancel()
     }
 
     internal fun isAuthConfigurationMissing(rawMessage: String): Boolean {
@@ -636,5 +950,18 @@ class FirebaseManager(private val context: Context) {
             e.localizedMessage ?: "Firebase Auth requires configuration ($code)."
         }
         return AuthConnectionState.ConfigurationRequired(msg)
+    }
+
+    companion object {
+        @Volatile
+        private var persistenceConfigured = false
+
+        @Synchronized
+        internal fun ensurePersistenceEnabled(db: FirebaseDatabase) {
+            if (!persistenceConfigured) {
+                runCatching { db.setPersistenceEnabled(true) }
+                persistenceConfigured = true
+            }
+        }
     }
 }

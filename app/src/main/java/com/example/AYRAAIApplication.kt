@@ -7,7 +7,8 @@ import android.os.Build
 import com.example.action.ActionEngine
 import com.example.ai.AIEngine
 import com.example.ai.GeminiClient
-import com.example.ai.GrokClient
+import com.example.ai.GroqClient
+import com.example.ai.UniversalOptionalAiClient
 import com.example.ai.WebSearchService
 import com.example.data.firebase.FirebaseManager
 import com.example.data.local.LocalDatabase
@@ -45,9 +46,16 @@ class AYRAAIApplication : Application() {
         )
     }
     val actionEngine: ActionEngine by lazy { ActionEngine(this) }
-    val geminiClient: GeminiClient by lazy { GeminiClient(apiKeyStore) }
-    val grokClient: GrokClient by lazy { GrokClient(apiKeyStore) }
-    val aiEngine: AIEngine by lazy { AIEngine(geminiClient = geminiClient, grokClient = grokClient) }
+    val geminiClient: GeminiClient by lazy { GeminiClient(apiKeyStore, this) }
+    val groqClient: GroqClient by lazy { GroqClient(apiKeyStore, this) }
+    val optionalAiClient: UniversalOptionalAiClient by lazy { UniversalOptionalAiClient(apiKeyStore, this) }
+    val aiEngine: AIEngine by lazy {
+        AIEngine(
+            geminiClient = geminiClient,
+            groqClient = groqClient,
+            optionalClient = optionalAiClient
+        )
+    }
     val onDeviceOcrEngine: com.example.screen.OnDeviceOcrEngine by lazy {
         com.example.screen.OnDeviceOcrEngine()
     }

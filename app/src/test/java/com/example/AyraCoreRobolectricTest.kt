@@ -23,7 +23,7 @@ import com.example.action.DisambiguationActionKind
 import com.example.action.IncomingCallActionResult
 import com.example.action.PendingSensitiveAction
 import com.example.ai.AyraIntentType
-import com.example.ai.GrokClient
+import com.example.ai.GroqClient
 import com.example.ai.LiveInfoService
 import com.example.ai.WebSearchResult
 import com.example.ai.WebSearchService
@@ -492,24 +492,25 @@ class AyraCoreRobolectricTest {
     }
 
     @Test
-    fun `grok client parses models, SSE deltas, and selects best model without inventing API keys`() {
+    fun `groq client parses models, filters audio models, extracts SSE deltas, and selects best model without inventing API keys`() {
         val modelsJson = """
             {
               "data": [
-                {"id": "grok-3"},
-                {"id": "grok-3-mini"},
-                {"id": "grok-3-fast"}
+                {"id": "llama-3.3-70b-versatile", "active": true, "owned_by": "Meta", "context_window": 131072},
+                {"id": "llama-3.1-8b-instant", "active": true, "owned_by": "Meta", "context_window": 131072},
+                {"id": "whisper-large-v3", "active": true, "owned_by": "OpenAI", "context_window": 0},
+                {"id": "playai-tts", "active": true, "owned_by": "PlayAI", "context_window": 8192}
               ]
             }
         """.trimIndent()
-        val parsed = GrokClient.parseModelIdsJson(modelsJson)
-        assertEquals(listOf("grok-3", "grok-3-mini", "grok-3-fast"), parsed)
-        assertEquals("grok-3-fast", GrokClient.selectBestGrokModel(parsed, "grok-3-fast"))
-        assertEquals("grok-3-mini", GrokClient.selectBestGrokModel(parsed, "unknown-model"))
+        val parsed = GroqClient.parseModelIdsJson(modelsJson)
+        assertEquals(listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant"), parsed)
+        assertEquals("llama-3.1-8b-instant", GroqClient.selectBestGroqModel(parsed, "llama-3.1-8b-instant"))
+        assertEquals("llama-3.3-70b-versatile", GroqClient.selectBestGroqModel(parsed, "unknown-model"))
 
         val deltaLine = """data: {"choices":[{"delta":{"content":"হ্যালো "}}]}"""
-        assertEquals("হ্যালো ", GrokClient.extractSseDeltaText(deltaLine))
-        assertEquals(null, GrokClient.extractSseDeltaText("data: [DONE]"))
+        assertEquals("হ্যালো ", GroqClient.extractSseDeltaText(deltaLine))
+        assertEquals(null, GroqClient.extractSseDeltaText("data: [DONE]"))
     }
 
     @Test
@@ -578,8 +579,8 @@ class AyraCoreRobolectricTest {
         assertTrue(res1 is SelfSettingOutcome.Applied)
         assertTrue(repo.settingsFlow.first().heyAyraWakeWordEnabled)
 
-        val res2 = controller.handleVoiceOrTextCommand("Grok কে primary AI বানাও", repo.settingsFlow.first())
+        val res2 = controller.handleVoiceOrTextCommand("Groq কে primary AI বানাও", repo.settingsFlow.first())
         assertTrue(res2 is SelfSettingOutcome.Applied)
-        assertEquals(AiProviderType.GROK, repo.settingsFlow.first().primaryAiProvider)
+        assertEquals(AiProviderType.GROQ, repo.settingsFlow.first().primaryAiProvider)
     }
 }

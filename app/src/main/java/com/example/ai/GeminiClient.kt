@@ -1,8 +1,10 @@
 package com.example.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
+import com.example.network.NetworkResilience
 import com.example.security.ApiKeyStore
 import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
@@ -11,15 +13,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.TimeUnit
 
 private const val TAG = "GeminiClient"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -49,16 +48,17 @@ data class GeminiChatMessage(
 )
 
 class GeminiClient(
-    private val apiKeyStore: ApiKeyStore? = null
+    private val apiKeyStore: ApiKeyStore? = null,
+    private val context: Context? = null
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(3, 2, TimeUnit.MINUTES))
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val client = NetworkResilience.buildResilientOkHttpClient(
+        connectTimeoutSec = 15L,
+        readTimeoutSec = 40L,
+        writeTimeoutSec = 20L
+    )
 
-    fun configuredApiKey(): String = apiKeyStore?.getKey(ApiProviderKey.GEMINI).orEmpty().trim()
+    fun configuredApiKey(): String =
+        NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.GEMINI))
 
     fun isConfigured(): Boolean = configuredApiKey().isNotBlank()
 
@@ -70,11 +70,16 @@ class GeminiClient(
         apiKeyOverride: String? = null,
         preferredModelId: String = ""
     ): Result<GeminiConnectionResult> = withContext(Dispatchers.IO) {
-        val apiKey = (apiKeyOverride ?: configuredApiKey()).trim()
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
         if (apiKey.length < 10) {
             return@withContext Result.failure(
                 IllegalArgumentException("সঠিক Gemini API Key প্রদান করুন।")
             )
+        }
+
+        val netDiag = NetworkResilience.inspectConnectivity(context)
+        if (!netDiag.canAttemptNetwork) {
+            return@withContext Result.failure(IllegalStateException(netDiag.summaryBn))
         }
 
         val startMs = System.currentTimeMillis()
@@ -106,7 +111,6 @@ class GeminiClient(
                 } else {
                     lastProbeError = probe.exceptionOrNull()
                     val msg = lastProbeError?.message.orEmpty()
-                    // Auth errors apply to the whole key; stop probing immediately
                     if ("API Key সঠিক নয়" in msg || "অনুমতি নেই" in msg) {
                         return@withContext Result.failure(lastProbeError!!)
                     }
@@ -119,15 +123,20 @@ class GeminiClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            val msg = SecretRedactor.sanitize(e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি", apiKey)
-            Log.w(TAG, "Gemini connectAndDetect failed: $msg")
-            Result.failure(IllegalStateException("Gemini সার্ভারে সংযোগ করা যায়নি: $msg"))
+            val diagnosed = NetworkResilience.classifyNetworkException(
+                context = context,
+                e = e,
+                hostLabel = "generativelanguage.googleapis.com"
+            )
+            val safeMsg = SecretRedactor.sanitize(diagnosed, apiKey)
+            Log.w(TAG, "Gemini connectAndDetect failed: $safeMsg")
+            Result.failure(IllegalStateException("Gemini সার্ভারে সংযোগ করা যায়নি: $safeMsg"))
         }
     }
 
     suspend fun fetchAvailableModels(apiKeyOverride: String? = null): Result<List<GeminiModelInfo>> =
         withContext(Dispatchers.IO) {
-            val apiKey = (apiKeyOverride ?: configuredApiKey()).trim()
+            val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
             if (apiKey.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Gemini API Key সেট করা নেই।"))
             }
@@ -197,7 +206,7 @@ class GeminiClient(
         supportsJsonMode: Boolean = true,
         apiKeyOverride: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
-        val apiKey = (apiKeyOverride ?: configuredApiKey()).trim()
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API Key সংযুক্ত নেই।"))
         }
@@ -234,7 +243,8 @@ class GeminiClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            val safe = SecretRedactor.sanitize(e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি", apiKey)
+            val diagnosed = NetworkResilience.classifyNetworkException(context, e, "generativelanguage.googleapis.com")
+            val safe = SecretRedactor.sanitize(diagnosed, apiKey)
             Result.failure(IllegalStateException("Gemini অনুরোধ ব্যর্থ: $safe"))
         }
     }
@@ -247,7 +257,7 @@ class GeminiClient(
         apiKeyOverride: String? = null,
         onDelta: suspend (String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
-        val apiKey = (apiKeyOverride ?: configuredApiKey()).trim()
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
         if (apiKey.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Gemini API Key সংযুক্ত নেই।"))
         }
@@ -326,11 +336,12 @@ class GeminiClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            val diagnosed = NetworkResilience.classifyNetworkException(context, e, "generativelanguage.googleapis.com")
+            val safe = SecretRedactor.sanitize(diagnosed, apiKey)
             if (!emittedAny) {
-                val safe = SecretRedactor.sanitize(e.localizedMessage ?: "নেটওয়ার্ক ত্রুটি", apiKey)
                 Result.failure(IllegalStateException("Gemini সংযোগ ত্রুটি: $safe"))
             } else {
-                Result.failure(e)
+                Result.failure(AlreadyStreamedException(safe))
             }
         }
     }

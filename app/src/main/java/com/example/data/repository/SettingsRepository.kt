@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.ai.OptionalAiProtocol
+import com.example.ai.OptionalProviderPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -21,8 +23,9 @@ enum class ResponseStyle(val label: String) {
 }
 
 enum class AiProviderType(val label: String) {
-    GEMINI("Google Gemini"),
-    GROK("xAI Grok")
+    GEMINI("Dedicated Gemini"),
+    GROQ("Dedicated Groq"),
+    OPTIONAL("Optional AI")
 }
 
 enum class LowEndModeOption(val label: String) {
@@ -43,8 +46,10 @@ enum class LanguagePreference(val label: String, val code: String) {
 /**
  * Pure API-first settings model:
  * - Zero hardcoded AI API keys
- * - Zero hardcoded forced Gemini/Grok/Cartesia model IDs on fresh install
+ * - Zero hardcoded forced model IDs on fresh install
  * - Stores ONLY non-secret preferences & dynamically detected model metadata (never API keys)
+ * - Supports 3 independent AI slots: Dedicated Gemini, Dedicated Groq, and Universal Optional AI
+ * - Preserves Cartesia Voice settings untouched
  */
 data class AyraSettings(
     val geminiModelId: String = "",
@@ -52,11 +57,20 @@ data class AyraSettings(
     val geminiAvailableModels: List<String> = emptyList(),
     val geminiConnectedMeta: Boolean = false,
     val primaryAiProvider: AiProviderType = AiProviderType.GEMINI,
-    val fallbackAiProvider: AiProviderType? = AiProviderType.GROK,
-    val grokEnabled: Boolean = false,
-    val grokModelId: String = "",
-    val grokAvailableModels: List<String> = emptyList(),
-    val grokConnectedMeta: Boolean = false,
+    val fallbackAiProvider: AiProviderType? = AiProviderType.GROQ,
+    val groqEnabled: Boolean = false,
+    val groqModelId: String = "",
+    val groqAvailableModels: List<String> = emptyList(),
+    val groqConnectedMeta: Boolean = false,
+    val optionalEnabled: Boolean = false,
+    val optionalProviderPreset: OptionalProviderPreset = OptionalProviderPreset.OPENAI_OFFICIAL,
+    val optionalProviderName: String = "",
+    val optionalBaseUrl: String = "",
+    val optionalProtocol: OptionalAiProtocol = OptionalAiProtocol.OPENAI_COMPATIBLE,
+    val optionalModelId: String = "",
+    val optionalAvailableModels: List<String> = emptyList(),
+    val optionalModelsApiSupported: Boolean = true,
+    val optionalConnectedMeta: Boolean = false,
     val responseStyle: ResponseStyle = ResponseStyle.BALANCED,
     val languagePreference: LanguagePreference = LanguagePreference.BENGALI,
     val autoSpeakResponses: Boolean = true,
@@ -93,8 +107,17 @@ data class AyraSettings(
     fun effectiveGeminiModelLabel(): String =
         geminiModelDisplayName.ifBlank { geminiModelId }.ifBlank { "সংযুক্ত নয়" }
 
-    fun effectiveGrokModelLabel(): String =
-        grokModelId.ifBlank { "সংযুক্ত নয়" }
+    fun effectiveGroqModelLabel(): String =
+        groqModelId.ifBlank { "সংযুক্ত নয়" }
+
+    fun effectiveOptionalProviderLabel(): String =
+        optionalProviderName.ifBlank { optionalProviderPreset.label }
+
+    fun effectiveOptionalModelLabel(): String =
+        optionalModelId.ifBlank { "সংযুক্ত নয়" }
+
+    fun effectiveOptionalBaseUrl(): String =
+        optionalBaseUrl.ifBlank { optionalProviderPreset.defaultBaseUrl }
 
     fun effectiveCartesiaVoiceId(): String =
         if (isCustomVoiceActive && customVoiceId.isNotBlank()) customVoiceId else cartesiaDefaultVoiceId
@@ -118,10 +141,20 @@ class SettingsRepository(private val context: Context) {
         val PRIMARY_PROVIDER = stringPreferencesKey("primary_ai_provider")
         val FALLBACK_PROVIDER = stringPreferencesKey("fallback_ai_provider")
 
-        val GROK_ENABLED = booleanPreferencesKey("grok_enabled")
-        val GROK_MODEL_ID = stringPreferencesKey("detected_grok_model_id")
-        val GROK_MODELS_JSON = stringPreferencesKey("detected_grok_models_json")
-        val GROK_CONNECTED = booleanPreferencesKey("grok_connected_meta")
+        val GROQ_ENABLED = booleanPreferencesKey("groq_enabled")
+        val GROQ_MODEL_ID = stringPreferencesKey("detected_groq_model_id")
+        val GROQ_MODELS_JSON = stringPreferencesKey("detected_groq_models_json")
+        val GROQ_CONNECTED = booleanPreferencesKey("groq_connected_meta")
+
+        val OPTIONAL_ENABLED = booleanPreferencesKey("optional_ai_enabled")
+        val OPTIONAL_PRESET = stringPreferencesKey("optional_ai_preset")
+        val OPTIONAL_PROVIDER_NAME = stringPreferencesKey("optional_ai_provider_name")
+        val OPTIONAL_BASE_URL = stringPreferencesKey("optional_ai_base_url")
+        val OPTIONAL_PROTOCOL = stringPreferencesKey("optional_ai_protocol")
+        val OPTIONAL_MODEL_ID = stringPreferencesKey("optional_ai_model_id")
+        val OPTIONAL_MODELS_JSON = stringPreferencesKey("optional_ai_models_json")
+        val OPTIONAL_MODELS_API_SUPPORTED = booleanPreferencesKey("optional_ai_models_api_supported")
+        val OPTIONAL_CONNECTED = booleanPreferencesKey("optional_ai_connected_meta")
 
         val RESPONSE_STYLE = stringPreferencesKey("response_style")
         val LANGUAGE_PREF = stringPreferencesKey("language_preference")
@@ -158,16 +191,32 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<AyraSettings> = context.ayraDataStore.data.map { prefs ->
-        val primaryProv = runCatching {
-            AiProviderType.valueOf(prefs[Keys.PRIMARY_PROVIDER] ?: AiProviderType.GEMINI.name)
-        }.getOrDefault(AiProviderType.GEMINI)
+        val rawPrimary = prefs[Keys.PRIMARY_PROVIDER]
+        val primaryProv = when (rawPrimary) {
+            "GROK" -> AiProviderType.GROQ
+            null -> AiProviderType.GEMINI
+            else -> runCatching { AiProviderType.valueOf(rawPrimary) }.getOrDefault(AiProviderType.GEMINI)
+        }
 
         val rawFallback = prefs[Keys.FALLBACK_PROVIDER]
         val fallbackProv = when (rawFallback) {
             "NONE" -> null
-            null -> if (primaryProv == AiProviderType.GEMINI) AiProviderType.GROK else AiProviderType.GEMINI
+            "GROK" -> AiProviderType.GROQ
+            null -> if (primaryProv == AiProviderType.GEMINI) AiProviderType.GROQ else AiProviderType.GEMINI
             else -> runCatching { AiProviderType.valueOf(rawFallback) }.getOrNull()
         }
+
+        val optionalPreset = runCatching {
+            OptionalProviderPreset.valueOf(
+                prefs[Keys.OPTIONAL_PRESET] ?: OptionalProviderPreset.OPENAI_OFFICIAL.name
+            )
+        }.getOrDefault(OptionalProviderPreset.OPENAI_OFFICIAL)
+
+        val optionalProtocol = runCatching {
+            OptionalAiProtocol.valueOf(
+                prefs[Keys.OPTIONAL_PROTOCOL] ?: optionalPreset.defaultProtocol.name
+            )
+        }.getOrDefault(optionalPreset.defaultProtocol)
 
         val styleName = prefs[Keys.RESPONSE_STYLE] ?: ResponseStyle.BALANCED.name
         val style = runCatching { ResponseStyle.valueOf(styleName) }.getOrDefault(ResponseStyle.BALANCED)
@@ -183,10 +232,19 @@ class SettingsRepository(private val context: Context) {
             geminiConnectedMeta = prefs[Keys.GEMINI_CONNECTED] ?: false,
             primaryAiProvider = primaryProv,
             fallbackAiProvider = fallbackProv,
-            grokEnabled = prefs[Keys.GROK_ENABLED] ?: false,
-            grokModelId = prefs[Keys.GROK_MODEL_ID].orEmpty().trim(),
-            grokAvailableModels = decodeStringList(prefs[Keys.GROK_MODELS_JSON]),
-            grokConnectedMeta = prefs[Keys.GROK_CONNECTED] ?: false,
+            groqEnabled = prefs[Keys.GROQ_ENABLED] ?: false,
+            groqModelId = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+            groqAvailableModels = decodeStringList(prefs[Keys.GROQ_MODELS_JSON]),
+            groqConnectedMeta = prefs[Keys.GROQ_CONNECTED] ?: false,
+            optionalEnabled = prefs[Keys.OPTIONAL_ENABLED] ?: false,
+            optionalProviderPreset = optionalPreset,
+            optionalProviderName = prefs[Keys.OPTIONAL_PROVIDER_NAME].orEmpty().trim(),
+            optionalBaseUrl = prefs[Keys.OPTIONAL_BASE_URL].orEmpty().trim(),
+            optionalProtocol = optionalProtocol,
+            optionalModelId = prefs[Keys.OPTIONAL_MODEL_ID].orEmpty().trim(),
+            optionalAvailableModels = decodeStringList(prefs[Keys.OPTIONAL_MODELS_JSON]),
+            optionalModelsApiSupported = prefs[Keys.OPTIONAL_MODELS_API_SUPPORTED] ?: true,
+            optionalConnectedMeta = prefs[Keys.OPTIONAL_CONNECTED] ?: false,
             responseStyle = style,
             languagePreference = LanguagePreference.BENGALI,
             autoSpeakResponses = prefs[Keys.AUTO_SPEAK] ?: true,
@@ -258,33 +316,88 @@ class SettingsRepository(private val context: Context) {
         context.ayraDataStore.edit { it[Keys.FALLBACK_PROVIDER] = provider?.name ?: "NONE" }
     }
 
-    suspend fun setGrokEnabled(enabled: Boolean) {
-        context.ayraDataStore.edit { it[Keys.GROK_ENABLED] = enabled }
+    suspend fun setGroqEnabled(enabled: Boolean) {
+        context.ayraDataStore.edit { it[Keys.GROQ_ENABLED] = enabled }
     }
 
-    suspend fun saveGrokConnectionMetadata(
+    suspend fun saveGroqConnectionMetadata(
         selectedModelId: String,
         availableModels: List<String>,
         connected: Boolean
     ) {
         context.ayraDataStore.edit {
-            it[Keys.GROK_ENABLED] = connected
-            it[Keys.GROK_MODEL_ID] = selectedModelId.trim()
-            it[Keys.GROK_MODELS_JSON] = encodeStringList(availableModels)
-            it[Keys.GROK_CONNECTED] = connected
+            it[Keys.GROQ_ENABLED] = connected
+            it[Keys.GROQ_MODEL_ID] = selectedModelId.trim()
+            it[Keys.GROQ_MODELS_JSON] = encodeStringList(availableModels)
+            it[Keys.GROQ_CONNECTED] = connected
         }
     }
 
-    suspend fun setGrokModelId(modelId: String) {
-        context.ayraDataStore.edit { it[Keys.GROK_MODEL_ID] = modelId.trim() }
+    suspend fun setGroqModelId(modelId: String) {
+        context.ayraDataStore.edit { it[Keys.GROQ_MODEL_ID] = modelId.trim() }
     }
 
-    suspend fun clearGrokConnectionMetadata() {
+    suspend fun clearGroqConnectionMetadata() {
         context.ayraDataStore.edit {
-            it[Keys.GROK_ENABLED] = false
-            it[Keys.GROK_MODEL_ID] = ""
-            it[Keys.GROK_MODELS_JSON] = "[]"
-            it[Keys.GROK_CONNECTED] = false
+            it[Keys.GROQ_ENABLED] = false
+            it[Keys.GROQ_MODEL_ID] = ""
+            it[Keys.GROQ_MODELS_JSON] = "[]"
+            it[Keys.GROQ_CONNECTED] = false
+        }
+    }
+
+    suspend fun setOptionalEnabled(enabled: Boolean) {
+        context.ayraDataStore.edit { it[Keys.OPTIONAL_ENABLED] = enabled }
+    }
+
+    suspend fun saveOptionalConnectionMetadata(
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol,
+        selectedModelId: String,
+        availableModels: List<String>,
+        modelsApiSupported: Boolean,
+        connected: Boolean
+    ) {
+        context.ayraDataStore.edit {
+            it[Keys.OPTIONAL_ENABLED] = connected
+            it[Keys.OPTIONAL_PRESET] = preset.name
+            it[Keys.OPTIONAL_PROVIDER_NAME] = providerName.trim()
+            it[Keys.OPTIONAL_BASE_URL] = baseUrl.trim()
+            it[Keys.OPTIONAL_PROTOCOL] = protocol.name
+            it[Keys.OPTIONAL_MODEL_ID] = selectedModelId.trim()
+            it[Keys.OPTIONAL_MODELS_JSON] = encodeStringList(availableModels)
+            it[Keys.OPTIONAL_MODELS_API_SUPPORTED] = modelsApiSupported
+            it[Keys.OPTIONAL_CONNECTED] = connected
+        }
+    }
+
+    suspend fun setOptionalModelId(modelId: String) {
+        context.ayraDataStore.edit { it[Keys.OPTIONAL_MODEL_ID] = modelId.trim() }
+    }
+
+    suspend fun updateOptionalConfigDraft(
+        preset: OptionalProviderPreset,
+        providerName: String,
+        baseUrl: String,
+        protocol: OptionalAiProtocol
+    ) {
+        context.ayraDataStore.edit {
+            it[Keys.OPTIONAL_PRESET] = preset.name
+            it[Keys.OPTIONAL_PROVIDER_NAME] = providerName.trim()
+            it[Keys.OPTIONAL_BASE_URL] = baseUrl.trim()
+            it[Keys.OPTIONAL_PROTOCOL] = protocol.name
+        }
+    }
+
+    suspend fun clearOptionalConnectionMetadata() {
+        context.ayraDataStore.edit {
+            it[Keys.OPTIONAL_ENABLED] = false
+            it[Keys.OPTIONAL_MODEL_ID] = ""
+            it[Keys.OPTIONAL_MODELS_JSON] = "[]"
+            it[Keys.OPTIONAL_MODELS_API_SUPPORTED] = true
+            it[Keys.OPTIONAL_CONNECTED] = false
         }
     }
 
@@ -438,6 +551,59 @@ class SettingsRepository(private val context: Context) {
         context.ayraDataStore.edit { it[Keys.LOW_END_MODE] = option.name }
     }
 
+    suspend fun applyRemoteSettingsPatch(
+        userPreferredName: String?,
+        responseStyleName: String?,
+        autoSpeak: Boolean?,
+        primaryProviderName: String?,
+        fallbackProviderName: String?,
+        geminiModelId: String?,
+        groqModelId: String?,
+        optionalModelId: String?,
+        optionalProviderName: String?
+    ) {
+        context.ayraDataStore.edit { prefs ->
+            if (!userPreferredName.isNullOrBlank()) {
+                prefs[Keys.USER_NAME] = userPreferredName.trim()
+                prefs[Keys.ONBOARDING_DONE] = true
+            }
+            if (!responseStyleName.isNullOrBlank()) {
+                runCatching { ResponseStyle.valueOf(responseStyleName) }.onSuccess {
+                    prefs[Keys.RESPONSE_STYLE] = it.name
+                }
+            }
+            if (autoSpeak != null) {
+                prefs[Keys.AUTO_SPEAK] = autoSpeak
+            }
+            if (!primaryProviderName.isNullOrBlank()) {
+                val mapped = if (primaryProviderName == "GROK") AiProviderType.GROQ
+                else runCatching { AiProviderType.valueOf(primaryProviderName) }.getOrNull()
+                if (mapped != null) prefs[Keys.PRIMARY_PROVIDER] = mapped.name
+            }
+            if (!fallbackProviderName.isNullOrBlank()) {
+                if (fallbackProviderName == "NONE") {
+                    prefs[Keys.FALLBACK_PROVIDER] = "NONE"
+                } else {
+                    val mapped = if (fallbackProviderName == "GROK") AiProviderType.GROQ
+                    else runCatching { AiProviderType.valueOf(fallbackProviderName) }.getOrNull()
+                    if (mapped != null) prefs[Keys.FALLBACK_PROVIDER] = mapped.name
+                }
+            }
+            if (!geminiModelId.isNullOrBlank() && prefs[Keys.GEMINI_MODEL_ID].isNullOrBlank()) {
+                prefs[Keys.GEMINI_MODEL_ID] = geminiModelId.trim()
+            }
+            if (!groqModelId.isNullOrBlank() && prefs[Keys.GROQ_MODEL_ID].isNullOrBlank()) {
+                prefs[Keys.GROQ_MODEL_ID] = groqModelId.trim()
+            }
+            if (!optionalModelId.isNullOrBlank() && prefs[Keys.OPTIONAL_MODEL_ID].isNullOrBlank()) {
+                prefs[Keys.OPTIONAL_MODEL_ID] = optionalModelId.trim()
+            }
+            if (!optionalProviderName.isNullOrBlank() && prefs[Keys.OPTIONAL_PROVIDER_NAME].isNullOrBlank()) {
+                prefs[Keys.OPTIONAL_PROVIDER_NAME] = optionalProviderName.trim()
+            }
+        }
+    }
+
     private fun encodeStringList(items: List<String>): String {
         val arr = JSONArray()
         items.distinct().forEach { if (it.isNotBlank()) arr.put(it) }
@@ -461,9 +627,9 @@ class SettingsRepository(private val context: Context) {
         fun buildPersonalizedGreeting(settings: AyraSettings): String {
             val name = settings.userPreferredName.trim()
             return if (name.isNotBlank()) {
-                "হ্যালো $name, কেমন আছো? আমি তোমাকে কীভাবে সাহায্য করতে পারি বলো?"
+                "হ্যালো $name! আমি আয়রা। তোমাকে কীভাবে সাহায্য করতে পারি?"
             } else {
-                "হ্যালো, কেমন আছো? আমি তোমাকে কীভাবে সাহায্য করতে পারি বলো?"
+                "হ্যালো! আমি আয়রা। তোমাকে কীভাবে সাহায্য করতে পারি?"
             }
         }
     }

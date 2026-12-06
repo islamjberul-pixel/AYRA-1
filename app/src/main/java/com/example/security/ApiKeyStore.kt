@@ -22,7 +22,8 @@ private const val GCM_TAG_BITS = 128
 
 enum class ApiProviderKey(val prefKey: String, val label: String) {
     GEMINI("gemini_api_key_enc", "Gemini API"),
-    GROK("grok_api_key_enc", "Grok API"),
+    GROQ("groq_api_key_enc", "Groq API"),
+    OPTIONAL_AI("optional_ai_key_enc", "Optional AI API"),
     CARTESIA("cartesia_api_key_enc", "Cartesia API")
 }
 
@@ -39,7 +40,7 @@ class ApiKeyStore(context: Context) {
     private var robolectricFallbackKey: SecretKey? = null
 
     fun saveKey(provider: ApiProviderKey, rawApiKey: String): Boolean {
-        val clean = rawApiKey.trim()
+        val clean = rawApiKey.filterNot { it.isWhitespace() || it.isISOControl() }
         if (clean.isBlank()) return false
 
         return synchronized(lock) {
@@ -142,6 +143,7 @@ class ApiKeyStore(context: Context) {
 
 object SecretRedactor {
     private val GEMINI_KEY_REGEX = Regex("AIza[0-9A-Za-z_\\-]{20,}")
+    private val GROQ_KEY_REGEX = Regex("gsk_[0-9A-Za-z_\\-]{10,}")
     private val XAI_KEY_REGEX = Regex("xai-[0-9A-Za-z_\\-]{10,}")
     private val SK_KEY_REGEX = Regex("sk[_\\-][0-9A-Za-z_\\-]{10,}")
     private val BEARER_REGEX = Regex("(?i)(Authorization\\s*[:=]?\\s*Bearer\\s+|Bearer\\s+)[^\\s\"']+")
@@ -159,6 +161,7 @@ object SecretRedactor {
             }
         }
         out = GEMINI_KEY_REGEX.replace(out, "[REDACTED_KEY]")
+        out = GROQ_KEY_REGEX.replace(out, "[REDACTED_KEY]")
         out = XAI_KEY_REGEX.replace(out, "[REDACTED_KEY]")
         out = SK_KEY_REGEX.replace(out, "[REDACTED_KEY]")
         out = BEARER_REGEX.replace(out, "$1[REDACTED]")
