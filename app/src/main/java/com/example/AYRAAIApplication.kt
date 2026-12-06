@@ -82,6 +82,15 @@ class AYRAAIApplication : Application() {
     val reminderManager: ReminderManager by lazy { ReminderManager(this) }
     val permissionManager: PermissionManager by lazy { PermissionManager(this) }
     val locationHelper: LocationHelper by lazy { LocationHelper(this) }
+    val systemHealthMonitor: com.example.health.SystemHealthMonitor by lazy {
+        com.example.health.SystemHealthMonitor(
+            context = this,
+            permissionManager = permissionManager,
+            voiceEngine = voiceEngine,
+            aiEngine = aiEngine,
+            firebaseManager = firebaseManager
+        )
+    }
     val unifiedSettingsController: com.example.session.UnifiedSettingsController by lazy {
         com.example.session.UnifiedSettingsController(
             settingsRepo = settingsRepository,
@@ -109,7 +118,8 @@ class AYRAAIApplication : Application() {
             reminderManager = reminderManager,
             permissionManager = permissionManager,
             locationHelper = locationHelper,
-            sessionState = sessionStateHolder
+            sessionState = sessionStateHolder,
+            systemHealthMonitor = systemHealthMonitor
         )
     }
 

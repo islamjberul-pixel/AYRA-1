@@ -115,6 +115,7 @@ fun TextCommandScreen(
     onDismissBrowserOffer: () -> Unit,
     onRequestAccessibilityPermission: () -> Unit,
     onRequestScreenCapturePermission: () -> Unit,
+    onRequestOverlayPermission: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
@@ -297,6 +298,7 @@ fun TextCommandScreen(
                     onDismissBrowserOffer = onDismissBrowserOffer,
                     onRequestAccessibilityPermission = onRequestAccessibilityPermission,
                     onRequestScreenCapturePermission = onRequestScreenCapturePermission,
+                    onRequestOverlayPermission = onRequestOverlayPermission,
                     modifier = Modifier.padding(horizontal = 12.dp)
                 )
 

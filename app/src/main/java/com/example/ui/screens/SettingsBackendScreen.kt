@@ -85,6 +85,8 @@ import com.example.data.firebase.RtdbConnectionState
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.LowEndModeOption
+import com.example.health.SubsystemHealthStatus
+import com.example.health.SystemHealthReport
 import com.example.session.VoiceCloneUiState
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
@@ -212,6 +214,9 @@ fun SettingsBackendScreen(
     onEnterSleepMode: () -> Unit = {},
     onPerformFullShutdown: () -> Unit = {},
     onContactDeveloperWhatsApp: () -> Unit,
+    systemHealthReport: SystemHealthReport? = null,
+    onRunSystemHealthCheck: (Boolean) -> Unit = {},
+    onClearSystemDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var nameDraft by remember(settings.userPreferredName) { mutableStateOf(settings.userPreferredName) }
@@ -361,6 +366,122 @@ fun SettingsBackendScreen(
                                 value = sanitizedErrors.ifBlank { "কোনো ত্রুটি নেই" },
                                 valueColor = if (sanitizedErrors.isNotBlank()) AyraError else AyraSuccess
                             )
+                        }
+                    }
+                }
+
+                // 0A-2. Automatic 18-Point System Health Monitor & Safe Error Logs
+                item {
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraMetallicPurple.copy(alpha = 0.55f),
+                        modifier = Modifier.testTag("system_health_monitor_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = AyraCyanHighlight)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "সিস্টেম হেলথ ও ডায়াগনস্টিক মনিটর",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                                if (systemHealthReport != null) {
+                                    Text(
+                                        text = formatDashboardTimestamp(systemHealthReport.checkedAtMs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "মাইক্রোফোন, STT, AI রাউটার, Cartesia/ফিমেল TTS, Firebase, DNS, অ্যাক্সেসিবিলিটি ও ব্যাটারি স্ট্যাটাস একসাথে পরীক্ষা করে (API Key কখনোই লগে দেখানো হয় না)।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = { onRunSystemHealthCheck(false) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AyraSapphireBlue),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("run_system_health_check_button")
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("সিস্টেম পরীক্ষা")
+                                }
+                                OutlinedButton(
+                                    onClick = { onRunSystemHealthCheck(true) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("auto_fix_system_health_button")
+                                ) {
+                                    Text("নিরাপদ সমাধান")
+                                }
+                                OutlinedButton(
+                                    onClick = onClearSystemDiagnostics,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("clear_system_logs_button")
+                                ) {
+                                    Text("লগ মুছুন")
+                                }
+                            }
+
+                            if (systemHealthReport != null) {
+                                val report = systemHealthReport
+                                Text(
+                                    text = "পরীক্ষা: ${report.checks.size}টি | সমস্যা: ${report.errorCount} | সতর্কতা: ${report.warningCount}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = when {
+                                        report.errorCount > 0 -> AyraError
+                                        report.warningCount > 0 -> AyraWarning
+                                        else -> AyraSuccess
+                                    }
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    report.checks.forEach { check ->
+                                        val checkColor = when (check.status) {
+                                            SubsystemHealthStatus.OK -> AyraSuccess
+                                            SubsystemHealthStatus.WARNING -> AyraWarning
+                                            SubsystemHealthStatus.ERROR -> AyraError
+                                            SubsystemHealthStatus.UNCONFIGURED -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        DashboardLine(
+                                            label = check.titleBn,
+                                            value = "${check.status.labelBn} — ${check.detailBn}",
+                                            valueColor = checkColor
+                                        )
+                                    }
+                                }
+                                if (report.recentLogs.isNotEmpty()) {
+                                    HorizontalDivider(color = AyraGlassBorder)
+                                    Text(
+                                        text = "সাম্প্রতিক নিরাপদ ত্রুটি লগ (${report.recentLogs.size}):",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = AyraWarning
+                                    )
+                                    report.recentLogs.takeLast(5).forEach { entry ->
+                                        Text(
+                                            text = "• [${entry.source}] ${entry.message}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

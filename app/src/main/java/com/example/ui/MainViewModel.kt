@@ -22,6 +22,7 @@ import com.example.data.repository.AiProviderType
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.ResponseStyle
+import com.example.health.SystemHealthReport
 import com.example.notification.NotificationBridge
 import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionItemState
@@ -84,12 +85,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val pendingAttachment: StateFlow<PendingAttachment?> = coordinator.pendingAttachment
     val permissionItems: StateFlow<List<PermissionItemState>> = coordinator.permissionItems
     val toastBanner: StateFlow<String?> = coordinator.toastBanner
+    val systemHealthReport: StateFlow<SystemHealthReport?> = coordinator.systemHealthReport
 
     init {
         coordinator.initializeOnce()
     }
 
     fun refreshPermissions() = coordinator.refreshPermissions()
+    fun runSystemHealthCheck(attemptRecovery: Boolean = false) = coordinator.runSystemHealthCheck(attemptRecovery)
+    fun clearSystemDiagnostics() = coordinator.clearSystemDiagnostics()
+    fun openBatteryOptimizationSettings() = coordinator.openBatteryOptimizationSettings()
     fun loadMoreMessages() = coordinator.loadMoreMessages()
     fun dismissToastBanner() = coordinator.dismissToastBanner()
     fun postBanner(msg: String) = coordinator.postBanner(msg)
@@ -250,7 +255,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openBrowserUrl(url: String) = coordinator.openBrowserUrl(url)
 
     override fun onCleared() {
-        if (!FloatingOrbService.isRunning.value) {
+        if (!FloatingOrbService.isRunning.value && !coordinator.isCrossAppOrbHandoffActive()) {
             coordinator.stopVoiceInput()
         }
         super.onCleared()

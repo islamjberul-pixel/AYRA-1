@@ -86,6 +86,7 @@ import com.example.data.repository.AyraSettings
 import com.example.data.repository.SettingsRepository
 import com.example.session.AssistantPhase
 import com.example.session.AssistantSessionSnapshot
+import com.example.session.AssistantSessionStateHolder
 import com.example.session.MissingPermissionPrompt
 import com.example.ui.components.AssistantActionOverlays
 import com.example.ui.components.AyraAudioWaveform
@@ -136,6 +137,7 @@ fun VoiceHomeScreen(
     onDismissBrowserOffer: () -> Unit,
     onRequestAccessibilityPermission: () -> Unit,
     onRequestScreenCapturePermission: () -> Unit,
+    onRequestOverlayPermission: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val phase = sessionSnapshot.phase
@@ -313,6 +315,13 @@ fun VoiceHomeScreen(
                             testTag = "home_wake_pill"
                         )
                     }
+                    if (sessionSnapshot.isVoiceConversationActive) {
+                        CompactModePill(
+                            label = "কথোপকথন সচল",
+                            color = AyraCyanHighlight,
+                            testTag = "home_voice_loop_pill"
+                        )
+                    }
                     if (sessionSnapshot.isProactiveWatching) {
                         CompactModePill(
                             label = "প্রোঅ্যাক্টিভ",
@@ -395,19 +404,31 @@ fun VoiceHomeScreen(
 
                 Spacer(modifier = Modifier.height(if (isCompactHeight) 4.dp else 8.dp))
 
-                // Real-Time Bengali Speech Captions & Mode Prompts (clears old caption cleanly when new speech begins)
-                val liveCaptionHeadline = when (phase) {
-                    AssistantPhase.LISTENING -> "শুনছি..."
-                    AssistantPhase.SPEAKING -> "AYRA বলছে..."
-                    AssistantPhase.THINKING -> "চিন্তা করছি..."
-                    AssistantPhase.EXECUTING -> "কাজ চলছে..."
+                // Real-Time Bengali Speech Captions & Live Transcript Card
+                val livePartial = sessionSnapshot.livePartialTranscript.ifBlank {
+                    (voiceState as? VoiceUiState.Listening)?.partialText.orEmpty()
+                }
+                val liveFinal = sessionSnapshot.liveFinalTranscript
+
+                val liveCaptionHeadline = when {
+                    phase == AssistantPhase.LISTENING && livePartial.isNotBlank() ->
+                        AssistantSessionStateHolder.HEADER_LISTENING_PARTIAL
+                    liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
+                        AssistantSessionStateHolder.HEADER_FINAL_COMMAND
+                    phase == AssistantPhase.LISTENING -> "শুনছি..."
+                    phase == AssistantPhase.SPEAKING -> "AYRA বলছে..."
+                    phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
+                    phase == AssistantPhase.EXECUTING -> "কাজ চলছে..."
                     else -> null
                 }
 
                 val liveBannerText = when {
-                    voiceState is VoiceUiState.Listening && voiceState.partialText.isNotBlank() -> voiceState.partialText
-                    voiceState is VoiceUiState.Listening ->
-                        "এখন বলো... আমি মনোযোগ দিয়ে শুনছি (বাংলা, বাংলিশ বা ইংরেজি)"
+                    phase == AssistantPhase.LISTENING && livePartial.isNotBlank() ->
+                        "\"$livePartial\""
+                    phase == AssistantPhase.LISTENING ->
+                        "এখন বলো... আমি মনোযোগ দিয়ে শুনছি (বাংলা, সিলেটি, বাংলিশ বা ইংরেজি)"
+                    liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
+                        "\"$liveFinal\""
                     phase == AssistantPhase.SPEAKING ->
                         sessionSnapshot.liveCaptionText.ifBlank { latestAssistantMessage?.text.orEmpty() }
                     phase == AssistantPhase.THINKING ->
@@ -562,7 +583,8 @@ fun VoiceHomeScreen(
                     onDismissBrowserOffer = onDismissBrowserOffer,
                     onMicPermissionGranted = onStartVoice,
                     onRequestAccessibilityPermission = onRequestAccessibilityPermission,
-                    onRequestScreenCapturePermission = onRequestScreenCapturePermission
+                    onRequestScreenCapturePermission = onRequestScreenCapturePermission,
+                    onRequestOverlayPermission = onRequestOverlayPermission
                 )
 
                 Spacer(modifier = Modifier.weight(1f, fill = true))

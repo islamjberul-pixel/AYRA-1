@@ -69,6 +69,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.firebase.RtdbConnectionState
+import com.example.health.SystemHealthReport
 import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionKind
 import com.example.ui.MainViewModel
@@ -198,6 +199,7 @@ private fun AyraRootApp(
     val permissions by viewModel.permissionItems.collectAsStateWithLifecycle()
     val isOrbRunning by viewModel.isOrbRunning.collectAsStateWithLifecycle()
     val toastBanner by viewModel.toastBanner.collectAsStateWithLifecycle()
+    val systemHealthReport by viewModel.systemHealthReport.collectAsStateWithLifecycle()
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -319,6 +321,7 @@ private fun AyraRootApp(
                 reminders = reminders,
                 memories = memories,
                 permissions = permissions,
+                systemHealthReport = systemHealthReport,
                 onRequestMediaProjectionPermission = ::requestMediaProjectionPermission
             )
         }
@@ -370,6 +373,7 @@ private fun MainAuthenticatedShell(
     reminders: List<com.example.data.local.ReminderEntity>,
     memories: List<com.example.data.local.MemoryEntity>,
     permissions: List<com.example.permissions.PermissionItemState>,
+    systemHealthReport: SystemHealthReport?,
     onRequestMediaProjectionPermission: () -> Unit
 ) {
 
@@ -508,7 +512,10 @@ private fun MainAuthenticatedShell(
                             onRequestAccessibilityPermission = {
                                 viewModel.openPermissionSettings(PermissionKind.ACCESSIBILITY_SETTINGS)
                             },
-                            onRequestScreenCapturePermission = { onRequestMediaProjectionPermission() }
+                            onRequestScreenCapturePermission = { onRequestMediaProjectionPermission() },
+                            onRequestOverlayPermission = {
+                                viewModel.openPermissionSettings(PermissionKind.OVERLAY_SETTINGS)
+                            }
                         )
                     }
                     composable(AyraRoutes.TEXT) {
@@ -539,7 +546,10 @@ private fun MainAuthenticatedShell(
                             onRequestAccessibilityPermission = {
                                 viewModel.openPermissionSettings(PermissionKind.ACCESSIBILITY_SETTINGS)
                             },
-                            onRequestScreenCapturePermission = { onRequestMediaProjectionPermission() }
+                            onRequestScreenCapturePermission = { onRequestMediaProjectionPermission() },
+                            onRequestOverlayPermission = {
+                                viewModel.openPermissionSettings(PermissionKind.OVERLAY_SETTINGS)
+                            }
                         )
                     }
                     composable(AyraRoutes.TASKS) {
@@ -565,7 +575,8 @@ private fun MainAuthenticatedShell(
                             onOpenSettings = viewModel::openPermissionSettings,
                             onRequestScreenCapture = { onRequestMediaProjectionPermission() },
                             onStopScreenCapture = viewModel::stopMediaProjectionCapture,
-                            onRefreshStatuses = viewModel::refreshPermissions
+                            onRefreshStatuses = viewModel::refreshPermissions,
+                            onOpenBatteryOptimization = viewModel::openBatteryOptimizationSettings
                         )
                     }
                     composable(AyraRoutes.SETTINGS) {
@@ -646,7 +657,10 @@ private fun MainAuthenticatedShell(
                             onUpdateLowEndMode = viewModel::updateLowEndModeOption,
                             onEnterSleepMode = viewModel::enterSleepMode,
                             onPerformFullShutdown = viewModel::performGracefulFullShutdown,
-                            onContactDeveloperWhatsApp = viewModel::openDeveloperWhatsApp
+                            onContactDeveloperWhatsApp = viewModel::openDeveloperWhatsApp,
+                            systemHealthReport = systemHealthReport,
+                            onRunSystemHealthCheck = viewModel::runSystemHealthCheck,
+                            onClearSystemDiagnostics = viewModel::clearSystemDiagnostics
                         )
                     }
                 }

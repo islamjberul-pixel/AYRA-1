@@ -10,6 +10,8 @@ import com.example.permissions.PermissionManager
 sealed interface SelfSettingOutcome {
     data class Applied(val bengaliReply: String) : SelfSettingOutcome
     data class OpenPermissionScreen(val kind: PermissionKind, val bengaliReply: String) : SelfSettingOutcome
+    data class FloatingOrbAction(val enableOrb: Boolean, val bengaliReply: String) : SelfSettingOutcome
+    data class VoiceSessionAction(val enableListening: Boolean, val bengaliReply: String) : SelfSettingOutcome
 }
 
 class UnifiedSettingsController(
@@ -140,10 +142,26 @@ class UnifiedSettingsController(
                 settingsRepo.setAutoSpeak(target)
                 SelfSettingOutcome.Applied(if (target) "অটো ভয়েস উত্তর চালু করা হয়েছে।" else "অটো ভয়েস উত্তর বন্ধ করা হয়েছে।")
             }
-            "অর্ভ" in lower || "orb" in lower -> {
+            "আমার সঙ্গে কথা" in lower || "আমার সাথে কথা" in lower || "ভয়েস মোড" in lower ||
+                "voice mode" in lower || "listening" in lower || "লিসেনিং" in lower ||
+                "শোনা শুরু" in lower || "শোনা বন্ধ" in lower -> {
+                val target = enable ?: true
+                SelfSettingOutcome.VoiceSessionAction(
+                    enableListening = target,
+                    bengaliReply = if (target) {
+                        "ঠিক আছে, আমি এখন মনোযোগ দিয়ে শুনছি। বলো কী সাহায্য করতে পারি?"
+                    } else {
+                        "ঠিক আছে, সরাসরি ভয়েস লিসেনিং থামাচ্ছি।"
+                    }
+                )
+            }
+            "অর্ভ" in lower || "অর্ব" in lower || "orb" in lower -> {
                 val target = enable ?: !current.floatingOrbEnabled
                 settingsRepo.setFloatingOrbEnabled(target)
-                SelfSettingOutcome.Applied(if (target) "ফ্লোটিং অর্ভ চালু করা হয়েছে।" else "ফ্লোটিং অর্ভ বন্ধ করা হয়েছে।")
+                SelfSettingOutcome.FloatingOrbAction(
+                    enableOrb = target,
+                    bengaliReply = if (target) "ফ্লোটিং অর্ভ চালু করা হয়েছে।" else "ফ্লোটিং অর্ভ বন্ধ করা হয়েছে।"
+                )
             }
             else -> SelfSettingOutcome.Applied(buildSettingsSummaryBn(current))
         }

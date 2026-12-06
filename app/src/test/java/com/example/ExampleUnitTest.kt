@@ -530,9 +530,9 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `intent enum includes all 39 core, live info, call, automation, silent, sleep, and shutdown intents`() {
+    fun `intent enum includes all 40 core, live info, call, automation, health, silent, sleep, and shutdown intents`() {
         val intents = AyraIntentType.entries.toSet()
-        assertEquals(39, AyraIntentType.entries.size)
+        assertEquals(40, AyraIntentType.entries.size)
         assertTrue(AyraIntentType.WHATSAPP_MESSAGE in intents)
         assertTrue(AyraIntentType.WHATSAPP_CALL in intents)
         assertTrue(AyraIntentType.ANSWER_CALL in intents)
@@ -550,6 +550,7 @@ class ExampleUnitTest {
         assertTrue(AyraIntentType.TIKTOK_AUTO_SCROLL in intents)
         assertTrue(AyraIntentType.STOP_TASK in intents)
         assertTrue(AyraIntentType.SELF_SETTING_CONTROL in intents)
+        assertTrue(AyraIntentType.SYSTEM_HEALTH_CHECK in intents)
         assertTrue(AyraIntentType.SILENT_MODE in intents)
         assertTrue(AyraIntentType.SLEEP_MODE in intents)
         assertTrue(AyraIntentType.FULL_SHUTDOWN in intents)

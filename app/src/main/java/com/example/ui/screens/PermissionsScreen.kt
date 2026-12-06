@@ -71,6 +71,7 @@ fun PermissionsScreen(
     onRequestScreenCapture: () -> Unit,
     onStopScreenCapture: () -> Unit,
     onRefreshStatuses: () -> Unit,
+    onOpenBatteryOptimization: () -> Unit = { onOpenSettings(PermissionKind.BATTERY_OPTIMIZATION_SETTINGS) },
     modifier: Modifier = Modifier
 ) {
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
@@ -192,8 +193,10 @@ fun PermissionsScreen(
                                                 when {
                                                     item.kind == PermissionKind.SCREEN_CAPTURE_CONSENT ->
                                                         onRequestScreenCapture()
-                                                    item.kind == PermissionKind.RUNTIME && item.manifestPermission != null ->
+                                                     item.kind == PermissionKind.RUNTIME && item.manifestPermission != null ->
                                                         runtimePermissionLauncher.launch(item.manifestPermission)
+                                                    item.kind == PermissionKind.BATTERY_OPTIMIZATION_SETTINGS ->
+                                                        onOpenBatteryOptimization()
                                                     else ->
                                                         onOpenSettings(item.kind)
                                                 }
@@ -217,6 +220,8 @@ fun PermissionsScreen(
                                             onClick = {
                                                 if (item.kind == PermissionKind.SCREEN_CAPTURE_CONSENT) {
                                                     onStopScreenCapture()
+                                                } else if (item.kind == PermissionKind.BATTERY_OPTIMIZATION_SETTINGS) {
+                                                    onOpenBatteryOptimization()
                                                 } else {
                                                     onOpenSettings(item.kind)
                                                 }

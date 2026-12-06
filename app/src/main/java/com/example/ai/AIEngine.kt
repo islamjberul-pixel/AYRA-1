@@ -62,7 +62,8 @@ enum class AyraIntentType {
     SELF_SETTING_CONTROL,
     SILENT_MODE,
     SLEEP_MODE,
-    FULL_SHUTDOWN
+    FULL_SHUTDOWN,
+    SYSTEM_HEALTH_CHECK
 }
 
 data class AyraTurnPlan(
@@ -681,13 +682,16 @@ class AIEngine(
             $memorySection
 
             Honesty and action routing rules:
-            1. Never claim an unverified phone action already succeeded when planning it—phrase replyText in Bengali as preparing or executing the action.
-            2. Never invent real-time weather temperatures, current time, or live breaking news from memory. For live weather use intent=WEATHER_INFO (put city in urlOrQuery if mentioned); for time/date use intent=CURRENT_TIME; for news use intent=NEWS_INFO.
-            3. For sensitive actions (CALL_CONTACT, SEND_SMS, WHATSAPP_MESSAGE, WHATSAPP_CALL, SHARE_LOCATION), extract recipient name (or group name with isGroupChat=true) and exact messageBody cleanly.
-            4. For incoming call answer requests ("কলটা রিসিভ করো", "answer the call"), use intent=ANSWER_CALL. If user wants to answer/notify/send message on call, use CALL_ANSWER_AND_MESSAGE.
-            5. For TikTok or feed auto-scroll requests ("TikTok চালু করে পরের ভিডিওতে যাও", "auto scroll"), use intent=TIKTOK_AUTO_SCROLL. To cancel any active loop/task ("কাজ বন্ধ করো"), use STOP_TASK.
-            6. For AYRA setting queries/changes ("Silent mode চালু করো", "Wake word বন্ধ করো", "তোমার সব Settings দেখাও"), use SELF_SETTING_CONTROL, SILENT_MODE, SLEEP_MODE, or FULL_SHUTDOWN as appropriate.
-            7. If an instruction is unclear or missing key details, set needsClarification=true and ask concisely in Bengali.
+            1. Understand natural standard Bengali, Sylheti dialect (e.g., "খুইল্লা দে", "কী অইছে", "ইটা", "স্ক্রিনো"), and Banglish/mixed commands accurately.
+            2. Never claim an unverified phone action already succeeded when planning it—phrase replyText in Bengali as preparing or executing the action.
+            3. Never invent real-time weather temperatures, current time, or live breaking news from memory. For live weather use intent=WEATHER_INFO (put city in urlOrQuery if mentioned); for time/date use intent=CURRENT_TIME; for news use intent=NEWS_INFO.
+            4. For sensitive actions (CALL_CONTACT, SEND_SMS, WHATSAPP_MESSAGE, WHATSAPP_CALL, SHARE_LOCATION), extract recipient name (or group name with isGroupChat=true) and exact messageBody cleanly.
+            5. For incoming call answer requests ("কলটা রিসিভ করো", "answer the call"), use intent=ANSWER_CALL. If user wants to answer/notify/send message on call, use CALL_ANSWER_AND_MESSAGE.
+            6. For TikTok or feed auto-scroll requests ("TikTok চালু করে পরের ভিডিওতে যাও", "auto scroll"), use intent=TIKTOK_AUTO_SCROLL. To cancel any active loop/task ("কাজ বন্ধ করো"), use STOP_TASK.
+            7. For phone/app diagnostics or troubleshooting ("আমার ফোনে কী সমস্যা হচ্ছে দেখো", "ভয়েস কাজ করছে না কেন", "সিস্টেম হেলথ চেক করো"), use intent=SYSTEM_HEALTH_CHECK.
+            8. For screen reading or next-step help ("এই স্ক্রিনে কী লেখা আছে", "এখন কী করতে হবে বলো", "কোন বাটনে চাপবো", "কোনো error আছে"), use intent=READ_SCREEN with screenTargetText set to the user's question.
+            9. For AYRA setting queries/changes ("Silent mode চালু করো", "Wake word বন্ধ করো", "Floating Orb চালু করো", "আমার সঙ্গে কথা বলো", "তোমার সব Settings দেখাও"), use SELF_SETTING_CONTROL, SILENT_MODE, SLEEP_MODE, or FULL_SHUTDOWN as appropriate.
+            10. If an instruction is unclear or missing key details (e.g., ambiguous app or missing recipient/message), ALWAYS set needsClarification=true and ask a concise clarifying question in Bengali instead of guessing.
             $jsonFooter
         """.trimIndent()
     }

@@ -155,67 +155,90 @@ class ActionEngine(private val context: Context) {
     }
 
     fun findLaunchableApp(queryName: String): Pair<String, String>? {
-        val clean = queryName.trim().lowercase()
-        if (clean.isBlank()) return null
-
-        val aliasPackage = when {
-            "facebook" in clean || "ফেসবুক" in clean || "fb" == clean -> listOf("com.facebook.katana", "com.facebook.lite")
-            "youtube" in clean || "ইউটিউব" in clean -> listOf("com.google.android.youtube")
-            "tiktok" in clean || "টিকটক" in clean -> listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
-            "instagram" in clean || "ইনস্টাগ্রাম" in clean || "insta" == clean -> listOf("com.instagram.android")
-            "whatsapp" in clean || "হোয়াটসঅ্যাপ" in clean || "হোয়াটসঅ্যাপ" in clean -> listOf("com.whatsapp", "com.whatsapp.w4b")
-            "chrome" in clean || "ক্রোম" in clean -> listOf("com.android.chrome")
-            else -> emptyList()
+        return when (val res = resolveLaunchableAppCandidate(queryName)) {
+            is AppLaunchResolution.Matched -> res.appLabel to res.packageName
+            else -> null
         }
-        for (pkg in aliasPackage) {
-            if (isPackageInstalled(pkg)) {
-                val appLabel = runCatching {
-                    val info = context.packageManager.getApplicationInfo(pkg, 0)
-                    context.packageManager.getApplicationLabel(info).toString()
-                }.getOrDefault(queryName)
-                return appLabel to pkg
+    }
+
+    fun resolveLaunchableAppCandidate(queryName: String): AppLaunchResolution {
+        val cleanedQuery = cleanAppQueryForMatching(queryName)
+        if (cleanedQuery.isBlank()) {
+            return AppLaunchResolution.NotFound(queryName)
+        }
+
+        val canonicalPackages = resolveCanonicalAppAliases(cleanedQuery)
+        if (canonicalPackages.isNotEmpty()) {
+            for (pkg in canonicalPackages) {
+                if (isPackageInstalled(pkg)) {
+                    val appLabel = runCatching {
+                        val info = context.packageManager.getApplicationInfo(pkg, 0)
+                        context.packageManager.getApplicationLabel(info).toString()
+                    }.getOrDefault(queryName.trim())
+                    return AppLaunchResolution.Matched(appLabel, pkg)
+                }
             }
+            // Known canonical app (e.g. YouTube/TikTok) not installed — NEVER fall through to match a random unrelated app!
+            return AppLaunchResolution.NotFound(cleanedQuery, canonicalKnownAppMissing = true)
         }
 
         val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
         val activities = context.packageManager.queryIntentActivities(launcherIntent, 0)
-
-        var bestPartial: Pair<String, String>? = null
-        for (resolveInfo in activities) {
+        val installedPairs = activities.map { resolveInfo ->
             val label = resolveInfo.loadLabel(context.packageManager).toString()
             val pkg = resolveInfo.activityInfo.packageName
-            val lowerLabel = label.lowercase()
-            if (lowerLabel == clean || pkg.lowercase() == clean) {
-                return label to pkg
-            }
-            if (bestPartial == null && (lowerLabel.contains(clean) || clean.contains(lowerLabel))) {
-                bestPartial = label to pkg
-            }
+            label to pkg
         }
-        return bestPartial
+        return selectBestLaunchableCandidate(cleanedQuery, installedPairs)
     }
 
-    fun launchAppByName(appName: String): ActionOutcome {
-        val clean = appName.trim().lowercase()
-        val match = findLaunchableApp(appName)
-        if (match == null) {
-            // Special web fallback if Facebook app is not installed
-            if ("facebook" in clean || "ফেসবুক" in clean) {
-                return openBrowser("https://www.facebook.com")
+    suspend fun launchAppByName(appName: String): ActionOutcome {
+        val clean = cleanAppQueryForMatching(appName)
+        when (val resolution = resolveLaunchableAppCandidate(appName)) {
+            is AppLaunchResolution.NotFound -> {
+                if ("facebook" in clean || "ফেসবুক" in clean) {
+                    return openBrowser("https://www.facebook.com")
+                }
+                if ("youtube" in clean || "ইউটিউব" in clean) {
+                    return openYouTube("")
+                }
+                return ActionOutcome.Failed("\"${clean.ifBlank { appName }}\" অ্যাপটি এই ফোনে ইনস্টল করা নেই।")
             }
-            return ActionOutcome.Failed("\"$appName\" অ্যাপটি ফোনে খুঁজে পাওয়া যায়নি।")
-        }
-        val launchIntent = context.packageManager.getLaunchIntentForPackage(match.second)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        } ?: return ActionOutcome.Failed("${match.first} সরাসরি খোলা যাচ্ছে না।")
 
-        return try {
-            context.startActivity(launchIntent)
-            ActionOutcome.Executed("${match.first} খোলা হয়েছে।")
-        } catch (e: Exception) {
-            ActionOutcome.Failed("${match.first} খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+            is AppLaunchResolution.Ambiguous -> {
+                val options = resolution.candidates.take(3).joinToString(", ") { it.first }
+                return ActionOutcome.Failed("কোন অ্যাপটি খুলতে চাও বুঝতে পারিনি ($options)। স্পষ্ট করে নাম বলো।")
+            }
+
+            is AppLaunchResolution.Matched -> {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(resolution.packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                } ?: return ActionOutcome.Failed("${resolution.appLabel} সরাসরি খোলা যাচ্ছে না।")
+
+                return try {
+                    context.startActivity(launchIntent)
+                    val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
+                    if (accessReady) {
+                        delay(650L)
+                        val fg = ScreenEngine.currentForegroundPackage().orEmpty()
+                        if (fg.isNotBlank() &&
+                            fg != resolution.packageName &&
+                            fg != context.packageName &&
+                            !fg.startsWith("com.android.systemui") &&
+                            !fg.contains("launcher", ignoreCase = true)
+                        ) {
+                            return ActionOutcome.Failed(
+                                "${resolution.appLabel} খোলার চেষ্টা করা হয়েছে, কিন্তু সামনে অন্য অ্যাপ ($fg) দেখা যাচ্ছে।"
+                            )
+                        }
+                    }
+                    ActionOutcome.Executed("${resolution.appLabel} খোলা হয়েছে।")
+                } catch (e: Exception) {
+                    ActionOutcome.Failed("${resolution.appLabel} খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
+                }
+            }
         }
     }
 
@@ -1152,112 +1175,305 @@ class ActionEngine(private val context: Context) {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    fun tryOfflineCommand(input: String, @Suppress("UNUSED_PARAMETER") isBengali: Boolean = true): AyraTurnPlan? {
-        val lower = input.lowercase().trim()
-        val ytSearchQuery = extractYouTubeSearchQuery(input)
-        if (ytSearchQuery != null) {
-            val reply = if (ytSearchQuery.isBlank()) {
-                "ঠিক আছে, ইউটিউব খুলছি।"
-            } else {
-                "ঠিক আছে, ইউটিউবে \"$ytSearchQuery\" সার্চ করছি।"
-            }
-            return AyraTurnPlan(
-                intent = AyraIntentType.OPEN_YOUTUBE,
-                replyText = reply,
-                responseLanguage = "bn",
-                urlOrQuery = ytSearchQuery
-            )
-        }
+    fun tryOfflineCommand(input: String, isBengali: Boolean = true): AyraTurnPlan? {
+        return matchOfflineCommand(input, isBengali)
+    }
 
-        return when {
-            ("সম্পূর্ণ বন্ধ" in lower || "নিজেকে বন্ধ" in lower || "অফ হয়ে যাও" in lower || "তুমি এখন অফ" in lower ||
-                "shut down" in lower || "shutdown" in lower || "goodnight ayra" in lower || "ভালো থেকো" in lower && "অফ" in lower) ->
-                AyraTurnPlan(AyraIntentType.FULL_SHUTDOWN, "", "bn")
-            ("চুপ থাকো" in lower || "এখন চুপ" in lower || "নীরব হও" in lower || "silent mode" in lower || "mute mode" in lower) ->
-                AyraTurnPlan(AyraIntentType.SILENT_MODE, "ঠিক আছে, এখন নীরব মোডে যাচ্ছি। প্রয়োজন হলে সরাসরি ডাকবে।", "bn", screenTargetText = "on")
-            ("নীরব মোড বন্ধ" in lower || "কথা বলো আবার" in lower || "unmute" in lower) ->
-                AyraTurnPlan(AyraIntentType.SILENT_MODE, "নীরব মোড বন্ধ করে ফিরে এসেছি।", "bn", screenTargetText = "off")
-            ("ঘুমিয়ে যাও" in lower || "স্লিপ মোড" in lower || "sleep mode" in lower || "pause ayra" in lower || "বিশ্রাম নাও" in lower) ->
-                AyraTurnPlan(AyraIntentType.SLEEP_MODE, "ঠিক আছে, আমি এখন স্লিপ মোডে যাচ্ছি। প্রয়োজন হলে Hey AYRA বলো।", "bn")
-            ("কাজ বন্ধ" in lower || "অটো স্ক্রল বন্ধ" in lower || "স্ক্রল বন্ধ" in lower || "stop task" in lower || "stop scrolling" in lower) ->
-                AyraTurnPlan(AyraIntentType.STOP_TASK, "চলমান অটোমেশন কাজ বন্ধ করছি।", "bn")
-            ("tiktok" in lower || "টিকটক" in lower) &&
-                ("ভিডিও" in lower || "স্ক্রল" in lower || "scroll" in lower || "পরের" in lower || "next" in lower) ->
-                AyraTurnPlan(AyraIntentType.TIKTOK_AUTO_SCROLL, "ঠিক আছে, টিকটক খুলে অটো স্ক্রল চালু করছি।", "bn", urlOrQuery = input)
-            ("tiktok" in lower || "টিকটক" in lower) &&
-                ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower || "চালু" in lower) ->
-                AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, টিকটক খুলছি।", "bn", targetAppOrContact = "TikTok")
-            ("আবহাওয়া" in lower || "weather" in lower || "তাপমাত্রা" in lower || "বৃষ্টি হবে" in lower) ->
-                AyraTurnPlan(AyraIntentType.WEATHER_INFO, "আবহাওয়ার লাইভ তথ্য দেখছি।", "bn", urlOrQuery = input)
-            ("কয়টা বাজে" in lower || "এখন কয়টা" in lower || "সময় কত" in lower || "what time" in lower || "আজকের তারিখ" in lower || "today's date" in lower) ->
-                AyraTurnPlan(AyraIntentType.CURRENT_TIME, "এখনকার সময় দেখছি।", "bn")
-            ("আজকের খবর" in lower || "সর্বশেষ খবর" in lower || "latest news" in lower || "সংবাদ" in lower) ->
-                AyraTurnPlan(AyraIntentType.NEWS_INFO, "খবর খুঁজে দেখছি।", "bn", urlOrQuery = input)
-            ("কল রিসিভ" in lower || "ফোন ধরো" in lower || "কল ধরো" in lower || "answer call" in lower || "pick up call" in lower) ->
-                AyraTurnPlan(AyraIntentType.ANSWER_CALL, "ফোন কল রিসিভ করার চেষ্টা করছি।", "bn")
-            ("সব setting" in lower || "সব সেটিং" in lower || "wake word" in lower || "অ্যাম্বিয়েন্ট" in lower ||
-                "proactive" in lower || "প্রোঅ্যাক্টিভ" in lower || "লো-এন্ড" in lower || "grok" in lower || "gemini" in lower) &&
-                ("দেখাও" in lower || "চালু" in lower || "বন্ধ" in lower || "অন" in lower || "অফ" in lower || "করো" in lower || "set" in lower) ->
-                AyraTurnPlan(AyraIntentType.SELF_SETTING_CONTROL, "সেটিংস সমন্বয় করছি।", "bn", screenTargetText = input)
-            ("facebook" in lower || "ফেসবুক" in lower) &&
-                ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower || "চালু" in lower) ->
-                AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, ফেসবুক খুলছি।", "bn", targetAppOrContact = "Facebook")
-            ("whatsapp" in lower || "হোয়াটসঅ্যাপ" in lower || "হোয়াটসঅ্যাপ" in lower) &&
-                ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower) &&
-                "message" !in lower && "মেসেজ" !in lower && "লিখে" !in lower && "call" !in lower && "কল" !in lower ->
-                AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, হোয়াটসঅ্যাপ খুলছি।", "bn", targetAppOrContact = "WhatsApp")
-            "chrome" in lower || "ক্রোম" in lower ||
-                (("browser" in lower || "ব্রাউজার" in lower) && ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower)) ->
-                AyraTurnPlan(AyraIntentType.OPEN_BROWSER, "ঠিক আছে, ব্রাউজার খুলছি।", "bn")
-            ("settings" in lower || "সেটিং" in lower) && ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower) ->
-                AyraTurnPlan(AyraIntentType.OPEN_SETTINGS, "অ্যান্ড্রয়েড সেটিংস খুলছি।", "bn")
-            ("camera" in lower || "ক্যামেরা" in lower) && ("open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower) ->
-                AyraTurnPlan(AyraIntentType.OPEN_CAMERA, "ক্যামেরা খুলছি।", "bn")
-            ("স্ক্রিন ক্যাপচার" in lower || "screen capture" in lower || "ক্যাপচার" in lower) &&
-                ("বন্ধ" in lower || "থামা" in lower || "stop" in lower) ->
-                AyraTurnPlan(AyraIntentType.STOP_SCREEN_CAPTURE, "স্ক্রিন ক্যাপচার বন্ধ করছি।", "bn")
-            ("পড়া বন্ধ" in lower || "স্ক্রিন পড়া বন্ধ" in lower || "পড়া থামা" in lower || "বলা থামা" in lower ||
-                "stop reading" in lower || "stop speaking" in lower) ->
-                AyraTurnPlan(AyraIntentType.STOP_READING, "স্ক্রিন পড়া বন্ধ করছি।", "bn")
-            "স্ক্রিনে কী" in lower || "স্ক্রিন পড়" in lower || "স্ক্রিনটা পড়" in lower || "এই পেজটা" in lower ||
-                "এই পেজে" in lower || "কী কী বাটন" in lower || "বাটন আছে" in lower || "কোনো error" in lower ||
-                "কোন error" in lower || "কোনো এরর" in lower || "নিচে স্ক্রল করে" in lower || "নিচে আর কী" in lower ||
-                "স্ক্রিনে আর কী" in lower || "read screen" in lower || "what is on screen" in lower ||
-                "what's on screen" in lower || "explain this screen" in lower || "list buttons" in lower ->
-                AyraTurnPlan(AyraIntentType.READ_SCREEN, "বর্তমান স্ক্রিন পড়ে দেখছি।", "bn", screenTargetText = input)
-            "battery" in lower || "ram" in lower || "device info" in lower || "phone info" in lower || "ব্যাটারি" in lower || "র‍্যাম" in lower || "ফোনের তথ্য" in lower ->
-                AyraTurnPlan(AyraIntentType.DEVICE_INFO, "ডিভাইসের তথ্য দেখছি।", "bn")
-            "internet" in lower || "wifi" in lower || "online" in lower || "network" in lower || "ইন্টারনেট" in lower || "নেটওয়ার্ক" in lower ->
-                AyraTurnPlan(AyraIntentType.CHECK_CONNECTIVITY, "ইন্টারনেট সংযোগ পরীক্ষা করছি।", "bn")
-            lower.startsWith("call ") -> {
-                val target = input.trim().substringAfter(" ").trim()
-                AyraTurnPlan(
-                    AyraIntentType.CALL_CONTACT,
-                    "$target-কে কল করার জন্য কন্টাক্ট খুঁজছি।",
-                    "bn",
-                    targetAppOrContact = target
-                )
-            }
-            lower.startsWith("open ") || lower.startsWith("launch ") -> {
-                val target = input.trim().substringAfter(" ").trim()
-                AyraTurnPlan(
-                    AyraIntentType.OPEN_APP,
-                    "$target অ্যাপটি খুঁজছি।",
-                    "bn",
-                    targetAppOrContact = target
-                )
-            }
-            else -> null
-        }
+    sealed interface AppLaunchResolution {
+        data class Matched(val appLabel: String, val packageName: String) : AppLaunchResolution
+        data class Ambiguous(val candidates: List<Pair<String, String>>) : AppLaunchResolution
+        data class NotFound(val query: String, val canonicalKnownAppMissing: Boolean = false) : AppLaunchResolution
     }
 
     companion object {
+        fun matchOfflineCommand(input: String, @Suppress("UNUSED_PARAMETER") isBengali: Boolean = true): AyraTurnPlan? {
+            val lower = input.lowercase().trim()
+            val ytSearchQuery = extractYouTubeSearchQuery(input)
+            if (ytSearchQuery != null) {
+                val reply = if (ytSearchQuery.isBlank()) {
+                    "ঠিক আছে, ইউটিউব খুলছি।"
+                } else {
+                    "ঠিক আছে, ইউটিউবে \"$ytSearchQuery\" সার্চ করছি।"
+                }
+                return AyraTurnPlan(
+                    intent = AyraIntentType.OPEN_YOUTUBE,
+                    replyText = reply,
+                    responseLanguage = "bn",
+                    urlOrQuery = ytSearchQuery
+                )
+            }
+
+            val hasOpenVerb = "open" in lower || "khulo" in lower || "kholo" in lower ||
+                "khule" in lower || "khul" in lower || "launch" in lower ||
+                "খোল" in lower || "খুলে" in lower || "খুইল্লা" in lower ||
+                "ওপেন" in lower || "চালু" in lower || "নিয়ে যা" in lower ||
+                "নিয়ে যা" in lower || "নিয়া যা" in lower || "নিয়া যাও" in lower ||
+                "যাও" in lower || "ঢুক" in lower
+
+            return when {
+                ("সম্পূর্ণ বন্ধ" in lower || "নিজেকে বন্ধ" in lower || "অফ হয়ে যাও" in lower || "তুমি এখন অফ" in lower ||
+                    "shut down" in lower || "shutdown" in lower || "goodnight ayra" in lower ||
+                    ("ভালো থেকো" in lower && "অফ" in lower)) ->
+                    AyraTurnPlan(AyraIntentType.FULL_SHUTDOWN, "", "bn")
+
+                ("ফ্লোটিং অর্ভ" in lower || "floating orb" in lower || ("অর্ভ" in lower && ("চালু" in lower || "বন্ধ" in lower || "অন" in lower || "অফ" in lower))) ->
+                    AyraTurnPlan(AyraIntentType.SELF_SETTING_CONTROL, "ফ্লোটিং অর্ভ সেটিংস পরিবর্তন করছি।", "bn", screenTargetText = input)
+
+                ("আমার সঙ্গে কথা বলো" in lower || "আমার সাথে কথা বলো" in lower ||
+                    "listening চালু" in lower || "লিসেনিং চালু" in lower ||
+                    "listening বন্ধ" in lower || "লিসেনিং বন্ধ" in lower ||
+                    "আবার শোনো" in lower || "কথা শোনা বন্ধ" in lower) ->
+                    AyraTurnPlan(AyraIntentType.SELF_SETTING_CONTROL, "ভয়েস লিসেনিং নিয়ন্ত্রণ করছি।", "bn", screenTargetText = input)
+
+                ("চুপ থাকো" in lower || "এখন চুপ" in lower || "নীরব হও" in lower || "silent mode" in lower || "mute mode" in lower) ->
+                    AyraTurnPlan(AyraIntentType.SILENT_MODE, "ঠিক আছে, এখন নীরব মোডে যাচ্ছি। প্রয়োজন হলে সরাসরি ডাকবে।", "bn", screenTargetText = "on")
+
+                ("নীরব মোড বন্ধ" in lower || "কথা বলো আবার" in lower || "unmute" in lower) ->
+                    AyraTurnPlan(AyraIntentType.SILENT_MODE, "নীরব মোড বন্ধ করে ফিরে এসেছি।", "bn", screenTargetText = "off")
+
+                ("ঘুমিয়ে যাও" in lower || "স্লিপ মোড" in lower || "sleep mode" in lower || "pause ayra" in lower || "বিশ্রাম নাও" in lower) ->
+                    AyraTurnPlan(AyraIntentType.SLEEP_MODE, "ঠিক আছে, আমি এখন স্লিপ মোডে যাচ্ছি। প্রয়োজন হলে Hey AYRA বলো।", "bn")
+
+                ("কাজ বন্ধ" in lower || "অটো স্ক্রল বন্ধ" in lower || "স্ক্রল বন্ধ" in lower || "stop task" in lower || "stop scrolling" in lower) ->
+                    AyraTurnPlan(AyraIntentType.STOP_TASK, "চলমান অটোমেশন কাজ বন্ধ করছি।", "bn")
+
+                ("ফোনে কী সমস্যা" in lower || "ফোনের সমস্যা" in lower || "সিস্টেম হেলথ" in lower || "সিস্টেম চেক" in lower ||
+                    "হেলথ চেক" in lower || "স্ট্যাটাস চেক" in lower || ("কোন এরর আছে" in lower && "অ্যাপ" in lower) ||
+                    "ভয়েস কাজ করছে না" in lower || "কথা শুনছ না" in lower || "কী অইছে" in lower || "কি অইছে" in lower ||
+                    "সমস্যা কী" in lower || "system health" in lower || "health check" in lower || "diagnose" in lower) ->
+                    AyraTurnPlan(
+                        AyraIntentType.SYSTEM_HEALTH_CHECK,
+                        "ঠিক আছে, তোমার ফোনের প্রয়োজনীয় সিস্টেম স্ট্যাটাস পরীক্ষা করছি।",
+                        "bn",
+                        screenTargetText = input
+                    )
+
+                ("tiktok" in lower || "টিকটক" in lower) &&
+                    ("ভিডিও" in lower || "স্ক্রল" in lower || "scroll" in lower || "পরের" in lower || "next" in lower) ->
+                    AyraTurnPlan(AyraIntentType.TIKTOK_AUTO_SCROLL, "ঠিক আছে, টিকটক খুলে অটো স্ক্রল চালু করছি।", "bn", urlOrQuery = input)
+
+                ("tiktok" in lower || "টিকটক" in lower || "টিকটকে" in lower || "টিকটকত" in lower) && hasOpenVerb ->
+                    AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, টিকটক খুলছি।", "bn", targetAppOrContact = "TikTok")
+
+                ("আবহাওয়া" in lower || "weather" in lower || "তাপমাত্রা" in lower || "বৃষ্টি হবে" in lower) ->
+                    AyraTurnPlan(AyraIntentType.WEATHER_INFO, "আবহাওয়ার লাইভ তথ্য দেখছি।", "bn", urlOrQuery = input)
+
+                ("কয়টা বাজে" in lower || "এখন কয়টা" in lower || "সময় কত" in lower || "what time" in lower || "আজকের তারিখ" in lower || "today's date" in lower) ->
+                    AyraTurnPlan(AyraIntentType.CURRENT_TIME, "এখনকার সময় দেখছি।", "bn")
+
+                ("আজকের খবর" in lower || "সর্বশেষ খবর" in lower || "latest news" in lower || "সংবাদ" in lower) ->
+                    AyraTurnPlan(AyraIntentType.NEWS_INFO, "খবর খুঁজে দেখছি।", "bn", urlOrQuery = input)
+
+                ("কল রিসিভ" in lower || "ফোন ধরো" in lower || "কল ধরো" in lower || "answer call" in lower || "pick up call" in lower) ->
+                    AyraTurnPlan(AyraIntentType.ANSWER_CALL, "ফোন কল রিসিভ করার চেষ্টা করছি।", "bn")
+
+                ("সব setting" in lower || "সব সেটিং" in lower || "wake word" in lower || "অ্যাম্বিয়েন্ট" in lower ||
+                    "proactive" in lower || "প্রোঅ্যাক্টিভ" in lower || "লো-এন্ড" in lower || "grok" in lower || "gemini" in lower) &&
+                    ("দেখাও" in lower || "চালু" in lower || "বন্ধ" in lower || "অন" in lower || "অফ" in lower || "করো" in lower || "set" in lower) ->
+                    AyraTurnPlan(AyraIntentType.SELF_SETTING_CONTROL, "সেটিংস সমন্বয় করছি।", "bn", screenTargetText = input)
+
+                ("facebook" in lower || "ফেসবুক" in lower || "ফেসবুকে" in lower) && hasOpenVerb ->
+                    AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, ফেসবুক খুলছি।", "bn", targetAppOrContact = "Facebook")
+
+                ("whatsapp" in lower || "হোয়াটসঅ্যাপ" in lower || "হোয়াটসঅ্যাপ" in lower) && hasOpenVerb &&
+                    "message" !in lower && "মেসেজ" !in lower && "লিখে" !in lower && "call" !in lower && "কল" !in lower ->
+                    AyraTurnPlan(AyraIntentType.OPEN_APP, "ঠিক আছে, হোয়াটসঅ্যাপ খুলছি।", "bn", targetAppOrContact = "WhatsApp")
+
+                "chrome" in lower || "ক্রোম" in lower ||
+                    (("browser" in lower || "ব্রাউজার" in lower) && hasOpenVerb) ->
+                    AyraTurnPlan(AyraIntentType.OPEN_BROWSER, "ঠিক আছে, ব্রাউজার খুলছি।", "bn")
+
+                ("settings" in lower || "সেটিং" in lower) && hasOpenVerb ->
+                    AyraTurnPlan(AyraIntentType.OPEN_SETTINGS, "অ্যান্ড্রয়েড সেটিংস খুলছি।", "bn")
+
+                ("camera" in lower || "ক্যামেরা" in lower) && hasOpenVerb ->
+                    AyraTurnPlan(AyraIntentType.OPEN_CAMERA, "ক্যামেরা খুলছি।", "bn")
+
+                ("স্ক্রিন ক্যাপচার" in lower || "screen capture" in lower || "ক্যাপচার" in lower) &&
+                    ("বন্ধ" in lower || "থামা" in lower || "stop" in lower) ->
+                    AyraTurnPlan(AyraIntentType.STOP_SCREEN_CAPTURE, "স্ক্রিন ক্যাপচার বন্ধ করছি।", "bn")
+
+                ("পড়া বন্ধ" in lower || "স্ক্রিন পড়া বন্ধ" in lower || "পড়া থামা" in lower || "বলা থামা" in lower ||
+                    "stop reading" in lower || "stop speaking" in lower) ->
+                    AyraTurnPlan(AyraIntentType.STOP_READING, "স্ক্রিন পড়া বন্ধ করছি।", "bn")
+
+                "স্ক্রিনে কী" in lower || "স্ক্রিন পড়" in lower || "স্ক্রিনটা পড়" in lower || "স্ক্রিনো" in lower ||
+                    "এই পেজটা" in lower || "এই পেজে" in lower || "কী কী বাটন" in lower || "বাটন আছে" in lower ||
+                    "কোনো error" in lower || "কোন error" in lower || "কোনো এরর" in lower || "নিচে স্ক্রল করে" in lower ||
+                    "নিচে আর কী" in lower || "স্ক্রিনে আর কী" in lower || "এখন কী করতে হবে" in lower ||
+                    "কী করতে হবে বলো" in lower || "কোন বাটনে" in lower || "read screen" in lower ||
+                    "what is on screen" in lower || "what's on screen" in lower || "explain this screen" in lower ||
+                    "list buttons" in lower ->
+                    AyraTurnPlan(AyraIntentType.READ_SCREEN, "ঠিক আছে, বর্তমান স্ক্রিনটি পরীক্ষা করছি।", "bn", screenTargetText = input)
+
+                "battery" in lower || "ram" in lower || "device info" in lower || "phone info" in lower || "ব্যাটারি" in lower || "র‍্যাম" in lower || "ফোনের তথ্য" in lower ->
+                    AyraTurnPlan(AyraIntentType.DEVICE_INFO, "ডিভাইসের তথ্য দেখছি।", "bn")
+
+                "internet" in lower || "wifi" in lower || "online" in lower || "network" in lower || "ইন্টারনেট" in lower || "নেটওয়ার্ক" in lower ->
+                    AyraTurnPlan(AyraIntentType.CHECK_CONNECTIVITY, "ইন্টারনেট সংযোগ পরীক্ষা করছি।", "bn")
+
+                lower.startsWith("call ") -> {
+                    val target = input.trim().substringAfter(" ").trim()
+                    AyraTurnPlan(
+                        AyraIntentType.CALL_CONTACT,
+                        "$target-কে কল করার জন্য কন্টাক্ট খুঁজছি।",
+                        "bn",
+                        targetAppOrContact = target
+                    )
+                }
+
+                lower.startsWith("open ") || lower.startsWith("launch ") -> {
+                    val target = input.trim().substringAfter(" ").trim()
+                    AyraTurnPlan(
+                        AyraIntentType.OPEN_APP,
+                        "$target অ্যাপটি খুঁজছি।",
+                        "bn",
+                        targetAppOrContact = target
+                    )
+                }
+
+                else -> {
+                    val naturalTarget = extractNaturalOpenAppTarget(input)
+                    if (naturalTarget.isNotBlank()) {
+                        AyraTurnPlan(
+                            AyraIntentType.OPEN_APP,
+                            "ঠিক আছে, $naturalTarget খুঁজছি।",
+                            "bn",
+                            targetAppOrContact = naturalTarget
+                        )
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
+
+        private val APP_QUERY_STOP_WORDS = listOf(
+            "একটু", "প্লিজ", "দয়া করে", "অ্যাপটা", "অ্যাপটি", "অ্যাপ",
+            "খুলে দাও", "খুইল্লা দে", "খোলো", "খুলো", "ওপেন করো", "ওপেন",
+            "চালু করো", "নিয়ে যাও", "নিয়ে যাও", "নিয়া যাও", "open", "launch", "app"
+        )
+
+        fun cleanAppQueryForMatching(raw: String): String {
+            var out = raw.lowercase().trim()
+            for (stop in APP_QUERY_STOP_WORDS) {
+                out = out.replace(stop, " ")
+            }
+            out = out
+                .replace(Regex("(টা|টি|তে|এতে|এ)$"), "")
+                .replace(Regex("[।,?!\"']+"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return out
+        }
+
+        fun resolveCanonicalAppAliases(rawQuery: String): List<String> {
+            val clean = cleanAppQueryForMatching(rawQuery)
+            if (clean.isBlank()) return emptyList()
+            val tokens = clean.split(' ').filter { it.isNotBlank() }.toSet()
+            return when {
+                "youtube" in tokens || "yt" in tokens || "ইউটিউব" in clean || "ইউটিউবে" in clean || "উটুব" in clean ->
+                    listOf("com.google.android.youtube")
+                "tiktok" in tokens || "টিকটক" in clean || "টিকটকে" in clean || "টিকটকত" in clean ->
+                    listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+                "facebook" in tokens || "fb" in tokens || "ফেসবুক" in clean || "ফেসবুকে" in clean ->
+                    listOf("com.facebook.katana", "com.facebook.lite")
+                "instagram" in tokens || "insta" in tokens || "ইনস্টাগ্রাম" in clean || "ইনস্টা" in clean ->
+                    listOf("com.instagram.android")
+                "whatsapp" in tokens || "wa" in tokens || "হোয়াটসঅ্যাপ" in clean || "হোয়াটসঅ্যাপ" in clean ->
+                    listOf("com.whatsapp", "com.whatsapp.w4b")
+                "messenger" in tokens || "মেসেঞ্জার" in clean ->
+                    listOf("com.facebook.orca", "com.facebook.mlite")
+                "telegram" in tokens || "টেলিগ্রাম" in clean ->
+                    listOf("org.telegram.messenger", "org.telegram.messenger.web")
+                "chrome" in tokens || "ক্রোম" in clean ->
+                    listOf("com.android.chrome")
+                "gmail" in tokens || "জিমেইল" in clean ->
+                    listOf("com.google.android.gm")
+                "maps" in tokens || "ম্যাপ" in clean || "ম্যাপস" in clean ->
+                    listOf("com.google.android.apps.maps")
+                "spotify" in tokens || "স্পটিফাই" in clean ->
+                    listOf("com.spotify.music")
+                "play store" in clean || "প্লে স্টোর" in clean ->
+                    listOf("com.android.vending")
+                else -> emptyList()
+            }
+        }
+
+        fun scoreAppCandidate(query: String, label: String, packageName: String): Int {
+            val q = cleanAppQueryForMatching(query)
+            if (q.isBlank()) return 0
+            val l = label.trim().lowercase()
+            val p = packageName.trim().lowercase()
+            if (l == q || p == q) return 100
+
+            val labelTokens = l.split(Regex("[^a-z0-9\\u0980-\\u09FF]+")).filter { it.isNotBlank() }
+            val queryTokens = q.split(Regex("[^a-z0-9\\u0980-\\u09FF]+")).filter { it.isNotBlank() }
+            if (queryTokens.isNotEmpty() && labelTokens.containsAll(queryTokens) && labelTokens.size == queryTokens.size) {
+                return 90
+            }
+            if (queryTokens.size == 1 && queryTokens.first() in labelTokens) {
+                return 80
+            }
+            if (q.length >= 3 && l.startsWith(q)) {
+                return 65
+            }
+            if (q.length >= 4 && l.contains(q)) {
+                return 50
+            }
+            return 0
+        }
+
+        fun selectBestLaunchableCandidate(
+            query: String,
+            candidates: List<Pair<String, String>>
+        ): AppLaunchResolution {
+            val scored = candidates
+                .map { pair -> pair to scoreAppCandidate(query, pair.first, pair.second) }
+                .filter { it.second > 0 }
+                .sortedByDescending { it.second }
+
+            if (scored.isEmpty()) {
+                return AppLaunchResolution.NotFound(query)
+            }
+            val topScore = scored.first().second
+            if (topScore >= 80) {
+                val top = scored.first().first
+                return AppLaunchResolution.Matched(top.first, top.second)
+            }
+            val tiedTop = scored.filter { it.second == topScore }.map { it.first }.distinctBy { it.second }
+            return if (tiedTop.size == 1) {
+                AppLaunchResolution.Matched(tiedTop.first().first, tiedTop.first().second)
+            } else {
+                AppLaunchResolution.Ambiguous(tiedTop)
+            }
+        }
+
+        fun extractNaturalOpenAppTarget(rawInput: String): String {
+            val trimmed = rawInput.trim()
+            val lower = trimmed.lowercase()
+            val triggers = listOf(
+                "খুলে দাও", "খুইল্লা দে", "ওপেন করো", "চালু করো", "খোলো", "খুলো",
+                "নিয়ে যাও", "নিয়ে যাও", "নিয়া যাও", "open koro", "khule dao", "kholo"
+            )
+            if (triggers.none { it in lower }) return ""
+            // Avoid catching screen / health / message / AI chat commands
+            if ("স্ক্রিন" in lower || "সেটিং" in lower || "মেসেজ" in lower || "সমস্যা" in lower || "কল" in lower) return ""
+
+            val cleaned = cleanAppQueryForMatching(trimmed)
+            return if (cleaned.length in 2..36 && cleaned.split(' ').size <= 3) cleaned else ""
+        }
+
         fun extractYouTubeSearchQuery(rawInput: String): String? {
             val lower = rawInput.lowercase().trim()
-            if ("youtube" !in lower && "ইউটিউব" !in lower) return null
+            if ("youtube" !in lower && "ইউটিউব" !in lower && "উটুব" !in lower) return null
 
-            val wantsSearch = "search" in lower || "সার্চ" in lower || "খোঁজ" in lower || "খুজ" in lower || "লিখে" in lower || "play" in lower
-            val wantsOpen = "open" in lower || "khulo" in lower || "kholo" in lower || "খোলো" in lower || "ওপেন" in lower || "চালু" in lower || "chalao" in lower
+            val wantsSearch = "search" in lower || "সার্চ" in lower || "খোঁজ" in lower ||
+                "খুজ" in lower || "লিখে" in lower || "play" in lower || "শোনাও" in lower || "দেখাও" in lower
+            val wantsOpen = "open" in lower || "khulo" in lower || "kholo" in lower || "khule" in lower ||
+                "খোল" in lower || "খুলে" in lower || "খুইল্লা" in lower || "ওপেন" in lower ||
+                "চালু" in lower || "chalao" in lower || "নিয়ে যা" in lower || "নিয়ে যা" in lower ||
+                "নিয়া যা" in lower || "যাও" in lower
             if (!wantsSearch && !wantsOpen) return null
             if (!wantsSearch) return ""
 

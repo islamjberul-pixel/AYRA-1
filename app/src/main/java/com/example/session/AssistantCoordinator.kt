@@ -46,6 +46,8 @@ import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.MemoryEngine
 import com.example.data.repository.ResponseStyle
 import com.example.data.repository.SettingsRepository
+import com.example.health.SystemHealthMonitor
+import com.example.health.SystemHealthReport
 import com.example.location.LocationFetchResult
 import com.example.location.LocationHelper
 import com.example.notification.NotificationBridge
@@ -89,11 +91,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "AssistantCoordinator"
 
 const val SPECIAL_PERMISSION_ACCESSIBILITY = "AYRA_ACCESSIBILITY_PERMISSION"
 const val SPECIAL_PERMISSION_MEDIA_PROJECTION = "AYRA_MEDIA_PROJECTION_PERMISSION"
+const val SPECIAL_PERMISSION_OVERLAY = "AYRA_OVERLAY_PERMISSION"
 
 sealed interface VoiceCloneUiState {
     data object Idle : VoiceCloneUiState
@@ -137,7 +141,8 @@ class AssistantCoordinator(
     val reminderManager: ReminderManager,
     val permissionManager: PermissionManager,
     val locationHelper: LocationHelper,
-    val sessionState: AssistantSessionStateHolder
+    val sessionState: AssistantSessionStateHolder,
+    private val systemHealthMonitor: SystemHealthMonitor? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -223,8 +228,14 @@ class AssistantCoordinator(
     private val _toastBanner = MutableStateFlow<String?>(null)
     val toastBanner: StateFlow<String?> = _toastBanner.asStateFlow()
 
+    val systemHealthReport: StateFlow<SystemHealthReport?> =
+        systemHealthMonitor?.latestReport ?: MutableStateFlow(null)
+
     private var initialized = false
     private var pendingGreetingRetry = false
+    private var voiceConversationLoopActive = false
+    private var consecutiveVoiceLoopErrors = 0
+    private var crossAppOrbHandoffActive = false
     private var activeAutomationJob: Job? = null
     private var proactiveIdleJob: Job? = null
     private var lastProactiveOfferedPkg: String = ""
@@ -242,6 +253,13 @@ class AssistantCoordinator(
         }
         voiceEngine.onRecognitionEnded = {
             syncAmbientAndWakeWordMonitor(settings.value)
+            val errState = voiceEngine.state.value
+            if (errState is VoiceUiState.Error) {
+                systemHealthMonitor?.recordError("SpeechRecognizer", errState.message)
+                // Prevent trapping the user in an infinite mic error chime loop
+                voiceConversationLoopActive = false
+                sessionState.setVoiceConversationActive(false)
+            }
         }
         refreshPermissions()
 
@@ -479,8 +497,25 @@ class AssistantCoordinator(
         _missingPermissionPrompt.value = null
     }
 
+    fun isCrossAppOrbHandoffActive(): Boolean {
+        return crossAppOrbHandoffActive ||
+            FloatingOrbService.isRunning.value ||
+            voiceConversationLoopActive
+    }
+
+    fun hideFloatingOrbOnly() {
+        crossAppOrbHandoffActive = false
+        sessionState.setFloatingOrbAutoActivatedReason(null)
+        scope.launch {
+            settingsRepo.setFloatingOrbEnabled(false)
+        }
+    }
+
     fun endAssistantSession() {
         pendingGreetingRetry = false
+        voiceConversationLoopActive = false
+        crossAppOrbHandoffActive = false
+        sessionState.setVoiceConversationActive(false)
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
         _isThinking.value = false
@@ -560,6 +595,8 @@ class AssistantCoordinator(
         lastUserInteractionAtMs = System.currentTimeMillis()
         val currentSettings = settings.value
         if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+            voiceConversationLoopActive = false
+            sessionState.setVoiceConversationActive(false)
             sessionState.startSession()
             val reason = "ভয়েস কমান্ড শুনতে মাইক্রোফোনের অনুমতি প্রয়োজন।"
             _missingPermissionPrompt.value = MissingPermissionPrompt(
@@ -572,30 +609,57 @@ class AssistantCoordinator(
 
         val isNew = sessionState.startSession()
         val snap = sessionState.snapshot.value
+        voiceConversationLoopActive = true
+        consecutiveVoiceLoopErrors = 0
+        sessionState.setVoiceConversationActive(true)
 
         val shouldGreet = greetIfFirstTurn &&
             currentSettings.onboardingCompleted &&
             currentSettings.greetingEnabled &&
+            !currentSettings.silentModeEnabled &&
             !snap.hasGreetedInSession &&
             (isNew || snap.phase == AssistantPhase.IDLE)
 
-        if (shouldGreet && currentSettings.autoSpeakResponses &&
-            (voiceEngine.ttsReady.value || voiceEngine.cartesiaClient.isConfigured())
-        ) {
-            triggerGreetingInternal(currentSettings) {
-                voiceEngine.startListening(preferredLocaleTag = "bn-BD") { recognizedText, _ ->
-                    sendMessage(recognizedText)
+        if (shouldGreet && currentSettings.autoSpeakResponses) {
+            scope.launch {
+                if (!voiceEngine.ttsReady.value && !voiceEngine.cartesiaClient.isConfigured()) {
+                    withTimeoutOrNull(1500L) {
+                        while (!voiceEngine.ttsReady.value && !voiceEngine.cartesiaClient.isConfigured()) {
+                            delay(80L)
+                        }
+                    }
+                }
+                val latestSettings = settings.value
+                val latestSnap = sessionState.snapshot.value
+                val voiceReadyNow = voiceEngine.ttsReady.value || voiceEngine.cartesiaClient.isConfigured()
+                if (voiceReadyNow && !latestSnap.hasGreetedInSession && !latestSnap.shutdownComplete) {
+                    triggerGreetingInternal(latestSettings) {
+                        if (voiceConversationLoopActive) {
+                            startVoiceListeningLoopTurn(forceRestart = true)
+                        }
+                    }
+                } else {
+                    startVoiceListeningLoopTurn(forceRestart = true)
                 }
             }
             return
         }
 
-        voiceEngine.startListening(preferredLocaleTag = "bn-BD") { recognizedText, _ ->
-            sendMessage(recognizedText)
+        startVoiceListeningLoopTurn(forceRestart = true)
+    }
+
+    private fun startVoiceListeningLoopTurn(forceRestart: Boolean = true) {
+        val snap = sessionState.snapshot.value
+        if (snap.shutdownComplete || snap.phase == AssistantPhase.SHUTDOWN) return
+        if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) return
+        voiceEngine.startListening(preferredLocaleTag = "bn-BD", forceRestart = forceRestart) { recognizedText, _ ->
+            sendMessage(recognizedText, fromVoiceTurn = true)
         }
     }
 
     fun stopVoiceInput() {
+        voiceConversationLoopActive = false
+        sessionState.setVoiceConversationActive(false)
         voiceEngine.stopListening()
     }
 
@@ -604,6 +668,8 @@ class AssistantCoordinator(
     }
 
     fun pauseVoiceSession() {
+        voiceConversationLoopActive = false
+        sessionState.setVoiceConversationActive(false)
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
         sessionState.setIdle(keepSessionActive = true)
@@ -891,12 +957,17 @@ class AssistantCoordinator(
         _pendingAttachment.value = null
     }
 
-    fun sendMessage(rawInput: String) {
+    fun sendMessage(rawInput: String, fromVoiceTurn: Boolean = false) {
         lastUserInteractionAtMs = System.currentTimeMillis()
         val text = rawInput.trim()
         val attachment = _pendingAttachment.value
         if (text.isBlank() && attachment == null) return
         if (_isThinking.value) return
+
+        if (fromVoiceTurn) {
+            voiceConversationLoopActive = true
+            sessionState.setVoiceConversationActive(true)
+        }
 
         sessionState.startSession()
         _pendingAttachment.value = null
@@ -1004,10 +1075,12 @@ class AssistantCoordinator(
                     )) {
                         StreamingChatResult.Success -> {
                             firebaseManager.reportAiResult(success = true)
+                            maybeResumeVoiceLoopAfterReply(isError = false)
                             return@launch
                         }
                         is StreamingChatResult.PartialFailure -> {
                             // Never re-run processTurn if partial text/speech already emitted to user!
+                            systemHealthMonitor?.recordError("AIStream", streamOutcome.message)
                             firebaseManager.reportAiResult(success = false, errorMessage = streamOutcome.message)
                             sessionState.setError(streamOutcome.message)
                             saveAndSpeakAssistantReply(streamOutcome.message, "bn", isError = true)
@@ -1025,6 +1098,7 @@ class AssistantCoordinator(
                         executeTurnPlan(outcome.plan)
                     }
                     is AiTurnOutcome.Error -> {
+                        systemHealthMonitor?.recordError("AIEngine", outcome.message)
                         firebaseManager.reportAiResult(success = false, errorMessage = outcome.message)
                         sessionState.setError(outcome.message)
                         saveAndSpeakAssistantReply(outcome.message, "bn", isError = true)
@@ -1040,6 +1114,7 @@ class AssistantCoordinator(
                     apiKeyStore.getKey(ApiProviderKey.OPTIONAL_AI),
                     apiKeyStore.getKey(ApiProviderKey.CARTESIA)
                 )
+                systemHealthMonitor?.recordError("AssistantCoordinator", safeErr)
                 sessionState.setError(safeErr)
                 saveAndSpeakAssistantReply(safeErr, "bn", isError = true)
             } finally {
@@ -1194,6 +1269,7 @@ class AssistantCoordinator(
             return
         }
 
+        val preferredUser = settings.value.userPreferredName.trim().ifBlank { "শাহী" }
         sessionState.setExecuting("কাজ চলছে...")
 
         when (plan.intent) {
@@ -1201,22 +1277,45 @@ class AssistantCoordinator(
 
             AyraIntentType.OPEN_APP -> {
                 val target = plan.targetAppOrContact.ifBlank { plan.urlOrQuery }
-                when (val outcome = actionEngine.launchAppByName(target)) {
-                    is ActionOutcome.Executed -> {
-                        actionSummary = outcome.message
-                        finalReply = outcome.message
-                        showSuccess = true
+                when (val match = actionEngine.resolveLaunchableAppCandidate(target)) {
+                    is ActionEngine.AppLaunchResolution.Matched -> {
+                        speakAckIfEnabled("ঠিক আছে $preferredUser, ${match.appLabel} খুলছি।")
+                        maybeAutoActivateFloatingOrb("${match.appLabel} খোলা হয়েছে")
+                        when (val outcome = actionEngine.launchAppByName(target)) {
+                            is ActionOutcome.Executed -> {
+                                actionSummary = outcome.message
+                                finalReply = outcome.message
+                                showSuccess = true
+                            }
+                            is ActionOutcome.Failed -> {
+                                actionSummary = outcome.reason
+                                finalReply = outcome.reason
+                                sessionState.setError(outcome.reason)
+                            }
+                            else -> Unit
+                        }
                     }
-                    is ActionOutcome.Failed -> {
-                        actionSummary = outcome.reason
-                        finalReply = outcome.reason
-                        sessionState.setError(outcome.reason)
+                    is ActionEngine.AppLaunchResolution.Ambiguous -> {
+                        val names = match.candidates.joinToString(" নাকি ") { it.first }
+                        actionSummary = "অ্যাপ নিশ্চিত করুন"
+                        finalReply = "আমি একাধিক অ্যাপ পেয়েছি: $names — কোনটি খুলতে চাও?"
                     }
-                    else -> Unit
+                    is ActionEngine.AppLaunchResolution.NotFound -> {
+                        actionSummary = "অ্যাপ পাওয়া যায়নি"
+                        finalReply = "তোমার ফোনে \"$target\" নামের কোনো অ্যাপ খুঁজে পাওয়া যায়নি।"
+                        sessionState.setError(finalReply)
+                    }
                 }
             }
 
             AyraIntentType.OPEN_YOUTUBE -> {
+                val ackText = if (plan.urlOrQuery.isNotBlank()) {
+                    "ঠিক আছে $preferredUser, ইউটিউবে খুঁজছি।"
+                } else {
+                    "ঠিক আছে $preferredUser, ইউটিউব খুলছি।"
+                }
+                speakAckIfEnabled(ackText)
+                maybeAutoActivateFloatingOrb("YouTube খোলা হয়েছে")
                 when (val outcome = actionEngine.openYouTube(plan.urlOrQuery)) {
                     is ActionOutcome.Executed -> {
                         actionSummary = outcome.message
@@ -1233,6 +1332,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.OPEN_BROWSER, AyraIntentType.OPEN_URL -> {
+                maybeAutoActivateFloatingOrb("ব্রাউজার খোলা হয়েছে")
                 when (val outcome = actionEngine.openBrowser(plan.urlOrQuery)) {
                     is ActionOutcome.Executed -> {
                         actionSummary = outcome.message
@@ -1249,6 +1349,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.OPEN_SETTINGS -> {
+                maybeAutoActivateFloatingOrb("সেটিংস খোলা হয়েছে")
                 when (val outcome = actionEngine.openSettings(plan.targetAppOrContact)) {
                     is ActionOutcome.Executed -> {
                         actionSummary = outcome.message
@@ -1265,6 +1366,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.OPEN_CAMERA -> {
+                maybeAutoActivateFloatingOrb("ক্যামেরা খোলা হয়েছে")
                 when (val outcome = actionEngine.openCamera()) {
                     is ActionOutcome.Executed -> {
                         actionSummary = outcome.message
@@ -1452,6 +1554,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.READ_SCREEN -> {
+                speakAckIfEnabled("ঠিক আছে $preferredUser, তোমার স্ক্রিনটি পরীক্ষা করছি।")
                 handleScreenUnderstanding(plan.screenTargetText.ifBlank { plan.replyText })
                 return
             }
@@ -1556,6 +1659,7 @@ class AssistantCoordinator(
 
             AyraIntentType.WEB_SEARCH -> {
                 val query = plan.urlOrQuery.ifBlank { plan.targetAppOrContact }
+                speakAckIfEnabled("ঠিক আছে $preferredUser, ওয়েবে খুঁজে দেখছি।")
                 when (val searchRes = webSearchService.search(query, settings.value)) {
                     is WebSearchResult.Success -> {
                         val lines = searchRes.hits.joinToString("\n\n") { hit ->
@@ -1579,6 +1683,8 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.TIKTOK_AUTO_SCROLL -> {
+                speakAckIfEnabled("ঠিক আছে $preferredUser, টিকটক খুলছি।")
+                maybeAutoActivateFloatingOrb("TikTok অটো-স্ক্রল")
                 startTikTokAutoScrollLoop()
                 return
             }
@@ -1595,6 +1701,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.WEATHER_INFO -> {
+                speakAckIfEnabled("ঠিক আছে $preferredUser, লাইভ আবহাওয়া পরীক্ষা করছি।")
                 when (val weatherRes = liveInfoService.fetchLiveWeather(plan.urlOrQuery.ifBlank { plan.replyText })) {
                     is LiveWeatherResult.Success -> {
                         actionSummary = "লাইভ আবহাওয়া (${weatherRes.locationLabel})"
@@ -1616,6 +1723,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.NEWS_INFO -> {
+                speakAckIfEnabled("ঠিক আছে $preferredUser, সর্বশেষ সংবাদ দেখছি।")
                 when (val newsRes = liveInfoService.fetchLiveNews(plan.urlOrQuery, settings.value)) {
                     is LiveNewsResult.Success -> {
                         actionSummary = "সর্বশেষ সংবাদ"
@@ -1646,6 +1754,31 @@ class AssistantCoordinator(
                         actionSummary = "অনুমতি সেটিংস"
                         finalReply = settingOutcome.bengaliReply
                         showSuccess = true
+                    }
+                    is SelfSettingOutcome.FloatingOrbAction -> {
+                        if (settingOutcome.enableOrb) {
+                            maybeAutoActivateFloatingOrb("ব্যবহারকারীর অনুরোধে ফ্লোটিং অর্ভ")
+                        } else {
+                            hideFloatingOrbOnly()
+                            FloatingOrbService.stop(appContext)
+                        }
+                        actionSummary = "ফ্লোটিং অর্ভ"
+                        finalReply = settingOutcome.bengaliReply
+                        showSuccess = true
+                    }
+                    is SelfSettingOutcome.VoiceSessionAction -> {
+                        if (settingOutcome.enableListening) {
+                            actionSummary = "ভয়েস লিসেনিং চালু"
+                            finalReply = settingOutcome.bengaliReply
+                            showSuccess = true
+                            voiceConversationLoopActive = true
+                            sessionState.setVoiceConversationActive(true)
+                        } else {
+                            stopVoiceInput()
+                            actionSummary = "ভয়েস লিসেনিং বন্ধ"
+                            finalReply = settingOutcome.bengaliReply
+                            showSuccess = true
+                        }
                     }
                 }
             }
@@ -1687,6 +1820,12 @@ class AssistantCoordinator(
                     "তোমার ডিভাইস এখন অফলাইনে আছে।"
                 }
                 showSuccess = true
+            }
+
+            AyraIntentType.SYSTEM_HEALTH_CHECK -> {
+                speakAckIfEnabled("ঠিক আছে $preferredUser, তোমার ফোনের প্রয়োজনীয় সিস্টেম স্ট্যাটাস পরীক্ষা করছি।")
+                handleSystemHealthCheck(attemptRecovery = true)
+                return
             }
         }
 
@@ -1762,6 +1901,8 @@ class AssistantCoordinator(
     }
 
     fun enterSilentMode() {
+        voiceConversationLoopActive = false
+        sessionState.setVoiceConversationActive(false)
         scope.launch {
             settingsRepo.setSilentModeEnabled(true)
             voiceEngine.stopSpeaking()
@@ -1793,6 +1934,8 @@ class AssistantCoordinator(
     }
 
     fun enterSleepMode() {
+        voiceConversationLoopActive = false
+        sessionState.setVoiceConversationActive(false)
         stopActiveAutomationTask()
         proactiveIdleJob?.cancel()
         voiceEngine.stopListening()
@@ -1821,6 +1964,9 @@ class AssistantCoordinator(
     }
 
     fun performGracefulFullShutdown() {
+        voiceConversationLoopActive = false
+        crossAppOrbHandoffActive = false
+        sessionState.setVoiceConversationActive(false)
         stopActiveAutomationTask()
         proactiveIdleJob?.cancel()
         voiceEngine.stopListening()
@@ -1974,6 +2120,9 @@ class AssistantCoordinator(
         showSuccessPulse: Boolean = false,
         proactive: Boolean = false
     ) {
+        if (isError) {
+            systemHealthMonitor?.recordError(actionSummary ?: "Assistant", reply)
+        }
         conversationRepo.addMessage(
             ChatMessageEntity(
                 role = "assistant",
@@ -1983,9 +2132,12 @@ class AssistantCoordinator(
                 isError = isError
             )
         )
+        _isThinking.value = false
+        _streamingText.value = null
+
         if (!isError && showSuccessPulse) {
             sessionState.setSuccess(actionSummary?.take(48) ?: "সম্পন্ন হয়েছে")
-            delay(650L)
+            delay(450L)
         }
         val currentSettings = settings.value
         val curSnap = sessionState.snapshot.value
@@ -1994,11 +2146,161 @@ class AssistantCoordinator(
                 curSnap.phase == AssistantPhase.SLEEPING ||
                 curSnap.shutdownComplete
             )
-        // Voice Error Messages also use Female Voice per policy unless silent/suppressed
         if (currentSettings.autoSpeakResponses && !suppressProactiveVoice) {
-            speakWithSettings(reply, currentSettings)
-        } else if (!isError) {
-            sessionState.setIdle()
+            speakWithSettings(reply, currentSettings) {
+                if (!proactive) {
+                    maybeResumeVoiceLoopAfterReply(isError)
+                }
+            }
+        } else {
+            if (!isError) {
+                sessionState.setIdle()
+            }
+            if (!proactive) {
+                maybeResumeVoiceLoopAfterReply(isError)
+            }
+        }
+    }
+
+    private fun maybeResumeVoiceLoopAfterReply(isError: Boolean) {
+        if (isError) {
+            consecutiveVoiceLoopErrors++
+            if (consecutiveVoiceLoopErrors >= 2) {
+                voiceConversationLoopActive = false
+                sessionState.setVoiceConversationActive(false)
+                return
+            }
+        } else {
+            consecutiveVoiceLoopErrors = 0
+        }
+        if (!voiceConversationLoopActive) return
+        val st = settings.value
+        val snap = sessionState.snapshot.value
+        if (st.silentModeEnabled ||
+            snap.shutdownComplete ||
+            snap.phase in setOf(AssistantPhase.SILENT, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) ||
+            _isThinking.value ||
+            _missingPermissionPrompt.value != null ||
+            !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO) ||
+            voiceEngine.isCurrentlyListening
+        ) {
+            return
+        }
+        scope.launch {
+            delay(220L)
+            val latest = sessionState.snapshot.value
+            if (voiceConversationLoopActive &&
+                !settings.value.silentModeEnabled &&
+                !latest.shutdownComplete &&
+                latest.phase !in setOf(AssistantPhase.SILENT, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) &&
+                !_isThinking.value &&
+                !voiceEngine.isCurrentlyListening
+            ) {
+                startVoiceListeningLoopTurn(forceRestart = false)
+            }
+        }
+    }
+
+    private suspend fun speakAckIfEnabled(ack: String) {
+        val st = settings.value
+        if (!st.autoSpeakResponses || st.silentModeEnabled || ack.isBlank()) return
+        _isThinking.value = false
+        voiceEngine.speakAndAwait(
+            text = ack,
+            languageTag = "bn",
+            preferredVoiceName = st.preferredVoiceName,
+            preferredCartesiaVoiceId = st.effectiveCartesiaVoiceId(),
+            ttsModelId = st.cartesiaTtsModelId,
+            isCustomVoiceActive = st.isCustomVoiceActive,
+            speechSpeed = st.voiceSpeed,
+            allowRepeat = true,
+            onCartesiaDefaultResolved = { chosen ->
+                scope.launch {
+                    settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
+                }
+            }
+        )
+    }
+
+    private fun maybeAutoActivateFloatingOrb(reasonLabel: String) {
+        val snap = sessionState.snapshot.value
+        if (snap.shutdownComplete || snap.phase == AssistantPhase.SHUTDOWN) return
+        crossAppOrbHandoffActive = true
+        if (permissionManager.isOverlayGranted()) {
+            scope.launch {
+                if (!settings.value.floatingOrbEnabled) {
+                    settingsRepo.setFloatingOrbEnabled(true)
+                }
+            }
+            sessionState.startSession()
+            sessionState.setFloatingOrbAutoActivatedReason(reasonLabel)
+            FloatingOrbService.start(appContext)
+        } else {
+            sessionState.setFloatingOrbAutoActivatedReason(null)
+            _missingPermissionPrompt.value = MissingPermissionPrompt(
+                permission = SPECIAL_PERMISSION_OVERLAY,
+                reason = "অন্য অ্যাপের ওপর ফ্লোটিং অর্ভ চালু রাখতে Display over other apps অনুমতি দিন।"
+            )
+        }
+    }
+
+    fun runSystemHealthCheck(attemptRecovery: Boolean = false) {
+        scope.launch {
+            handleSystemHealthCheck(attemptRecovery = attemptRecovery, speakResult = false)
+        }
+    }
+
+    fun clearSystemDiagnostics() {
+        systemHealthMonitor?.clearLogs()
+        scope.launch {
+            systemHealthMonitor?.runFullDiagnostics(settings.value, probeDns = false)
+            _toastBanner.value = "সিস্টেম ডায়াগনস্টিক লগ পরিষ্কার করা হয়েছে।"
+        }
+    }
+
+    fun openBatteryOptimizationSettings() {
+        val intent = systemHealthMonitor?.buildBatteryOptimizationDirectIntent()
+            ?: permissionManager.buildSettingsIntent(PermissionKind.BATTERY_OPTIMIZATION_SETTINGS)
+        runCatching {
+            appContext.startActivity(intent)
+        }.onFailure {
+            openPermissionSettings(PermissionKind.BATTERY_OPTIMIZATION_SETTINGS)
+        }
+    }
+
+    private suspend fun handleSystemHealthCheck(
+        attemptRecovery: Boolean = true,
+        speakResult: Boolean = true
+    ) {
+        val monitor = systemHealthMonitor ?: return
+        val recoveryPrefix = if (attemptRecovery) {
+            monitor.attemptSafeAutoRecovery(settings.value)
+        } else {
+            monitor.runFullDiagnostics(settings.value, probeDns = true).spokenSummaryBn
+        }
+        val report = monitor.latestReport.value ?: monitor.runFullDiagnostics(settings.value, probeDns = true)
+        sessionState.updateSystemHealthSummary(report.spokenSummaryBn)
+        if (speakResult) {
+            conversationRepo.addMessage(
+                ChatMessageEntity(
+                    role = "assistant",
+                    text = report.summaryBn,
+                    languageTag = "bn",
+                    actionSummary = "সিস্টেম হেলথ রিপোর্ট"
+                )
+            )
+            _isThinking.value = false
+            _streamingText.value = null
+            if (settings.value.autoSpeakResponses && !settings.value.silentModeEnabled) {
+                speakWithSettings(recoveryPrefix, settings.value) {
+                    maybeResumeVoiceLoopAfterReply(isError = false)
+                }
+            } else {
+                sessionState.setIdle()
+                maybeResumeVoiceLoopAfterReply(isError = false)
+            }
+        } else {
+            _toastBanner.value = "সিস্টেম হেলথ পরীক্ষা সম্পন্ন হয়েছে (${report.errorCount} ত্রুটি, ${report.warningCount} সতর্কতা)।"
         }
     }
 

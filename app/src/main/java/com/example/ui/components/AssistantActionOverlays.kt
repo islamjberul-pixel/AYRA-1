@@ -39,6 +39,7 @@ import com.example.action.PendingSensitiveAction
 import com.example.session.MissingPermissionPrompt
 import com.example.session.SPECIAL_PERMISSION_ACCESSIBILITY
 import com.example.session.SPECIAL_PERMISSION_MEDIA_PROJECTION
+import com.example.session.SPECIAL_PERMISSION_OVERLAY
 import com.example.ui.theme.AyraCyanHighlight
 import com.example.ui.theme.AyraGraphiteBright
 import com.example.ui.theme.AyraMetallicPurple
@@ -62,6 +63,7 @@ fun AssistantActionOverlays(
     onMicPermissionGranted: (() -> Unit)? = null,
     onRequestAccessibilityPermission: (() -> Unit)? = null,
     onRequestScreenCapturePermission: (() -> Unit)? = null,
+    onRequestOverlayPermission: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val micLauncher = rememberLauncherForActivityResult(
@@ -213,6 +215,10 @@ fun AssistantActionOverlays(
                                     SPECIAL_PERMISSION_MEDIA_PROJECTION -> {
                                         onDismissPermissionPrompt()
                                         onRequestScreenCapturePermission?.invoke()
+                                    }
+                                    SPECIAL_PERMISSION_OVERLAY -> {
+                                        onDismissPermissionPrompt()
+                                        onRequestOverlayPermission?.invoke()
                                     }
                                     Manifest.permission.RECORD_AUDIO ->
                                         micLauncher.launch(prompt.permission)

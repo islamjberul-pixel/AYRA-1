@@ -27,6 +27,10 @@ data class AssistantSessionSnapshot(
     val isMicrophoneLive: Boolean = false,
     val statusText: String = "",
     val liveCaptionText: String = "",
+    val livePartialTranscript: String = "",
+    val liveFinalTranscript: String = "",
+    val isTranscriptFinal: Boolean = false,
+    val transcriptHeader: String = "",
     val lipSyncFrame: LipSyncFrame = LipSyncFrame(),
     val errorText: String? = null,
     val hasGreetedInSession: Boolean = false,
@@ -35,7 +39,10 @@ data class AssistantSessionSnapshot(
     val isWakeWordActive: Boolean = false,
     val isProactiveWatching: Boolean = false,
     val isTaskRunning: Boolean = false,
+    val isVoiceConversationActive: Boolean = false,
     val activeProviderLabel: String = "Gemini",
+    val latestSystemHealthSummary: String = "",
+    val floatingOrbAutoActivatedReason: String? = null,
     val shutdownComplete: Boolean = false
 )
 
@@ -72,6 +79,10 @@ class AssistantSessionStateHolder {
                 isMicrophoneLive = false,
                 statusText = if (current.isSilentMode) "নীরব মোড চালু" else "",
                 liveCaptionText = "",
+                livePartialTranscript = "",
+                liveFinalTranscript = "",
+                isTranscriptFinal = false,
+                transcriptHeader = "",
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 hasGreetedInSession = false,
@@ -80,7 +91,10 @@ class AssistantSessionStateHolder {
                 isWakeWordActive = current.isWakeWordActive,
                 isProactiveWatching = current.isProactiveWatching,
                 isTaskRunning = false,
+                isVoiceConversationActive = false,
                 activeProviderLabel = current.activeProviderLabel,
+                latestSystemHealthSummary = current.latestSystemHealthSummary,
+                floatingOrbAutoActivatedReason = null,
                 shutdownComplete = false
             )
         }
@@ -90,18 +104,83 @@ class AssistantSessionStateHolder {
         _snapshot.update { it.copy(hasGreetedInSession = true) }
     }
 
+    fun setVoiceConversationActive(active: Boolean) {
+        _snapshot.update { it.copy(isVoiceConversationActive = active) }
+    }
+
+    fun clearTranscript() {
+        _snapshot.update {
+            it.copy(
+                livePartialTranscript = "",
+                liveFinalTranscript = "",
+                isTranscriptFinal = false,
+                transcriptHeader = ""
+            )
+        }
+    }
+
+    fun updatePartialTranscript(text: String, rmsDb: Float = 0f) {
+        val cleaned = normalizePartialTranscript(text)
+        val normalizedRms = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
+        _snapshot.update { current ->
+            current.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.LISTENING,
+                micRmsNormalized = if (rmsDb != 0f) normalizedRms else current.micRmsNormalized,
+                isMicrophoneLive = true,
+                statusText = cleaned,
+                liveCaptionText = "",
+                livePartialTranscript = cleaned,
+                liveFinalTranscript = if (cleaned.isNotBlank()) "" else current.liveFinalTranscript,
+                isTranscriptFinal = false,
+                transcriptHeader = if (cleaned.isNotBlank()) HEADER_LISTENING_PARTIAL else "",
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
+    fun finalizeTranscript(text: String) {
+        val cleaned = normalizePartialTranscript(text)
+        _snapshot.update { current ->
+            current.copy(
+                livePartialTranscript = "",
+                liveFinalTranscript = cleaned,
+                isTranscriptFinal = cleaned.isNotBlank(),
+                transcriptHeader = if (cleaned.isNotBlank()) HEADER_FINAL_COMMAND else "",
+                statusText = if (cleaned.isNotBlank()) cleaned else current.statusText
+            )
+        }
+    }
+
     fun setListening(partialText: String = "", rmsDb: Float = 0f) {
         // Android SpeechRecognizer typically outputs -2 dB to +10 dB; normalize cleanly to [0f, 1f]
         val normalized = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
-        _snapshot.update {
-            it.copy(
+        val cleanedPartial = normalizePartialTranscript(partialText)
+        _snapshot.update { current ->
+            val enteringListening = current.phase != AssistantPhase.LISTENING
+            val nextPartial = when {
+                cleanedPartial.isNotBlank() -> cleanedPartial
+                enteringListening -> ""
+                else -> current.livePartialTranscript
+            }
+            val nextHeader = when {
+                nextPartial.isNotBlank() -> HEADER_LISTENING_PARTIAL
+                enteringListening -> ""
+                else -> current.transcriptHeader
+            }
+            current.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.LISTENING,
                 micRmsNormalized = normalized,
                 speakingEnergy = 0f,
                 isMicrophoneLive = true,
-                statusText = partialText,
+                statusText = nextPartial,
                 liveCaptionText = "",
+                livePartialTranscript = nextPartial,
+                liveFinalTranscript = if (enteringListening || nextPartial.isNotBlank()) "" else current.liveFinalTranscript,
+                isTranscriptFinal = if (enteringListening || nextPartial.isNotBlank()) false else current.isTranscriptFinal,
+                transcriptHeader = nextHeader,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 shutdownComplete = false
@@ -225,8 +304,13 @@ class AssistantSessionStateHolder {
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
                 isSilentMode = true,
+                isVoiceConversationActive = false,
                 statusText = status,
                 liveCaptionText = "",
+                livePartialTranscript = "",
+                liveFinalTranscript = "",
+                isTranscriptFinal = false,
+                transcriptHeader = "",
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 shutdownComplete = false
@@ -244,8 +328,13 @@ class AssistantSessionStateHolder {
                 isMicrophoneLive = false,
                 isAmbientListening = false,
                 isTaskRunning = false,
+                isVoiceConversationActive = false,
                 statusText = status,
                 liveCaptionText = "",
+                livePartialTranscript = "",
+                liveFinalTranscript = "",
+                isTranscriptFinal = false,
+                transcriptHeader = "",
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 shutdownComplete = false
@@ -263,6 +352,10 @@ class AssistantSessionStateHolder {
                 isMicrophoneLive = false,
                 statusText = status,
                 liveCaptionText = "",
+                livePartialTranscript = "",
+                liveFinalTranscript = "",
+                isTranscriptFinal = false,
+                transcriptHeader = "",
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 hasGreetedInSession = false,
@@ -271,10 +364,21 @@ class AssistantSessionStateHolder {
                 isWakeWordActive = false,
                 isProactiveWatching = false,
                 isTaskRunning = false,
+                isVoiceConversationActive = false,
                 activeProviderLabel = current.activeProviderLabel,
+                latestSystemHealthSummary = current.latestSystemHealthSummary,
+                floatingOrbAutoActivatedReason = null,
                 shutdownComplete = true
             )
         }
+    }
+
+    fun updateSystemHealthSummary(summary: String) {
+        _snapshot.update { it.copy(latestSystemHealthSummary = summary.trim()) }
+    }
+
+    fun setFloatingOrbAutoActivatedReason(reason: String?) {
+        _snapshot.update { it.copy(floatingOrbAutoActivatedReason = reason?.trim()?.takeIf { r -> r.isNotBlank() }) }
     }
 
     fun updateOperationalFlags(
@@ -283,7 +387,8 @@ class AssistantSessionStateHolder {
         isWakeWordActive: Boolean? = null,
         isProactiveWatching: Boolean? = null,
         isTaskRunning: Boolean? = null,
-        activeProviderLabel: String? = null
+        activeProviderLabel: String? = null,
+        isVoiceConversationActive: Boolean? = null
     ) {
         _snapshot.update { current ->
             current.copy(
@@ -292,6 +397,7 @@ class AssistantSessionStateHolder {
                 isWakeWordActive = isWakeWordActive ?: current.isWakeWordActive,
                 isProactiveWatching = isProactiveWatching ?: current.isProactiveWatching,
                 isTaskRunning = isTaskRunning ?: current.isTaskRunning,
+                isVoiceConversationActive = isVoiceConversationActive ?: current.isVoiceConversationActive,
                 activeProviderLabel = activeProviderLabel ?: current.activeProviderLabel
             )
         }
@@ -320,6 +426,38 @@ class AssistantSessionStateHolder {
                 },
                 errorText = null
             )
+        }
+    }
+
+    companion object {
+        const val HEADER_LISTENING_PARTIAL = "তুমি বলছো:"
+        const val HEADER_FINAL_COMMAND = "তোমার নির্দেশ:"
+
+        fun normalizePartialTranscript(raw: String): String {
+            val collapsed = raw
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (collapsed.isBlank()) return ""
+            // Collapse immediate stutters emitted by Android SpeechRecognizer partial hypotheses
+            val words = collapsed.split(' ')
+            val deduped = ArrayList<String>(words.size)
+            for (word in words) {
+                val prev = deduped.lastOrNull()
+                if (prev == null || !prev.equals(word, ignoreCase = true)) {
+                    deduped.add(word)
+                }
+            }
+            return deduped.joinToString(" ").trim()
+        }
+
+        fun buildTranscriptCardText(snapshot: AssistantSessionSnapshot): String {
+            return when {
+                snapshot.livePartialTranscript.isNotBlank() && !snapshot.isTranscriptFinal ->
+                    "${HEADER_LISTENING_PARTIAL}\n\"${snapshot.livePartialTranscript}\""
+                snapshot.liveFinalTranscript.isNotBlank() ->
+                    "${HEADER_FINAL_COMMAND}\n\"${snapshot.liveFinalTranscript}\""
+                else -> ""
+            }
         }
     }
 }

@@ -348,7 +348,7 @@ class AyraCoreRobolectricTest {
     }
 
     @Test
-    fun `action engine launches registered app and handles missing app honestly`() {
+    fun `action engine launches registered app and handles missing app honestly`() = runTest {
         val actionEngine = ActionEngine(context)
         val missing = actionEngine.launchAppByName("NonExistentAppXYZ")
         assertTrue(missing is ActionOutcome.Failed)

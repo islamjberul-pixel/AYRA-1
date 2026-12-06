@@ -18,12 +18,15 @@ import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -40,6 +43,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.session.AssistantPhase
 import com.example.session.AssistantSessionSnapshot
+import com.example.session.AssistantSessionStateHolder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +64,7 @@ class FloatingOrbService : Service() {
     private var windowManager: WindowManager? = null
     private var orbContainer: LinearLayout? = null
     private var orbCanvasView: FloatingOrbCanvasView? = null
+    private var transcriptPillView: TextView? = null
     private var closeBadgeView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var edgeSnapAnimator: ValueAnimator? = null
@@ -78,6 +83,12 @@ class FloatingOrbService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 app?.assistantCoordinator?.endAssistantSession()
+                detachOrbOverlay()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_HIDE_ORB -> {
+                app?.assistantCoordinator?.hideFloatingOrbOnly()
                 detachOrbOverlay()
                 stopSelf()
                 return START_NOT_STICKY
@@ -204,10 +215,11 @@ class FloatingOrbService : Service() {
 
     private fun syncForegroundTypeAndNotification(snapshot: AssistantSessionSnapshot) {
         val notif = buildNotification(snapshot)
+        val wantMic = (snapshot.isMicrophoneLive || snapshot.isAmbientListening || snapshot.isWakeWordActive) &&
+            !snapshot.shutdownComplete &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val wantMic = (snapshot.isMicrophoneLive || snapshot.isAmbientListening || snapshot.isWakeWordActive) &&
-                !snapshot.shutdownComplete &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val desiredType = if (wantMic) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
@@ -221,6 +233,24 @@ class FloatingOrbService : Service() {
                     runCatching {
                         startForeground(ORB_NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                         activeForegroundType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    }
+                }
+                return
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val desiredType = if (wantMic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+            if (activeForegroundType != desiredType) {
+                runCatching {
+                    if (desiredType != 0) {
+                        startForeground(ORB_NOTIFICATION_ID, notif, desiredType)
+                    } else {
+                        startForeground(ORB_NOTIFICATION_ID, notif)
+                    }
+                    activeForegroundType = desiredType
+                }.onFailure {
+                    runCatching {
+                        startForeground(ORB_NOTIFICATION_ID, notif)
+                        activeForegroundType = 0
                     }
                 }
                 return
@@ -342,6 +372,29 @@ class FloatingOrbService : Service() {
         }
         ensureOrbAttached()
         orbCanvasView?.updateSnapshot(snapshot)
+        updateFloatingTranscriptPill(snapshot)
+    }
+
+    private fun updateFloatingTranscriptPill(snapshot: AssistantSessionSnapshot) {
+        val pill = transcriptPillView ?: return
+        val formattedTranscript = AssistantSessionStateHolder.buildTranscriptCardText(snapshot)
+        val displayText = when {
+            formattedTranscript.isNotBlank() -> formattedTranscript
+            snapshot.phase == AssistantPhase.LISTENING -> "শুনছি..."
+            snapshot.phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
+            snapshot.phase == AssistantPhase.EXECUTING -> snapshot.statusText.ifBlank { "কাজ চলছে..." }
+            snapshot.phase == AssistantPhase.SPEAKING ->
+                snapshot.liveCaptionText.ifBlank { snapshot.statusText }.take(90)
+            snapshot.phase == AssistantPhase.ERROR ->
+                snapshot.errorText?.take(80).orEmpty()
+            else -> ""
+        }
+        if (displayText.isBlank()) {
+            pill.visibility = View.GONE
+        } else {
+            pill.text = displayText
+            pill.visibility = View.VISIBLE
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -381,8 +434,40 @@ class FloatingOrbService : Service() {
         }
 
         val orbView = FloatingOrbCanvasView(this).apply {
-            contentDescription = "AYRA AI ভাসমান অর্ভ"
+            contentDescription = "AYRA AI ভাসমান অর্ভ — ট্যাপ করে কথা বলুন, ডাবল ট্যাপে অ্যাপ খুলুন"
             layoutParams = LinearLayout.LayoutParams(orbSizePx, orbSizePx)
+        }
+
+        val transcriptBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 14f * density
+            setColor(Color.parseColor("#DC0E1428"))
+            setStroke((1.2f * density).toInt(), Color.parseColor("#995CE1FF"))
+        }
+
+        val transcriptPill = TextView(this).apply {
+            visibility = View.GONE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor("#F1F5F9"))
+            maxWidth = (220 * density).toInt()
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setPadding((10 * density).toInt(), (5 * density).toInt(), (10 * density).toInt(), (5 * density).toInt())
+            background = transcriptBg
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (4 * density).toInt()
+            }
+        }
+
+        val closeBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 12f * density
+            setColor(Color.parseColor("#CC161922"))
+            setStroke((1f * density).toInt(), Color.parseColor("#5594A3B8"))
         }
 
         val closePill = TextView(this).apply {
@@ -390,15 +475,23 @@ class FloatingOrbService : Service() {
             textSize = 11f
             setTextColor(Color.WHITE)
             setPadding((10 * density).toInt(), (2 * density).toInt(), (10 * density).toInt(), (2 * density).toInt())
-            setBackgroundColor(Color.parseColor("#B0161922"))
-            contentDescription = "AYRA সেশন বন্ধ করুন"
+            background = closeBg
+            contentDescription = "ভাসমান অর্ভ লুকান"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (4 * density).toInt()
+            }
             setOnClickListener {
-                (application as? AYRAAIApplication)?.assistantCoordinator?.endAssistantSession()
+                (application as? AYRAAIApplication)?.assistantCoordinator?.hideFloatingOrbOnly()
                 detachOrbOverlay()
+                stopSelf()
             }
         }
 
         container.addView(orbView)
+        container.addView(transcriptPill)
         container.addView(closePill)
 
         var initialX = 0
@@ -407,17 +500,21 @@ class FloatingOrbService : Service() {
         var touchY = 0f
         var moved = false
         var longPressed = false
+        var pendingSingleTap: Runnable? = null
+        var lastTapUpAtMs = 0L
 
         val longPressRunnable = Runnable {
             if (!moved) {
                 longPressed = true
+                pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
+                pendingSingleTap = null
                 orbView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 val app = application as? AYRAAIApplication
                 val currentPhase = app?.sessionStateHolder?.snapshot?.value?.phase
-                if (currentPhase == AssistantPhase.LISTENING) {
-                    app.assistantCoordinator.stopVoiceInput()
+                if (currentPhase == AssistantPhase.SPEAKING) {
+                    app.assistantCoordinator.interruptSpeaking()
                 } else {
-                    handleTapToTalk(app)
+                    app?.assistantCoordinator?.triggerQuickScreenRead()
                 }
             }
         }
@@ -450,7 +547,6 @@ class FloatingOrbService : Service() {
                 MotionEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (moved) {
-                        // Snap smoothly to nearest horizontal screen edge
                         val screenW = metrics.widthPixels
                         val targetX = if (params.x + (orbSizePx / 2) < screenW / 2) {
                             edgeMarginPx
@@ -468,11 +564,42 @@ class FloatingOrbService : Service() {
                             start()
                         }
                     } else if (!longPressed) {
-                        val openIntent = Intent(this, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                            putExtra(EXTRA_START_LISTENING, false)
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapUpAtMs <= 280L) {
+                            // Double-tap -> open MainActivity cleanly
+                            lastTapUpAtMs = 0L
+                            pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
+                            pendingSingleTap = null
+                            val openIntent = Intent(this, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                putExtra(EXTRA_START_LISTENING, false)
+                            }
+                            runCatching { startActivity(openIntent) }
+                        } else {
+                            // Single-tap -> directly toggle Listening over current app without leaving it!
+                            lastTapUpAtMs = now
+                            val tapRunnable = Runnable {
+                                pendingSingleTap = null
+                                orbView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                val app = application as? AYRAAIApplication
+                                val coordinator = app?.assistantCoordinator
+                                val phase = app?.sessionStateHolder?.snapshot?.value?.phase
+                                when (phase) {
+                                    AssistantPhase.LISTENING -> coordinator?.stopVoiceInput()
+                                    AssistantPhase.SPEAKING -> {
+                                        coordinator?.interruptSpeaking()
+                                        handleTapToTalk(app)
+                                    }
+                                    AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {
+                                        coordinator?.wakeUpFromSleepOrShutdown()
+                                        handleTapToTalk(app)
+                                    }
+                                    else -> handleTapToTalk(app)
+                                }
+                            }
+                            pendingSingleTap = tapRunnable
+                            mainHandler.postDelayed(tapRunnable, 290L)
                         }
-                        runCatching { startActivity(openIntent) }
                     }
                     true
                 }
@@ -488,6 +615,7 @@ class FloatingOrbService : Service() {
             wm.addView(container, params)
             orbContainer = container
             orbCanvasView = orbView
+            transcriptPillView = transcriptPill
             closeBadgeView = closePill
             layoutParams = params
             orbView.startAnimation()
@@ -506,6 +634,7 @@ class FloatingOrbService : Service() {
         }
         orbContainer = null
         orbCanvasView = null
+        transcriptPillView = null
         closeBadgeView = null
     }
 
@@ -740,6 +869,7 @@ class FloatingOrbService : Service() {
         const val ORB_CHANNEL_ID = "ayra_orb_channel"
         const val ORB_NOTIFICATION_ID = 4101
         const val ACTION_STOP = "com.example.overlay.ACTION_STOP_ORB"
+        const val ACTION_HIDE_ORB = "com.example.overlay.ACTION_HIDE_ORB"
         const val ACTION_END_SESSION = "com.example.overlay.ACTION_END_SESSION"
         const val ACTION_PAUSE_SESSION = "com.example.overlay.ACTION_PAUSE_SESSION"
         const val ACTION_STOP_READING = "com.example.overlay.ACTION_STOP_READING"

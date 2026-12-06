@@ -271,7 +271,7 @@ class ScreenUnderstandingEngine(
         fun classifyScreenQueryMode(userQuery: String): ScreenQueryMode {
             val q = userQuery.lowercase()
             return when {
-                "button" in q || "বাটন" in q || "মেনু" in q || "menu" in q || "অপশন" in q ->
+                "button" in q || "বাটন" in q || "মেনু" in q || "menu" in q || "অপশন" in q || "কোন বাটনে" in q ->
                     ScreenQueryMode.LIST_BUTTONS
                 "error" in q || "এরর" in q || "ভুল" in q || "ত্রুটি" in q || "সমস্যা" in q ->
                     ScreenQueryMode.CHECK_ERRORS
@@ -281,7 +281,9 @@ class ScreenUnderstandingEngine(
                     ScreenQueryMode.IMPORTANT_INFO
                 "সংক্ষেপে" in q || "short" in q || "summary" in q || "সারসংক্ষেপ" in q ->
                     ScreenQueryMode.SUMMARIZE_SHORT
-                "বুঝাও" in q || "বোঝাও" in q || "কী পেজ" in q || "explain" in q || "কোন পেজ" in q ->
+                "বুঝাও" in q || "বোঝাও" in q || "কী পেজ" in q || "explain" in q || "কোন পেজ" in q ||
+                    "কী করতে হবে" in q || "কি করতে হবে" in q || "কী করবো" in q || "কি করবো" in q ||
+                    "next step" in q || "what to do" in q ->
                     ScreenQueryMode.EXPLAIN_PAGE
                 else -> ScreenQueryMode.READ_ALL
             }

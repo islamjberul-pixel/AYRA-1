@@ -57,28 +57,85 @@ class AYRAAccessibilityService : AccessibilityService() {
             )
 
         val pkg = root.packageName?.toString().orEmpty().ifBlank { "অজানা অ্যাপ" }
+        val appLabel = runCatching {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(info).toString()
+        }.getOrDefault(pkg)
+
         val visibleTexts = LinkedHashSet<String>()
         val clickableItems = LinkedHashSet<String>()
+        val menuOrNavItems = LinkedHashSet<String>()
+        val editableFieldLabels = LinkedHashSet<String>()
+        val detectedErrors = LinkedHashSet<String>()
+        val orderedElements = mutableListOf<ScreenUiElement>()
         var editableCount = 0
+        var hasScrollable = false
+        var redactedCount = 0
+
+        val errorKeywords = listOf(
+            "error", "failed", "unable to", "couldn't", "no internet", "retry", "try again",
+            "ব্যর্থ", "সমস্যা", "ত্রুটি", "অনুমতি প্রয়োজন", "সংযোগ নেই", "বন্ধ আছে"
+        )
+        val navHints = listOf("tab", "nav", "menu", "bottom", "toolbar", "drawer", "bar")
 
         fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 20 || visibleTexts.size > 80) return
+            if (node == null || depth > 20 || visibleTexts.size > 90) return
 
-            // Skip password/sensitive fields
-            if (!node.isPassword) {
+            if (node.isScrollable) {
+                hasScrollable = true
+            }
+
+            if (node.isPassword) {
+                redactedCount++
+            } else {
                 val label = listOfNotNull(
                     node.text?.toString()?.trim()?.takeIf { it.isNotBlank() },
-                    node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                    node.hintText?.toString()?.trim()?.takeIf { it.isNotBlank() }
                 ).firstOrNull()
 
-                if (!label.isNullOrBlank()) {
-                    visibleTexts.add(label)
-                    if (node.isClickable) {
-                        clickableItems.add(label)
-                    }
-                }
                 if (node.isEditable) {
                     editableCount++
+                    if (!label.isNullOrBlank()) {
+                        editableFieldLabels.add(label)
+                    }
+                }
+
+                if (!label.isNullOrBlank()) {
+                    if (com.example.screen.SecureScreenGuard.isSensitiveText(label)) {
+                        redactedCount++
+                    } else {
+                        val lower = label.lowercase()
+                        val viewId = node.viewIdResourceName.orEmpty().lowercase()
+                        val className = node.className?.toString().orEmpty().lowercase()
+                        val isError = errorKeywords.any { it in lower } || "error" in viewId
+                        val isMenu = navHints.any { it in viewId || it in className }
+                        val role = when {
+                            isError -> ScreenUiRole.ERROR
+                            node.isEditable -> ScreenUiRole.FIELD
+                            isMenu && node.isClickable -> ScreenUiRole.MENU
+                            node.isClickable -> ScreenUiRole.BUTTON
+                            else -> ScreenUiRole.TEXT
+                        }
+
+                        visibleTexts.add(label)
+                        if (isError) detectedErrors.add(label)
+                        if (node.isClickable) {
+                            if (isMenu) menuOrNavItems.add(label) else clickableItems.add(label)
+                        }
+                        if (orderedElements.size < 60) {
+                            val rect = android.graphics.Rect()
+                            node.getBoundsInScreen(rect)
+                            orderedElements.add(
+                                ScreenUiElement(
+                                    text = label,
+                                    role = role,
+                                    topPx = rect.top,
+                                    leftPx = rect.left
+                                )
+                            )
+                        }
+                    }
                 }
             }
 
@@ -91,7 +148,7 @@ class AYRAAccessibilityService : AccessibilityService() {
 
         return if (visibleTexts.isEmpty() && clickableItems.isEmpty() && editableCount == 0) {
             ScreenReadResult.Unavailable(
-                "এই স্ক্রিন ($pkg) অ্যাক্সেসিবিলিটি তথ্য দেয়নি।"
+                "এই স্ক্রিন ($appLabel) অ্যাক্সেসিবিলিটি তথ্য দেয়নি।"
             )
         } else {
             ScreenReadResult.Success(
@@ -99,7 +156,14 @@ class AYRAAccessibilityService : AccessibilityService() {
                     packageName = pkg,
                     visibleTexts = visibleTexts.toList(),
                     clickableItems = clickableItems.toList(),
-                    editableFieldCount = editableCount
+                    editableFieldCount = editableCount,
+                    appLabel = appLabel,
+                    menuOrNavItems = menuOrNavItems.toList(),
+                    editableFieldLabels = editableFieldLabels.toList(),
+                    detectedErrors = detectedErrors.toList(),
+                    hasScrollableContent = hasScrollable,
+                    redactedSensitiveCount = redactedCount,
+                    orderedElements = orderedElements
                 )
             )
         }
