@@ -57,6 +57,9 @@ class GeminiClient(
         writeTimeoutSec = 20L
     )
 
+    val lastUsageInfo: String
+        get() = OpenAiCompatibleProviderClient.NO_QUOTA_INFO_BN
+
     fun configuredApiKey(): String =
         NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.GEMINI))
 

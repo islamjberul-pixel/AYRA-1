@@ -294,9 +294,12 @@ class ActionEngine(private val context: Context) {
     suspend fun openYouTube(searchQuery: String = ""): ActionOutcome {
         val trimmed = searchQuery.trim()
         val ytInstalled = isPackageInstalled("com.google.android.youtube")
+        val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
 
         if (trimmed.isNotBlank()) {
-            // Try direct YouTube app search Intent first if installed, else web URL search
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+
+            // 1. Try direct YouTube app search Intent first if installed
             if (ytInstalled) {
                 val appSearchIntent = Intent(Intent.ACTION_SEARCH).apply {
                     setPackage("com.google.android.youtube")
@@ -310,29 +313,45 @@ class ActionEngine(private val context: Context) {
                         true
                     }.getOrDefault(false)
                     if (launched) {
-                        val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
                         if (accessReady) {
-                            delay(700L)
+                            delay(800L)
                             val fg = ScreenEngine.currentForegroundPackage()
                             if (fg == "com.google.android.youtube") {
+                                val screenSnap = (ScreenEngine.readCurrentScreen() as? com.example.accessibility.ScreenReadResult.Success)?.snapshot
+                                val queryVisible = screenSnap?.visibleTexts?.any { it.contains(trimmed, ignoreCase = true) } == true
+                                if (!queryVisible) {
+                                    ScreenEngine.searchInYouTube(trimmed)
+                                }
                                 return ActionOutcome.Executed("ইউটিউব খুলে \"$trimmed\" সার্চ করা হয়েছে।")
                             }
+                        } else {
+                            return ActionOutcome.Executed("ইউটিউবে \"$trimmed\" সার্চ চালু করা হয়েছে।")
                         }
-                        return ActionOutcome.Executed("ইউটিউবে \"$trimmed\" সার্চ চালু করা হয়েছে।")
                     }
                 }
             }
 
-            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            // 2. Fallback to YouTube results URI (inside YouTube app if installed, else browser)
             val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
                 if (ytInstalled) setPackage("com.google.android.youtube")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             return try {
                 context.startActivity(viewIntent)
+                if (ytInstalled && accessReady) {
+                    delay(800L)
+                    val fg = ScreenEngine.currentForegroundPackage()
+                    if (fg == "com.google.android.youtube") {
+                        val screenSnap = (ScreenEngine.readCurrentScreen() as? com.example.accessibility.ScreenReadResult.Success)?.snapshot
+                        val queryVisible = screenSnap?.visibleTexts?.any { it.contains(trimmed, ignoreCase = true) } == true
+                        if (!queryVisible) {
+                            ScreenEngine.searchInYouTube(trimmed)
+                        }
+                    }
+                }
                 ActionOutcome.Executed("ইউটিউবে \"$trimmed\" সার্চ করা হয়েছে।")
             } catch (e: Exception) {
-                // Fallback to any browser
+                // 3. Fallback to any browser
                 runCatching {
                     context.startActivity(
                         Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded"))
@@ -352,6 +371,13 @@ class ActionEngine(private val context: Context) {
         }
         return try {
             context.startActivity(intent)
+            if (ytInstalled && accessReady) {
+                delay(650L)
+                val fg = ScreenEngine.currentForegroundPackage().orEmpty()
+                if (fg.isNotBlank() && fg != "com.google.android.youtube" && fg != context.packageName) {
+                    return ActionOutcome.Failed("ইউটিউব খোলার চেষ্টা করা হয়েছে, কিন্তু সামনে অন্য অ্যাপ ($fg) দেখা যাচ্ছে।")
+                }
+            }
             ActionOutcome.Executed("ইউটিউব খোলা হয়েছে।")
         } catch (e: Exception) {
             ActionOutcome.Failed("ইউটিউব খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
@@ -1225,16 +1251,19 @@ class ActionEngine(private val context: Context) {
                     "আবার শোনো" in lower || "কথা শোনা বন্ধ" in lower) ->
                     AyraTurnPlan(AyraIntentType.SELF_SETTING_CONTROL, "ভয়েস লিসেনিং নিয়ন্ত্রণ করছি।", "bn", screenTargetText = input)
 
-                ("চুপ থাকো" in lower || "এখন চুপ" in lower || "নীরব হও" in lower || "silent mode" in lower || "mute mode" in lower) ->
-                    AyraTurnPlan(AyraIntentType.SILENT_MODE, "ঠিক আছে, এখন নীরব মোডে যাচ্ছি। প্রয়োজন হলে সরাসরি ডাকবে।", "bn", screenTargetText = "on")
-
-                ("নীরব মোড বন্ধ" in lower || "কথা বলো আবার" in lower || "unmute" in lower) ->
+                ("নীরব মোড বন্ধ" in lower || "সাইলেন্ট মোড বন্ধ" in lower || "কথা বলো আবার" in lower || "unmute" in lower) ->
                     AyraTurnPlan(AyraIntentType.SILENT_MODE, "নীরব মোড বন্ধ করে ফিরে এসেছি।", "bn", screenTargetText = "off")
 
-                ("ঘুমিয়ে যাও" in lower || "স্লিপ মোড" in lower || "sleep mode" in lower || "pause ayra" in lower || "বিশ্রাম নাও" in lower) ->
+                ("চুপ থাকো" in lower || "এখন চুপ" in lower || "নীরব হও" in lower ||
+                    "নীরব মোড" in lower || "সাইলেন্ট মোড" in lower ||
+                    "silent mode" in lower || "mute mode" in lower) ->
+                    AyraTurnPlan(AyraIntentType.SILENT_MODE, "ঠিক আছে, এখন নীরব মোডে যাচ্ছি। প্রয়োজন হলে সরাসরি ডাকবে।", "bn", screenTargetText = "on")
+
+                ("ঘুমিয়ে যাও" in lower || "ঘুমিয়ে যাও" in lower || "ঘুমিয়ে পড়ো" in lower || "ঘুমিয়ে পড়ো" in lower ||
+                    "স্লিপ মোড" in lower || "sleep mode" in lower || "pause ayra" in lower || "বিশ্রাম নাও" in lower) ->
                     AyraTurnPlan(AyraIntentType.SLEEP_MODE, "ঠিক আছে, আমি এখন স্লিপ মোডে যাচ্ছি। প্রয়োজন হলে Hey AYRA বলো।", "bn")
 
-                ("কাজ বন্ধ" in lower || "অটো স্ক্রল বন্ধ" in lower || "স্ক্রল বন্ধ" in lower || "stop task" in lower || "stop scrolling" in lower) ->
+                ("কাজ বন্ধ" in lower || "কাজটা বন্ধ" in lower || "অটো স্ক্রল বন্ধ" in lower || "স্ক্রল বন্ধ" in lower || "stop task" in lower || "stop scrolling" in lower) ->
                     AyraTurnPlan(AyraIntentType.STOP_TASK, "চলমান অটোমেশন কাজ বন্ধ করছি।", "bn")
 
                 ("ফোনে কী সমস্যা" in lower || "ফোনের সমস্যা" in lower || "সিস্টেম হেলথ" in lower || "সিস্টেম চেক" in lower ||
@@ -1261,10 +1290,14 @@ class ActionEngine(private val context: Context) {
                 ("কয়টা বাজে" in lower || "এখন কয়টা" in lower || "সময় কত" in lower || "what time" in lower || "আজকের তারিখ" in lower || "today's date" in lower) ->
                     AyraTurnPlan(AyraIntentType.CURRENT_TIME, "এখনকার সময় দেখছি।", "bn")
 
-                ("আজকের খবর" in lower || "সর্বশেষ খবর" in lower || "latest news" in lower || "সংবাদ" in lower) ->
+                ("আজকের খবর" in lower || "তাজা খবর" in lower || "সর্বশেষ খবর" in lower ||
+                    "latest news" in lower || "সংবাদ" in lower ||
+                    ("আজকের" in lower && "খবর" in lower) ||
+                    ("খবর বলো" in lower || "খবর দাও" in lower || "খবর শোনাও" in lower)) ->
                     AyraTurnPlan(AyraIntentType.NEWS_INFO, "খবর খুঁজে দেখছি।", "bn", urlOrQuery = input)
 
-                ("কল রিসিভ" in lower || "ফোন ধরো" in lower || "কল ধরো" in lower || "answer call" in lower || "pick up call" in lower) ->
+                ("কল রিসিভ" in lower || "কলটা রিসিভ" in lower || "ফোন ধরো" in lower || "কল ধরো" in lower || "কলটা ধরো" in lower ||
+                    "answer call" in lower || "pick up call" in lower) ->
                     AyraTurnPlan(AyraIntentType.ANSWER_CALL, "ফোন কল রিসিভ করার চেষ্টা করছি।", "bn")
 
                 ("সব setting" in lower || "সব সেটিং" in lower || "wake word" in lower || "অ্যাম্বিয়েন্ট" in lower ||
@@ -1469,7 +1502,8 @@ class ActionEngine(private val context: Context) {
             if ("youtube" !in lower && "ইউটিউব" !in lower && "উটুব" !in lower) return null
 
             val wantsSearch = "search" in lower || "সার্চ" in lower || "খোঁজ" in lower ||
-                "খুজ" in lower || "লিখে" in lower || "play" in lower || "শোনাও" in lower || "দেখাও" in lower
+                "খুজ" in lower || "খুঁজ" in lower || "লিখে" in lower || "play" in lower ||
+                "শোনাও" in lower || "দেখাও" in lower
             val wantsOpen = "open" in lower || "khulo" in lower || "kholo" in lower || "khule" in lower ||
                 "খোল" in lower || "খুলে" in lower || "খুইল্লা" in lower || "ওপেন" in lower ||
                 "চালু" in lower || "chalao" in lower || "নিয়ে যা" in lower || "নিয়ে যা" in lower ||
@@ -1477,25 +1511,43 @@ class ActionEngine(private val context: Context) {
             if (!wantsSearch && !wantsOpen) return null
             if (!wantsSearch) return ""
 
-            // Cleanly extract query after keywords
+            val trimmed = rawInput.trim()
             val searchPatterns = listOf(
-                Regex("(?i).*?(?:search\\s+for|search)\\s+(.+)"),
-                Regex("(?i).*?(?:এবং|করে|করো|করুন|খোলো|খুলে|ওপেন\\s*কর(?:ো|ুন)?|open)[\\s,।]+(.+?)\\s+(?:লিখে\\s+)?(?:সার্চ|search|খোঁজ).*"),
-                Regex("(?i).*?(?:youtube|ইউটিউব(?:ে|এ)?)[\\s,।]+(.+?)\\s+(?:লিখে\\s+)?(?:সার্চ|search).*"),
-                Regex("(?i).*?(?:সার্চ\\s*কর(?:ো|ুন)?|search)\\s+(.+)")
+                Regex("(?iu).*?play\\s+(.+?)\\s+(?:on|in)\\s+youtube.*"),
+                Regex("(?iu).*?(?:search\\s+for|search|সার্চ\\s*কর(?:ো|ুন)?|খোঁজ\\s*কর(?:ো|ুন)?)\\s+(.+)"),
+                Regex("(?iu).*?(?:এবং|করে|করো|করুন|খোলো|খুলে|ওপেন\\s*কর(?:ো|ুন)?)[\\s,।]+(.+?)\\s+(?:লিখে\\s+)?(?:সার্চ|search|খোঁজ|খুঁজে).*"),
+                Regex("(?iu).*?(?:youtube(?:\\s+(?:এ|তে|e))?|ইউটিউব(?:ে|এ|তে)?)[\\s,।]+(.+?)\\s+(?:লিখে\\s+)?(?:সার্চ|search|খোঁজ|খুঁজে|দেখাও|শোনাও|চালাও).*")
             )
             for (pattern in searchPatterns) {
-                val m = pattern.find(rawInput.trim())
-                if (m != null) {
-                    val candidate = m.groupValues[1]
-                        .replace(Regex("(?i)\\b(please|karo|koro|korun|করো|করুন|লিখে|দাও)\\b"), "")
-                        .trim(' ', '.', ',', '।', '"', '\'')
-                    if (candidate.isNotBlank() && candidate.lowercase() !in setOf("youtube", "ইউটিউব")) {
-                        return candidate
-                    }
+                val m = pattern.find(trimmed) ?: continue
+                val candidate = cleanExtractedYouTubeCandidate(m.groupValues[1])
+                if (candidate.isNotBlank() &&
+                    "youtube" !in candidate.lowercase() &&
+                    "ইউটিউব" !in candidate.lowercase()
+                ) {
+                    return candidate
                 }
             }
             return ""
+        }
+
+        private fun cleanExtractedYouTubeCandidate(raw: String): String {
+            var out = raw.trim(' ', '.', ',', '।', '"', '\'')
+            out = out.replace(Regex("^(?iu)(?:এ|তে|e|and|এবং|তারপর|দিয়ে|for)\\s+"), "")
+            var prev: String
+            do {
+                prev = out
+                out = out.replace(
+                    Regex("\\s+(?:please|karo|koro|korun|dao|করো|করুন|লিখে|দাও|করে\\s*দাও)$", RegexOption.IGNORE_CASE),
+                    ""
+                ).trim(' ', '.', ',', '।', '"', '\'')
+            } while (out != prev && out.isNotBlank())
+
+            val noiseOnly = setOf(
+                "please", "karo", "koro", "korun", "dao",
+                "করো", "করুন", "লিখে", "দাও", "youtube", "ইউটিউব"
+            )
+            return if (out.lowercase() in noiseOnly) "" else out
         }
 
         internal fun normalizeDigitsTail(phone: String): String {

@@ -283,6 +283,27 @@ fun TextCommandScreen(
                     }
                 }
 
+                if (sessionSnapshot.queuedCommandsCount > 0) {
+                    Surface(
+                        color = AyraMetallicPurple.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, AyraMetallicPurple.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .testTag("text_queued_commands_banner")
+                    ) {
+                        Text(
+                            text = "অপেক্ষমাণ নির্দেশ (${sessionSnapshot.queuedCommandsCount}টি): ${sessionSnapshot.queuedCommandPreview}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AyraCyanHighlight,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
                 // Shared Disambiguation / Confirmation / Permission / Browser Overlays
                 AssistantActionOverlays(
                     pendingDisambiguation = pendingDisambiguation,
@@ -416,8 +437,7 @@ fun TextCommandScreen(
 
                         Spacer(modifier = Modifier.width(8.dp))
 
-                        val canSend = (inputText.isNotBlank() || pendingAttachment != null) &&
-                            phase != AssistantPhase.THINKING && phase != AssistantPhase.EXECUTING
+                        val canSend = inputText.isNotBlank() || pendingAttachment != null
                         IconButton(
                             onClick = {
                                 if (canSend) {

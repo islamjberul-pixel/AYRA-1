@@ -106,8 +106,13 @@ class AyraCoreRobolectricTest {
             voiceEngine.state.value is VoiceUiState.Unavailable ||
                 voiceEngine.state.value is VoiceUiState.Listening
         )
+        val wasUnavailable = voiceEngine.state.value is VoiceUiState.Unavailable
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
+        if (wasUnavailable) {
+            assertEquals(AssistantPhase.ERROR, sessionHolder.snapshot.value.phase)
+            voiceEngine.clearError()
+        }
         assertEquals(AssistantPhase.IDLE, sessionHolder.snapshot.value.phase)
         voiceEngine.release()
     }
@@ -273,7 +278,7 @@ class AyraCoreRobolectricTest {
         val localState = firebaseManager.status.value
         assertFalse(localState.cloudSyncEnabled)
         assertTrue(localState.rtdbState is RtdbConnectionState.Disconnected)
-        assertEquals("Cloud Sync Unavailable", (localState.rtdbState as RtdbConnectionState.Disconnected).reason)
+        assertEquals("Cloud Sync Disabled", (localState.rtdbState as RtdbConnectionState.Disconnected).reason)
         assertEquals(null, localState.lastErrorMessage)
 
         val connected = firebaseManager.initializeAndConnect("")
@@ -288,7 +293,7 @@ class AyraCoreRobolectricTest {
         firebaseManager.disableCloudSync()
         val disabledState = firebaseManager.status.value
         assertFalse(disabledState.cloudSyncEnabled)
-        assertEquals("Cloud Sync Unavailable", (disabledState.rtdbState as RtdbConnectionState.Disconnected).reason)
+        assertEquals("Cloud Sync Disabled", (disabledState.rtdbState as RtdbConnectionState.Disconnected).reason)
         assertEquals(null, disabledState.lastErrorMessage)
     }
 

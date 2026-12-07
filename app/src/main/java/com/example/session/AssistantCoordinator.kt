@@ -39,6 +39,7 @@ import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
 import com.example.data.repository.AiProviderType
+import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.ConversationRepository
 import com.example.data.repository.LanguagePreference
@@ -189,6 +190,18 @@ class AssistantCoordinator(
     private val _groqKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.GROQ))
     val groqKeyMasked: StateFlow<String> = _groqKeyMasked.asStateFlow()
 
+    private val _openRouterKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.OPENROUTER))
+    val openRouterKeyMasked: StateFlow<String> = _openRouterKeyMasked.asStateFlow()
+
+    private val _aimlApiKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.AIMLAPI))
+    val aimlApiKeyMasked: StateFlow<String> = _aimlApiKeyMasked.asStateFlow()
+
+    private val _openAiKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.OPENAI))
+    val openAiKeyMasked: StateFlow<String> = _openAiKeyMasked.asStateFlow()
+
+    private val _zAiKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.ZAI))
+    val zAiKeyMasked: StateFlow<String> = _zAiKeyMasked.asStateFlow()
+
     private val _optionalKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.OPTIONAL_AI))
     val optionalKeyMasked: StateFlow<String> = _optionalKeyMasked.asStateFlow()
 
@@ -230,6 +243,14 @@ class AssistantCoordinator(
 
     val systemHealthReport: StateFlow<SystemHealthReport?> =
         systemHealthMonitor?.latestReport ?: MutableStateFlow(null)
+
+    private data class QueuedCommand(
+        val text: String,
+        val fromVoiceTurn: Boolean,
+        val attachment: PendingAttachment? = null
+    )
+
+    private val commandQueue = ArrayDeque<QueuedCommand>()
 
     private var initialized = false
     private var pendingGreetingRetry = false
@@ -430,6 +451,10 @@ class AssistantCoordinator(
                     cur.phase == AssistantPhase.THINKING ||
                     _isThinking.value
             },
+            isSpeakingProvider = {
+                voiceEngine.isCurrentlySpeaking ||
+                    sessionState.snapshot.value.phase == AssistantPhase.SPEAKING
+            },
             onSpeechOnsetDetected = {
                 scope.launch {
                     handleAmbientOrWakeSpeechOnset()
@@ -445,20 +470,26 @@ class AssistantCoordinator(
     private fun handleAmbientOrWakeSpeechOnset() {
         val cur = sessionState.snapshot.value
         val st = settings.value
-        if (cur.shutdownComplete || cur.phase == AssistantPhase.SHUTDOWN || _isThinking.value) return
-        if (cur.phase == AssistantPhase.SPEAKING || cur.phase == AssistantPhase.LISTENING) return
+        if (cur.shutdownComplete || cur.phase == AssistantPhase.SHUTDOWN) return
+        if (cur.phase == AssistantPhase.LISTENING || voiceEngine.isCurrentlyListening) return
         if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) return
 
-        voiceEngine.startListening(preferredLocaleTag = "bn-BD") { recognizedText, _ ->
+        voiceEngine.startListening(
+            preferredLocaleTag = "bn-BD",
+            forceRestart = false,
+            interruptSpeaking = false
+        ) { recognizedText, _ ->
             val clean = recognizedText.trim()
             if (clean.isBlank()) return@startListening
             val snapshotNow = sessionState.snapshot.value
-            if (snapshotNow.phase == AssistantPhase.SLEEPING || (!st.ambientListeningEnabled && st.heyAyraWakeWordEnabled)) {
+            if (VoiceEngine.isExplicitInterruptPhrase(clean)) {
+                sendMessage(clean, fromVoiceTurn = true)
+            } else if (snapshotNow.phase == AssistantPhase.SLEEPING || (!st.ambientListeningEnabled && st.heyAyraWakeWordEnabled)) {
                 if (AmbientWakeAudioEngine.isHeyAyraWakePhrase(clean)) {
                     val remainder = AmbientWakeAudioEngine.stripWakePhrasePrefix(clean)
                     wakeUpFromSleepOrShutdown()
                     if (remainder.isNotBlank()) {
-                        sendMessage(remainder)
+                        sendMessage(remainder, fromVoiceTurn = true)
                     } else {
                         scope.launch {
                             saveAndSpeakAssistantReply(
@@ -472,7 +503,7 @@ class AssistantCoordinator(
                     sessionState.setSleeping()
                 }
             } else {
-                sendMessage(clean)
+                sendMessage(clean, fromVoiceTurn = true)
             }
         }
     }
@@ -515,6 +546,7 @@ class AssistantCoordinator(
         pendingGreetingRetry = false
         voiceConversationLoopActive = false
         crossAppOrbHandoffActive = false
+        clearCommandQueue()
         sessionState.setVoiceConversationActive(false)
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
@@ -635,24 +667,28 @@ class AssistantCoordinator(
                 if (voiceReadyNow && !latestSnap.hasGreetedInSession && !latestSnap.shutdownComplete) {
                     triggerGreetingInternal(latestSettings) {
                         if (voiceConversationLoopActive) {
-                            startVoiceListeningLoopTurn(forceRestart = true)
+                            startVoiceListeningLoopTurn(forceRestart = false)
                         }
                     }
                 } else {
-                    startVoiceListeningLoopTurn(forceRestart = true)
+                    startVoiceListeningLoopTurn(forceRestart = false)
                 }
             }
             return
         }
 
-        startVoiceListeningLoopTurn(forceRestart = true)
+        startVoiceListeningLoopTurn(forceRestart = false)
     }
 
-    private fun startVoiceListeningLoopTurn(forceRestart: Boolean = true) {
+    private fun startVoiceListeningLoopTurn(forceRestart: Boolean = false) {
         val snap = sessionState.snapshot.value
         if (snap.shutdownComplete || snap.phase == AssistantPhase.SHUTDOWN) return
         if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) return
-        voiceEngine.startListening(preferredLocaleTag = "bn-BD", forceRestart = forceRestart) { recognizedText, _ ->
+        voiceEngine.startListening(
+            preferredLocaleTag = "bn-BD",
+            forceRestart = forceRestart,
+            interruptSpeaking = false
+        ) { recognizedText, _ ->
             sendMessage(recognizedText, fromVoiceTurn = true)
         }
     }
@@ -957,24 +993,72 @@ class AssistantCoordinator(
         _pendingAttachment.value = null
     }
 
+    private fun clearCommandQueue() {
+        commandQueue.clear()
+        sessionState.updateQueueStatus(0, "")
+    }
+
+    private fun drainCommandQueueIfReady() {
+        val snap = sessionState.snapshot.value
+        if (snap.shutdownComplete || snap.phase in setOf(AssistantPhase.SHUTDOWN, AssistantPhase.SLEEPING)) {
+            clearCommandQueue()
+            return
+        }
+        if (_isThinking.value || voiceEngine.isCurrentlySpeaking) return
+        val next = if (commandQueue.isNotEmpty()) commandQueue.removeFirst() else return
+        sessionState.updateQueueStatus(commandQueue.size, commandQueue.firstOrNull()?.text.orEmpty())
+        processTurnExecution(next.text, next.fromVoiceTurn, next.attachment)
+    }
+
     fun sendMessage(rawInput: String, fromVoiceTurn: Boolean = false) {
         lastUserInteractionAtMs = System.currentTimeMillis()
         val text = rawInput.trim()
         val attachment = _pendingAttachment.value
         if (text.isBlank() && attachment == null) return
-        if (_isThinking.value) return
 
+        // Smart interruption: ONLY explicit stop phrases cut off TTS immediately!
+        if (attachment == null && VoiceEngine.isExplicitInterruptPhrase(text)) {
+            voiceEngine.stopSpeaking()
+            clearCommandQueue()
+            _toastBanner.value = "কথা বলা থামানো হয়েছে"
+            if (!_isThinking.value) {
+                sessionState.setIdle()
+            }
+            return
+        }
+
+        // Talk-While-Working: queue commands instead of dropping them or cutting off ongoing speech!
+        if (_isThinking.value || voiceEngine.isCurrentlySpeaking) {
+            val isDup = commandQueue.lastOrNull()?.text?.equals(text, ignoreCase = true) == true
+            if (!isDup && commandQueue.size < 5) {
+                if (attachment != null) {
+                    _pendingAttachment.value = null
+                }
+                commandQueue.addLast(QueuedCommand(text = text, fromVoiceTurn = fromVoiceTurn, attachment = attachment))
+                sessionState.updateQueueStatus(commandQueue.size, commandQueue.firstOrNull()?.text.orEmpty())
+                _toastBanner.value = "নির্দেশ অপেক্ষমাণ (${commandQueue.size}টি) — বর্তমান কাজ শেষ হলে চলবে"
+            }
+            return
+        }
+
+        _pendingAttachment.value = null
+        processTurnExecution(text, fromVoiceTurn, attachment)
+    }
+
+    private fun processTurnExecution(
+        text: String,
+        fromVoiceTurn: Boolean,
+        attachment: PendingAttachment?
+    ) {
         if (fromVoiceTurn) {
             voiceConversationLoopActive = true
             sessionState.setVoiceConversationActive(true)
         }
 
         sessionState.startSession()
-        _pendingAttachment.value = null
         _lastBrowserSearchUrl.value = null
         _missingPermissionPrompt.value = null
         _pendingDisambiguation.value = null
-        voiceEngine.stopSpeaking()
 
         val currentSettings = settings.value
         val effectiveText = when {
@@ -1075,7 +1159,11 @@ class AssistantCoordinator(
                     )) {
                         StreamingChatResult.Success -> {
                             firebaseManager.reportAiResult(success = true)
-                            maybeResumeVoiceLoopAfterReply(isError = false)
+                            if (commandQueue.isNotEmpty()) {
+                                drainCommandQueueIfReady()
+                            } else {
+                                maybeResumeVoiceLoopAfterReply(isError = false)
+                            }
                             return@launch
                         }
                         is StreamingChatResult.PartialFailure -> {
@@ -1109,10 +1197,7 @@ class AssistantCoordinator(
             } catch (e: Exception) {
                 val safeErr = SecretRedactor.sanitize(
                     e.localizedMessage ?: "অপ্রত্যাশিত ত্রুটি হয়েছে। আবার চেষ্টা করো।",
-                    apiKeyStore.getKey(ApiProviderKey.GEMINI),
-                    apiKeyStore.getKey(ApiProviderKey.GROQ),
-                    apiKeyStore.getKey(ApiProviderKey.OPTIONAL_AI),
-                    apiKeyStore.getKey(ApiProviderKey.CARTESIA)
+                    *apiKeyStore.allSavedKeyValues().toTypedArray()
                 )
                 systemHealthMonitor?.recordError("AssistantCoordinator", safeErr)
                 sessionState.setError(safeErr)
@@ -1120,6 +1205,9 @@ class AssistantCoordinator(
             } finally {
                 _isThinking.value = false
                 _streamingText.value = null
+                if (!voiceEngine.isCurrentlySpeaking && commandQueue.isNotEmpty()) {
+                    drainCommandQueueIfReady()
+                }
             }
         }
     }
@@ -1936,6 +2024,7 @@ class AssistantCoordinator(
     fun enterSleepMode() {
         voiceConversationLoopActive = false
         sessionState.setVoiceConversationActive(false)
+        clearCommandQueue()
         stopActiveAutomationTask()
         proactiveIdleJob?.cancel()
         voiceEngine.stopListening()
@@ -1966,6 +2055,7 @@ class AssistantCoordinator(
     fun performGracefulFullShutdown() {
         voiceConversationLoopActive = false
         crossAppOrbHandoffActive = false
+        clearCommandQueue()
         sessionState.setVoiceConversationActive(false)
         stopActiveAutomationTask()
         proactiveIdleJob?.cancel()
@@ -2148,7 +2238,9 @@ class AssistantCoordinator(
             )
         if (currentSettings.autoSpeakResponses && !suppressProactiveVoice) {
             speakWithSettings(reply, currentSettings) {
-                if (!proactive) {
+                if (commandQueue.isNotEmpty()) {
+                    drainCommandQueueIfReady()
+                } else if (!proactive) {
                     maybeResumeVoiceLoopAfterReply(isError)
                 }
             }
@@ -2156,7 +2248,9 @@ class AssistantCoordinator(
             if (!isError) {
                 sessionState.setIdle()
             }
-            if (!proactive) {
+            if (commandQueue.isNotEmpty()) {
+                drainCommandQueueIfReady()
+            } else if (!proactive) {
                 maybeResumeVoiceLoopAfterReply(isError)
             }
         }
@@ -2472,6 +2566,10 @@ class AssistantCoordinator(
     private fun refreshMaskedKeyStates() {
         _geminiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GEMINI)
         _groqKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GROQ)
+        _openRouterKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPENROUTER)
+        _aimlApiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.AIMLAPI)
+        _openAiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPENAI)
+        _zAiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.ZAI)
         _optionalKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPTIONAL_AI)
         _cartesiaKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA)
     }
@@ -2881,9 +2979,17 @@ class AssistantCoordinator(
         }
     }
 
+    fun updateGeminiEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setGeminiEnabled(enabled)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+        }
+    }
+
     fun updateGroqEnabled(enabled: Boolean) {
         scope.launch {
             settingsRepo.setGroqEnabled(enabled)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
         }
     }
 
@@ -2908,6 +3014,162 @@ class AssistantCoordinator(
         scope.launch {
             val res = aiEngine.testGroqConnection(settings.value.groqModelId)
             _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Groq পরীক্ষা ব্যর্থ" }
+        }
+    }
+
+    fun updateAiRoutingMode(mode: AiRoutingMode) {
+        scope.launch {
+            settingsRepo.setAiRoutingMode(mode)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "AI রাউটিং মোড: ${mode.label}"
+        }
+    }
+
+    fun moveManualPriority(provider: AiProviderType, moveUp: Boolean) {
+        scope.launch {
+            val currentOrder = settings.value.manualPriorityOrder.toMutableList()
+            val idx = currentOrder.indexOf(provider)
+            if (idx < 0) return@launch
+            val targetIdx = if (moveUp) idx - 1 else idx + 1
+            if (targetIdx !in currentOrder.indices) return@launch
+            currentOrder[idx] = currentOrder[targetIdx].also { currentOrder[targetIdx] = currentOrder[idx] }
+            settingsRepo.setManualPriorityOrder(currentOrder)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+        }
+    }
+
+    private fun apiKeyForProvider(provider: AiProviderType): ApiProviderKey = when (provider) {
+        AiProviderType.GEMINI -> ApiProviderKey.GEMINI
+        AiProviderType.GROQ -> ApiProviderKey.GROQ
+        AiProviderType.OPENROUTER -> ApiProviderKey.OPENROUTER
+        AiProviderType.AIMLAPI -> ApiProviderKey.AIMLAPI
+        AiProviderType.OPENAI -> ApiProviderKey.OPENAI
+        AiProviderType.ZAI -> ApiProviderKey.ZAI
+        AiProviderType.OPTIONAL -> ApiProviderKey.OPTIONAL_AI
+    }
+
+    fun updateDedicatedProviderEnabled(provider: AiProviderType, enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setDedicatedProviderEnabled(provider, enabled)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "${provider.label}: ${if (enabled) "চালু" else "বন্ধ"}"
+        }
+    }
+
+    fun saveDedicatedProviderApiKeyOnly(provider: AiProviderType, rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক ${provider.label} API Key দিন।"
+            return
+        }
+        apiKeyStore.saveKey(apiKeyForProvider(provider), trimmed)
+        refreshMaskedKeyStates()
+        _toastBanner.value = "${provider.label} API Key নিরাপদে সংরক্ষিত হয়েছে।"
+    }
+
+    fun connectDedicatedProviderApi(provider: AiProviderType, rawKey: String) {
+        when (provider) {
+            AiProviderType.GEMINI -> connectGeminiApi(rawKey)
+            AiProviderType.GROQ -> connectGroqApi(rawKey)
+            AiProviderType.OPTIONAL -> _toastBanner.value = "Optional AI কার্ড থেকে সংযুক্ত করুন।"
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                val trimmed = rawKey.trim().ifBlank { apiKeyStore.getKey(apiKeyForProvider(provider)) }
+                if (trimmed.length < 8) {
+                    _toastBanner.value = "অনুগ্রহ করে সঠিক ${provider.label} API Key দিন।"
+                    return
+                }
+                scope.launch {
+                    val res = aiEngine.connectDedicatedOpenAiProvider(
+                        provider = provider,
+                        apiKeyOverride = trimmed,
+                        preferredModelId = settings.value.effectiveModelIdFor(provider)
+                    )
+                    res.onSuccess { conn ->
+                        apiKeyStore.saveKey(apiKeyForProvider(provider), trimmed)
+                        refreshMaskedKeyStates()
+                        settingsRepo.saveDedicatedProviderConnectionMetadata(
+                            provider = provider,
+                            selectedModelId = conn.selectedModel,
+                            availableModels = conn.availableModels,
+                            connected = true
+                        )
+                        firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                        _toastBanner.value = "${provider.label} সংযুক্ত: ${conn.selectedModel}"
+                    }.onFailure { err ->
+                        _toastBanner.value = err.localizedMessage ?: "${provider.label} সংযোগ ব্যর্থ হয়েছে।"
+                    }
+                }
+            }
+        }
+    }
+
+    fun testDedicatedProviderConnection(provider: AiProviderType) {
+        scope.launch {
+            val res = aiEngine.testDedicatedProviderConnection(provider, settings.value)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "${provider.label} পরীক্ষা ব্যর্থ" }
+        }
+    }
+
+    fun refreshDedicatedProviderModels(provider: AiProviderType) {
+        when (provider) {
+            AiProviderType.GEMINI -> refreshGeminiModels()
+            AiProviderType.GROQ -> refreshGroqModels()
+            AiProviderType.OPTIONAL -> refreshOptionalModels()
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                scope.launch {
+                    val res = aiEngine.refreshDedicatedProviderModels(provider, settings.value.effectiveModelIdFor(provider))
+                    res.onSuccess { models ->
+                        val chosen = aiDiagnostics.value.providerStatuses[provider]?.selectedModel
+                            .orEmpty()
+                            .ifBlank { models.firstOrNull().orEmpty() }
+                        settingsRepo.saveDedicatedProviderConnectionMetadata(
+                            provider = provider,
+                            selectedModelId = chosen,
+                            availableModels = models,
+                            connected = true
+                        )
+                        _toastBanner.value = "${models.size}টি ${provider.label} মডেল পাওয়া গেছে"
+                    }.onFailure { err ->
+                        _toastBanner.value = err.localizedMessage ?: "${provider.label} মডেল তালিকা আনা যায়নি।"
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectDedicatedProviderModel(provider: AiProviderType, modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isBlank()) return
+        when (provider) {
+            AiProviderType.GEMINI -> selectGeminiModel(clean)
+            AiProviderType.GROQ -> updateGroqModelId(clean)
+            AiProviderType.OPTIONAL -> selectOptionalModel(clean)
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                scope.launch {
+                    settingsRepo.setDedicatedProviderModelId(provider, clean)
+                    aiEngine.selectDedicatedProviderModelDiagnostics(provider, clean)
+                    firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                    _toastBanner.value = "${provider.label} মডেল নির্ধারিত: $clean"
+                }
+            }
+        }
+    }
+
+    fun disconnectDedicatedProviderApi(provider: AiProviderType) {
+        when (provider) {
+            AiProviderType.GEMINI -> disconnectGeminiApi()
+            AiProviderType.GROQ -> disconnectGroqApi()
+            AiProviderType.OPTIONAL -> disconnectOptionalAiApi()
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                scope.launch {
+                    apiKeyStore.clearKey(apiKeyForProvider(provider))
+                    refreshMaskedKeyStates()
+                    settingsRepo.clearDedicatedProviderConnectionMetadata(provider)
+                    aiEngine.disconnectDedicatedProvider(provider)
+                    firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                    _toastBanner.value = "${provider.label} API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+                }
+            }
         }
     }
 

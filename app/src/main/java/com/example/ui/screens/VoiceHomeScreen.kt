@@ -152,7 +152,7 @@ fun VoiceHomeScreen(
     }
 
     val (statusLabel, statusColor) = when (phase) {
-        AssistantPhase.LISTENING -> "শুনছি..." to AyraCyanHighlight
+        AssistantPhase.LISTENING -> "কথা বলুন" to AyraCyanHighlight
         AssistantPhase.THINKING -> "চিন্তা করছি..." to AyraMetallicPurple
         AssistantPhase.SPEAKING -> "বলছি..." to Color(0xFFD946EF)
         AssistantPhase.EXECUTING -> "কাজ চলছে..." to AyraCyanHighlight
@@ -390,7 +390,7 @@ fun VoiceHomeScreen(
                         onClick = {
                             when (phase) {
                                 AssistantPhase.LISTENING -> onStopVoice()
-                                AssistantPhase.SPEAKING -> onInterruptSpeaking()
+                                AssistantPhase.SPEAKING -> onStartVoice()
                                 AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {
                                     onWakeUp()
                                     onStartVoice()
@@ -415,7 +415,7 @@ fun VoiceHomeScreen(
                         AssistantSessionStateHolder.HEADER_LISTENING_PARTIAL
                     liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
                         AssistantSessionStateHolder.HEADER_FINAL_COMMAND
-                    phase == AssistantPhase.LISTENING -> "শুনছি..."
+                    phase == AssistantPhase.LISTENING -> "কথা বলুন"
                     phase == AssistantPhase.SPEAKING -> "AYRA বলছে..."
                     phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
                     phase == AssistantPhase.EXECUTING -> "কাজ চলছে..."
@@ -426,7 +426,7 @@ fun VoiceHomeScreen(
                     phase == AssistantPhase.LISTENING && livePartial.isNotBlank() ->
                         "\"$livePartial\""
                     phase == AssistantPhase.LISTENING ->
-                        "এখন বলো... আমি মনোযোগ দিয়ে শুনছি (বাংলা, সিলেটি, বাংলিশ বা ইংরেজি)"
+                        "এখন বলুন (বাংলা, সিলেটি, বাংলিশ বা ইংরেজি)"
                     liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
                         "\"$liveFinal\""
                     phase == AssistantPhase.SPEAKING ->
@@ -517,6 +517,32 @@ fun VoiceHomeScreen(
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
+
+                if (sessionSnapshot.queuedCommandsCount > 0) {
+                    Surface(
+                        color = AyraMetallicPurple.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, AyraMetallicPurple.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("voice_queued_commands_banner")
+                    ) {
+                        Text(
+                            text = if (sessionSnapshot.queuedCommandPreview.isNotBlank()) {
+                                "অপেক্ষমাণ নির্দেশ (${sessionSnapshot.queuedCommandsCount}টি): \"${sessionSnapshot.queuedCommandPreview}\""
+                            } else {
+                                "অপেক্ষমাণ নির্দেশ: ${sessionSnapshot.queuedCommandsCount}টি — বর্তমান কাজ শেষ হলে চলবে"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AyraCyanHighlight,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
 
                 // Real-Time Glowing Audio Waveform directly below Captions (Image 1 UI Reference)
                 AyraAudioWaveform(

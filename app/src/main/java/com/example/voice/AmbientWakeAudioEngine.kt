@@ -96,6 +96,7 @@ class AmbientWakeAudioEngine(
         ambientMode: Boolean,
         wakeWordMode: Boolean,
         isSpeakingOrBusy: () -> Boolean,
+        isSpeakingProvider: () -> Boolean = { false },
         onSpeechOnsetDetected: () -> Unit
     ): Boolean {
         pausedForRecognition = false
@@ -131,7 +132,16 @@ class AmbientWakeAudioEngine(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
+        // Prefer VOICE_COMMUNICATION (hardware AEC-friendly for full-duplex barge-in), fallback to VOICE_RECOGNITION
         val audioRecord = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            ).takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+        }.getOrNull() ?: runCatching {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 SAMPLE_RATE,
@@ -177,16 +187,18 @@ class AmbientWakeAudioEngine(
                 audioRecord.startRecording()
                 while (isActive && !pausedForRecognition) {
                     val now = System.currentTimeMillis()
-                    if (isSpeakingOrBusy() || now < suppressTriggersUntilMs) {
+                    val ayraSpeaking = isSpeakingProvider()
+                    if ((!ayraSpeaking && isSpeakingOrBusy()) || now < suppressTriggersUntilMs) {
                         consecutiveVoiceFrames = 0
-                        delay(180L)
+                        delay(160L)
                         continue
                     }
 
+                    val threshold = if (ayraSpeaking) SPEAKING_BARGE_IN_THRESHOLD else SPEECH_ONSET_THRESHOLD
                     val read = audioRecord.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         val rms = computeAudioFrameRms(buffer, read)
-                        if (rms >= SPEECH_ONSET_THRESHOLD) {
+                        if (rms >= threshold) {
                             consecutiveVoiceFrames++
                             if (consecutiveVoiceFrames >= REQUIRED_CONSECUTIVE_FRAMES) {
                                 consecutiveVoiceFrames = 0
@@ -241,6 +253,7 @@ class AmbientWakeAudioEngine(
 
     companion object {
         internal const val SPEECH_ONSET_THRESHOLD = 0.065f
+        internal const val SPEAKING_BARGE_IN_THRESHOLD = 0.14f
         internal const val REQUIRED_CONSECUTIVE_FRAMES = 3
         internal const val DEFAULT_COOLDOWN_MS = 4500L
 

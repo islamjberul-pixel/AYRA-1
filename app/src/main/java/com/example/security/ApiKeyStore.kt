@@ -23,6 +23,10 @@ private const val GCM_TAG_BITS = 128
 enum class ApiProviderKey(val prefKey: String, val label: String) {
     GEMINI("gemini_api_key_enc", "Gemini API"),
     GROQ("groq_api_key_enc", "Groq API"),
+    OPENROUTER("openrouter_api_key_enc", "OpenRouter API"),
+    AIMLAPI("aimlapi_api_key_enc", "AIMLAPI"),
+    OPENAI("openai_api_key_enc", "OpenAI API"),
+    ZAI("zai_api_key_enc", "Z.AI (GLM) API"),
     OPTIONAL_AI("optional_ai_key_enc", "Optional AI API"),
     CARTESIA("cartesia_api_key_enc", "Cartesia API")
 }
@@ -93,6 +97,9 @@ class ApiKeyStore(context: Context) {
             prefs.edit().clear().apply()
         }
     }
+
+    fun allSavedKeyValues(): List<String> =
+        ApiProviderKey.entries.mapNotNull { getKey(it).takeIf { key -> key.isNotBlank() } }
 
     fun getMaskedKey(provider: ApiProviderKey): String {
         val raw = getKey(provider)

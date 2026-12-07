@@ -83,6 +83,7 @@ import com.example.data.firebase.AuthConnectionState
 import com.example.data.firebase.BackendStatus
 import com.example.data.firebase.RtdbConnectionState
 import com.example.data.repository.AiProviderType
+import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.LowEndModeOption
 import com.example.health.SubsystemHealthStatus
@@ -90,6 +91,8 @@ import com.example.health.SystemHealthReport
 import com.example.session.VoiceCloneUiState
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
+import com.example.ui.components.DedicatedProviderApiCard
+import com.example.ui.components.MultiAiRoutingCard
 import com.example.ui.theme.AyraCyanHighlight
 import com.example.ui.theme.AyraError
 import com.example.ui.theme.AyraGlassBorder
@@ -126,6 +129,10 @@ fun SettingsBackendScreen(
     aiDiagnostics: AiProviderDiagnostics = AiProviderDiagnostics(),
     geminiKeyMasked: String = "",
     groqKeyMasked: String = "",
+    openRouterKeyMasked: String = "",
+    aimlApiKeyMasked: String = "",
+    openAiKeyMasked: String = "",
+    zAiKeyMasked: String = "",
     optionalKeyMasked: String = "",
     cartesiaKeyMasked: String = "",
     ambientWakeState: AmbientWakeState = AmbientWakeState(),
@@ -202,10 +209,20 @@ fun SettingsBackendScreen(
     onDisconnectCartesiaApi: () -> Unit = {},
     onUpdatePrimaryAiProvider: (AiProviderType) -> Unit = {},
     onUpdateFallbackAiProvider: (AiProviderType?) -> Unit = {},
+    onUpdateGeminiEnabled: (Boolean) -> Unit = {},
     onUpdateGroqEnabled: (Boolean) -> Unit = {},
     onUpdateGroqModelId: (String) -> Unit = {},
     onTestGeminiConnection: () -> Unit = {},
     onTestGroqConnection: () -> Unit = {},
+    onUpdateAiRoutingMode: (AiRoutingMode) -> Unit = {},
+    onMoveManualPriority: (AiProviderType, Boolean) -> Unit = { _, _ -> },
+    onUpdateDedicatedProviderEnabled: (AiProviderType, Boolean) -> Unit = { _, _ -> },
+    onSaveDedicatedProviderKeyOnly: (AiProviderType, String) -> Unit = { _, _ -> },
+    onConnectDedicatedProviderApi: (AiProviderType, String) -> Unit = { _, _ -> },
+    onTestDedicatedProviderConnection: (AiProviderType) -> Unit = {},
+    onRefreshDedicatedProviderModels: (AiProviderType) -> Unit = {},
+    onSelectDedicatedProviderModel: (AiProviderType, String) -> Unit = { _, _ -> },
+    onDisconnectDedicatedProviderApi: (AiProviderType) -> Unit = {},
     onUpdateSilentMode: (Boolean) -> Unit = {},
     onUpdateProactiveScreenAwareness: (Boolean) -> Unit = {},
     onUpdateAmbientListening: (Boolean) -> Unit = {},
@@ -222,8 +239,6 @@ fun SettingsBackendScreen(
     var nameDraft by remember(settings.userPreferredName) { mutableStateOf(settings.userPreferredName) }
     var cloneVoiceNameDraft by remember { mutableStateOf("আমার আয়রা ভয়েস") }
     var privateVoiceIdDraft by remember(settings.customVoiceId) { mutableStateOf(settings.customVoiceId) }
-    var geminiApiKeyInput by remember { mutableStateOf("") }
-    var groqApiKeyInput by remember { mutableStateOf("") }
     var optionalApiKeyInput by remember { mutableStateOf("") }
     var optionalPresetDraft by remember(settings.optionalProviderPreset) {
         mutableStateOf(settings.optionalProviderPreset)
@@ -242,7 +257,6 @@ fun SettingsBackendScreen(
     }
     var optionalKeyVisible by remember { mutableStateOf(false) }
     var cartesiaApiKeyInput by remember { mutableStateOf("") }
-    var groqModelDraft by remember(settings.groqModelId) { mutableStateOf(settings.groqModelId) }
     var consentChecked by remember { mutableStateOf(false) }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
@@ -292,20 +306,24 @@ fun SettingsBackendScreen(
                         backendStatus.cloudSyncEnabled -> "সংযোগ চলছে..."
                         else -> "প্রস্তুত (লোকাল মোড)"
                     }
-                    val geminiSummary = when (val g = aiDiagnostics.geminiHealth) {
-                        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
-                        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
-                        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
-                        is ProviderHealthStatus.Connected -> "সংযুক্ত"
-                        is ProviderHealthStatus.Failed -> "ব্যর্থ"
-                    }
-                    val groqSummary = when (aiDiagnostics.groqHealth) {
-                        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
-                        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
-                        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
-                        is ProviderHealthStatus.Connected -> "সংযুক্ত"
-                        is ProviderHealthStatus.Failed -> "ব্যর্থ"
-                    }
+                    val geminiSummary = summarizeHealthStatus(aiDiagnostics.geminiHealth, settings.geminiEnabled)
+                    val groqSummary = summarizeHealthStatus(aiDiagnostics.groqHealth, settings.groqEnabled)
+                    val openRouterSummary = summarizeHealthStatus(
+                        aiDiagnostics.providerStatuses[AiProviderType.OPENROUTER]?.health ?: ProviderHealthStatus.Unconfigured,
+                        settings.openRouterEnabled
+                    )
+                    val aimlApiSummary = summarizeHealthStatus(
+                        aiDiagnostics.providerStatuses[AiProviderType.AIMLAPI]?.health ?: ProviderHealthStatus.Unconfigured,
+                        settings.aimlApiEnabled
+                    )
+                    val openAiSummary = summarizeHealthStatus(
+                        aiDiagnostics.providerStatuses[AiProviderType.OPENAI]?.health ?: ProviderHealthStatus.Unconfigured,
+                        settings.openAiEnabled
+                    )
+                    val zAiSummary = summarizeHealthStatus(
+                        aiDiagnostics.providerStatuses[AiProviderType.ZAI]?.health ?: ProviderHealthStatus.Unconfigured,
+                        settings.zAiEnabled
+                    )
                     val optionalSummary = when (aiDiagnostics.optionalHealth) {
                         ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
                         ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
@@ -322,6 +340,10 @@ fun SettingsBackendScreen(
                     val sanitizedErrors = listOfNotNull(
                         aiDiagnostics.geminiLastError?.let { "Gemini: $it" },
                         aiDiagnostics.groqLastError?.let { "Groq: $it" },
+                        aiDiagnostics.providerStatuses[AiProviderType.OPENROUTER]?.lastError?.let { "OpenRouter: $it" },
+                        aiDiagnostics.providerStatuses[AiProviderType.AIMLAPI]?.lastError?.let { "AIMLAPI: $it" },
+                        aiDiagnostics.providerStatuses[AiProviderType.OPENAI]?.lastError?.let { "OpenAI: $it" },
+                        aiDiagnostics.providerStatuses[AiProviderType.ZAI]?.lastError?.let { "Z.AI: $it" },
                         aiDiagnostics.optionalLastError?.let { "Optional AI: $it" },
                         (cartesiaStatus as? CartesiaStatus.Error)?.message?.let { "Cartesia: $it" },
                         backendStatus.lastErrorMessage?.takeIf { backendStatus.cloudSyncEnabled }?.let { "Firebase: $it" }
@@ -346,17 +368,15 @@ fun SettingsBackendScreen(
                             }
                             DashboardLine("Firebase", firebaseSummary)
                             DashboardLine("সর্বশেষ সিঙ্ক", formatDashboardTimestamp(backendStatus.lastSuccessfulSyncAt))
-                            DashboardLine("Dedicated Gemini", geminiSummary)
-                            DashboardLine("Gemini মডেল", settings.effectiveGeminiModelLabel())
-                            DashboardLine("Dedicated Groq", groqSummary)
-                            DashboardLine("Groq মডেল", settings.effectiveGroqModelLabel())
-                            DashboardLine("Optional AI", optionalSummary)
-                            DashboardLine(
-                                "Optional মডেল",
-                                "${settings.effectiveOptionalModelLabel()} (${settings.optionalProtocol.label})"
-                            )
-                            DashboardLine("Primary AI", settings.primaryAiProvider.label)
-                            DashboardLine("Fallback AI", settings.fallbackAiProvider?.label ?: "বন্ধ")
+                            DashboardLine("AI রাউটিং মোড", settings.aiRoutingMode.label)
+                            DashboardLine("সক্রিয় AI", aiDiagnostics.lastUsedProvider?.label ?: settings.primaryAiProvider.label)
+                            DashboardLine("Gemini", "$geminiSummary (${settings.effectiveGeminiModelLabel()})")
+                            DashboardLine("Groq", "$groqSummary (${settings.effectiveGroqModelLabel()})")
+                            DashboardLine("OpenRouter", "$openRouterSummary (${settings.effectiveOpenRouterModelLabel()})")
+                            DashboardLine("AIMLAPI", "$aimlApiSummary (${settings.effectiveAimlApiModelLabel()})")
+                            DashboardLine("OpenAI", "$openAiSummary (${settings.effectiveOpenAiModelLabel()})")
+                            DashboardLine("Z.AI (GLM)", "$zAiSummary (${settings.effectiveZAiModelLabel()})")
+                            DashboardLine("Optional AI", "$optionalSummary (${settings.effectiveOptionalModelLabel()})")
                             DashboardLine("Cartesia", cartesiaSummary)
                             DashboardLine("ফিমেল ভয়েস", settings.effectiveCartesiaVoiceName().ifBlank { "নির্বাচিত নয়" })
                             DashboardLine("TTS মডেল", settings.cartesiaTtsModelId.ifBlank { "নির্বাচিত নয়" })
@@ -370,7 +390,7 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 0A-2. Automatic 18-Point System Health Monitor & Safe Error Logs
+                // 0A-2. Automatic 22-Point System Health Monitor & Safe Error Logs
                 item {
                     AyraGlassCard(
                         cornerRadius = 20.dp,
@@ -404,7 +424,7 @@ fun SettingsBackendScreen(
                             }
 
                             Text(
-                                text = "মাইক্রোফোন, STT, AI রাউটার, Cartesia/ফিমেল TTS, Firebase, DNS, অ্যাক্সেসিবিলিটি ও ব্যাটারি স্ট্যাটাস একসাথে পরীক্ষা করে (API Key কখনোই লগে দেখানো হয় না)।",
+                                text = "২২টি সিস্টেম পরীক্ষা: মাইক্রোফোন, লাইভ ট্রান্সক্রিপশন, ৬টি AI প্রোভাইডার + Optional AI, Cartesia/ফিমেল TTS, Firebase, DNS, পারফরম্যান্স ও অ্যাক্সেসিবিলিটি একসাথে যাচাই করে (API Key কখনোই লগে দেখানো হয় না)।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -534,10 +554,8 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 0C. API Connect Hub (User-supplied Keys via Android Keystore AES-GCM)
+                // 0C. Multi-AI Provider API Hub (6 Dedicated Providers + Custom Optional + Cartesia)
                 item {
-                    val geminiConnected = aiDiagnostics.geminiHealth is ProviderHealthStatus.Connected
-                    val groqConnected = aiDiagnostics.groqHealth is ProviderHealthStatus.Connected
                     val optionalConnected = aiDiagnostics.optionalHealth is ProviderHealthStatus.Connected
                     val optionalChecking = aiDiagnostics.optionalHealth is ProviderHealthStatus.Checking
                     val cartesiaConnected = cartesiaStatus is CartesiaStatus.Connected
@@ -555,85 +573,66 @@ fun SettingsBackendScreen(
                                 Icon(Icons.Filled.Key, contentDescription = null, tint = AyraCyanHighlight)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "API Connect (সুরক্ষিত লোকাল কী স্টোর)",
+                                    text = "Multi-AI ও Voice API কনফিগারেশন",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
                             Text(
-                                text = "আপনার নিজস্ব API Key দিন। সব কী কেবল এই ডিভাইসে Android Keystore AES-256-GCM দ্বারা এনক্রিপ্টেড অবস্থায় সংরক্ষিত থাকে।",
+                                text = "Gemini, Groq, OpenRouter, AIMLAPI, OpenAI ও Z.AI (GLM)-এর জন্য আলাদা কী দিন। সব কী কেবল এই ডিভাইসে Android Keystore AES-256-GCM দ্বারা এনক্রিপ্টেড থাকে।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            ApiKeyConnectBlock(
-                                title = "Google Gemini API (Dedicated)",
-                                placeholder = "AIza... (Gemini API Key)",
-                                inputValue = geminiApiKeyInput,
-                                onInputChange = { geminiApiKeyInput = it },
-                                maskedSavedKey = geminiKeyMasked,
-                                isConnected = geminiConnected,
-                                isChecking = aiDiagnostics.geminiHealth is ProviderHealthStatus.Checking,
-                                statusDetail = when (val st = aiDiagnostics.geminiHealth) {
-                                    is ProviderHealthStatus.Connected -> st.detail
-                                    is ProviderHealthStatus.Failed -> st.error
-                                    ProviderHealthStatus.Checking -> "মডেল যাচাই চলছে..."
-                                    ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
-                                    ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
-                                },
-                                isError = aiDiagnostics.geminiHealth is ProviderHealthStatus.Failed,
-                                testTagPrefix = "gemini_api",
-                                onConnect = {
-                                    val key = geminiApiKeyInput.trim()
-                                    if (key.isNotBlank()) {
-                                        onConnectGeminiApi(key)
-                                        geminiApiKeyInput = ""
-                                    } else {
-                                        onReconnectGeminiApi()
-                                    }
-                                },
-                                onDisconnect = {
-                                    geminiApiKeyInput = ""
-                                    onDisconnectGeminiApi()
-                                }
+                            val dedicatedSpecs = listOf(
+                                Triple(AiProviderType.GEMINI, geminiKeyMasked, "AIza... (Gemini API Key)"),
+                                Triple(AiProviderType.GROQ, groqKeyMasked, "gsk_... (Groq API Key)"),
+                                Triple(AiProviderType.OPENROUTER, openRouterKeyMasked, "sk-or-... (OpenRouter API Key)"),
+                                Triple(AiProviderType.AIMLAPI, aimlApiKeyMasked, "AIMLAPI Key"),
+                                Triple(AiProviderType.OPENAI, openAiKeyMasked, "sk-... (OpenAI API Key)"),
+                                Triple(AiProviderType.ZAI, zAiKeyMasked, "Z.AI (GLM) API Key")
                             )
+
+                            dedicatedSpecs.forEach { (provider, maskedKey, placeholderHint) ->
+                                DedicatedProviderApiCard(
+                                    provider = provider,
+                                    settings = settings,
+                                    aiDiagnostics = aiDiagnostics,
+                                    maskedSavedKey = maskedKey,
+                                    placeholderHint = placeholderHint,
+                                    onToggleEnabled = { enabled ->
+                                        if (provider == AiProviderType.GEMINI) {
+                                            onUpdateGeminiEnabled(enabled)
+                                        }
+                                        if (provider == AiProviderType.GROQ) {
+                                            onUpdateGroqEnabled(enabled)
+                                        }
+                                        onUpdateDedicatedProviderEnabled(provider, enabled)
+                                    },
+                                    onSaveKeyOnly = { key ->
+                                        onSaveDedicatedProviderKeyOnly(provider, key)
+                                    },
+                                    onConnectOrTest = { typedKey ->
+                                        if (typedKey.isNotBlank()) {
+                                            onConnectDedicatedProviderApi(provider, typedKey)
+                                        } else {
+                                            onTestDedicatedProviderConnection(provider)
+                                        }
+                                    },
+                                    onDetectModels = {
+                                        onRefreshDedicatedProviderModels(provider)
+                                    },
+                                    onSelectModel = { modelId ->
+                                        onSelectDedicatedProviderModel(provider, modelId)
+                                    },
+                                    onDisconnect = {
+                                        onDisconnectDedicatedProviderApi(provider)
+                                    }
+                                )
+                            }
 
                             HorizontalDivider(color = AyraGlassBorder)
 
-                            ApiKeyConnectBlock(
-                                title = "Groq Cloud API (Dedicated Official)",
-                                placeholder = "gsk_... (Groq API Key)",
-                                inputValue = groqApiKeyInput,
-                                onInputChange = { groqApiKeyInput = it },
-                                maskedSavedKey = groqKeyMasked,
-                                isConnected = groqConnected,
-                                isChecking = aiDiagnostics.groqHealth is ProviderHealthStatus.Checking,
-                                statusDetail = when (val st = aiDiagnostics.groqHealth) {
-                                    is ProviderHealthStatus.Connected -> st.detail
-                                    is ProviderHealthStatus.Failed -> st.error
-                                    ProviderHealthStatus.Checking -> "মডেল যাচাই চলছে..."
-                                    ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
-                                    ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয় (https://api.groq.com/openai/v1)"
-                                },
-                                isError = aiDiagnostics.groqHealth is ProviderHealthStatus.Failed,
-                                testTagPrefix = "groq_api",
-                                onConnect = {
-                                    val key = groqApiKeyInput.trim()
-                                    if (key.isNotBlank()) {
-                                        onConnectGroqApi(key)
-                                        groqApiKeyInput = ""
-                                    } else {
-                                        onReconnectGroqApi()
-                                    }
-                                },
-                                onDisconnect = {
-                                    groqApiKeyInput = ""
-                                    onDisconnectGroqApi()
-                                }
-                            )
-
-                            HorizontalDivider(color = AyraGlassBorder)
-
-                            // Universal Optional AI (3rd Independent Provider Slot)
+                            // Universal Optional AI (7th Custom Endpoint Slot)
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1563,11 +1562,22 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 7. 3-Slot Unified AI Engine (Dedicated Gemini + Dedicated Groq + Universal Optional AI)
+                // 7. Smart Multi-AI Routing (Automatic Quality/Reliability vs Manual Priority) + Optional AI Controls
+                item {
+                    MultiAiRoutingCard(
+                        settings = settings,
+                        aiDiagnostics = aiDiagnostics,
+                        onUpdateAiRoutingMode = onUpdateAiRoutingMode,
+                        onUpdatePrimaryAiProvider = onUpdatePrimaryAiProvider,
+                        onUpdateFallbackAiProvider = onUpdateFallbackAiProvider,
+                        onMoveManualPriority = onMoveManualPriority
+                    )
+                }
+
                 item {
                     AyraGlassCard(
                         cornerRadius = 20.dp,
-                        borderColor = AyraCyanHighlight.copy(alpha = 0.45f),
+                        borderColor = AyraGlassBorder,
                         modifier = Modifier.testTag("ai_provider_settings_card")
                     ) {
                         Column(
@@ -1578,244 +1588,14 @@ fun SettingsBackendScreen(
                                 Icon(Icons.Filled.SmartToy, contentDescription = null, tint = AyraCyanHighlight)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "AI প্রোভাইডার (Gemini + Groq + Optional AI)",
+                                    text = "Custom Optional AI মডেল ও নিয়ন্ত্রণ",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
 
-                            Text(
-                                text = "প্রাথমিক AI প্রোভাইডার",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                AiProviderType.entries.forEach { provider ->
-                                    FilterChip(
-                                        selected = settings.primaryAiProvider == provider,
-                                        onClick = { onUpdatePrimaryAiProvider(provider) },
-                                        label = { Text(provider.label) },
-                                        modifier = Modifier.testTag("primary_provider_${provider.name.lowercase()}")
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = "ব্যাকআপ (Failover) প্রোভাইডার",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(
-                                    selected = settings.fallbackAiProvider == null,
-                                    onClick = { onUpdateFallbackAiProvider(null) },
-                                    label = { Text("বন্ধ") },
-                                    modifier = Modifier.testTag("fallback_provider_none")
-                                )
-                                AiProviderType.entries.forEach { provider ->
-                                    FilterChip(
-                                        selected = settings.fallbackAiProvider == provider,
-                                        onClick = { onUpdateFallbackAiProvider(provider) },
-                                        label = { Text(provider.label) },
-                                        modifier = Modifier.testTag("fallback_provider_${provider.name.lowercase()}")
-                                    )
-                                }
-                            }
-
-                            val geminiDetectedList = aiDiagnostics.detectedGeminiModels
-                            val geminiFallbackIds = settings.geminiAvailableModels
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Google Gemini মডেল",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                IconButton(
-                                    onClick = onRefreshGeminiModels,
-                                    modifier = Modifier.testTag("refresh_gemini_models_button")
-                                ) {
-                                    Icon(Icons.Filled.Refresh, contentDescription = "Gemini মডেল রিফ্রেশ করুন")
-                                }
-                            }
-                            if (geminiDetectedList.isEmpty() && geminiFallbackIds.isEmpty()) {
-                                Text(
-                                    text = "কোনো Gemini মডেল এখনো সনাক্ত হয়নি। উপরের API Connect কার্ড থেকে Gemini API Key দিয়ে Connect চাপুন।",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (geminiDetectedList.isNotEmpty()) {
-                                        geminiDetectedList.take(8).forEachIndexed { idx, model ->
-                                            FilterChip(
-                                                selected = settings.geminiModelId == model.id,
-                                                onClick = { onSelectGeminiModel(model.id) },
-                                                label = { Text(model.displayName) },
-                                                modifier = Modifier.testTag("gemini_model_chip_$idx")
-                                            )
-                                        }
-                                    } else {
-                                        geminiFallbackIds.take(8).forEachIndexed { idx, modelId ->
-                                            FilterChip(
-                                                selected = settings.geminiModelId == modelId,
-                                                onClick = { onSelectGeminiModel(modelId) },
-                                                label = { Text(modelId) },
-                                                modifier = Modifier.testTag("gemini_model_chip_$idx")
-                                            )
-                                        }
-                                    }
-                                }
-                                val selectedInfo = geminiDetectedList.firstOrNull { it.id == settings.geminiModelId }
-                                if (selectedInfo != null) {
-                                    val caps = buildList {
-                                        if (selectedInfo.supportsTextGeneration) add("Text")
-                                        if (selectedInfo.supportsStreaming) add("Stream")
-                                        if (selectedInfo.supportsJsonMode) add("JSON")
-                                        if (selectedInfo.supportsVision) add("Vision")
-                                    }.joinToString(" • ")
-                                    Text(
-                                        text = "নির্বাচিত: ${selectedInfo.id} ($caps)",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = AyraCyanHighlight
-                                    )
-                                }
-                            }
-
-                            val geminiText = when (val st = aiDiagnostics.geminiHealth) {
-                                ProviderHealthStatus.Ready -> "Gemini: কী সংরক্ষিত — পরীক্ষা করুন"
-                                ProviderHealthStatus.Checking -> "Gemini: পরীক্ষা চলছে..."
-                                ProviderHealthStatus.Unconfigured -> "Gemini: API Key সংযুক্ত নেই"
-                                is ProviderHealthStatus.Connected -> st.detail
-                                is ProviderHealthStatus.Failed -> "Gemini ত্রুটি: ${st.error}"
-                            }
-                            Text(
-                                text = geminiText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (aiDiagnostics.geminiHealth is ProviderHealthStatus.Failed) AyraError else AyraCyanHighlight
-                            )
-
-                            OutlinedButton(
-                                onClick = onTestGeminiConnection,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("test_gemini_connection_button")
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Gemini সংযোগ পরীক্ষা")
-                            }
-
-                            HorizontalDivider(color = AyraGlassBorder)
-
-                            SettingToggleRow(
-                                title = "Groq Cloud চালু রাখুন",
-                                subtitle = "API Connect-এ Groq API Key (gsk_...) যুক্ত থাকলে প্রাথমিক বা স্বয়ংক্রিয় ব্যাকআপ হিসেবে কাজ করবে।",
-                                checked = settings.groqEnabled,
-                                onCheckedChange = onUpdateGroqEnabled,
-                                testTag = "grok_enabled_switch"
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Groq মডেল তালিকা",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                IconButton(
-                                    onClick = onRefreshGroqModels,
-                                    modifier = Modifier.testTag("refresh_groq_models_button")
-                                ) {
-                                    Icon(Icons.Filled.Refresh, contentDescription = "Groq মডেল রিফ্রেশ করুন")
-                                }
-                            }
-
-                            val groqDetected = aiDiagnostics.detectedGroqModels.ifEmpty { settings.groqAvailableModels }
-                            if (groqDetected.isNotEmpty()) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    groqDetected.take(8).forEachIndexed { idx, modelId ->
-                                        FilterChip(
-                                            selected = settings.groqModelId == modelId,
-                                            onClick = {
-                                                groqModelDraft = modelId
-                                                onUpdateGroqModelId(modelId)
-                                            },
-                                            label = { Text(modelId) },
-                                            modifier = Modifier.testTag("groq_model_chip_$idx")
-                                        )
-                                    }
-                                }
-                            } else {
-                                Text(
-                                    text = "Groq Connect করলে উপলব্ধ মডেলগুলো এখানে স্বয়ংক্রিয়ভাবে দেখাবে।",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                OutlinedTextField(
-                                    value = groqModelDraft,
-                                    onValueChange = { groqModelDraft = it },
-                                    label = { Text("Groq Model ID (স্বয়ংক্রিয়/কাস্টম)") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("groq_model_input")
-                                )
-                                Button(
-                                    onClick = { onUpdateGroqModelId(groqModelDraft.trim()) },
-                                    enabled = groqModelDraft.isNotBlank(),
-                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.testTag("save_groq_model_button")
-                                ) {
-                                    Text("সেট")
-                                }
-                            }
-
-                            val groqStatusMsg = when (val st = aiDiagnostics.groqHealth) {
-                                ProviderHealthStatus.Ready -> "Groq: কী সংরক্ষিত — পরীক্ষা করুন"
-                                ProviderHealthStatus.Checking -> "Groq: সংযোগ পরীক্ষা চলছে..."
-                                ProviderHealthStatus.Unconfigured -> "Groq: API Key সংযুক্ত নেই"
-                                is ProviderHealthStatus.Connected -> st.detail
-                                is ProviderHealthStatus.Failed -> "Groq ত্রুটি: ${st.error}"
-                            }
-                            Text(
-                                text = groqStatusMsg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = when (aiDiagnostics.groqHealth) {
-                                    is ProviderHealthStatus.Connected -> AyraSuccess
-                                    is ProviderHealthStatus.Failed -> AyraError
-                                    ProviderHealthStatus.Unconfigured -> AyraWarning
-                                    else -> AyraCyanHighlight
-                                }
-                            )
-
-                            OutlinedButton(
-                                onClick = onTestGroqConnection,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("test_groq_connection_button")
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Groq সংযোগ পরীক্ষা")
-                            }
-
-                            HorizontalDivider(color = AyraGlassBorder)
-
                             SettingToggleRow(
                                 title = "Optional AI (${settings.effectiveOptionalProviderLabel()}) চালু রাখুন",
-                                subtitle = "৩য় স্বাধীন AI স্লট — প্রাথমিক বা Failover হিসেবে ব্যবহার হবে।",
+                                subtitle = "৭ম কাস্টম AI স্লট — যেকোনো OpenAI-compatible বা Gemini এন্ডপয়েন্ট।",
                                 checked = settings.optionalEnabled,
                                 onCheckedChange = onUpdateOptionalEnabled,
                                 testTag = "optional_enabled_switch"
@@ -1868,20 +1648,6 @@ fun SettingsBackendScreen(
                                         }
                                     }
                                 }
-                                val selOptInfo = optDetected.firstOrNull { it.id == settings.optionalModelId }
-                                if (selOptInfo != null) {
-                                    val optCaps = buildList {
-                                        if (selOptInfo.supportsTextGeneration) add("Text")
-                                        if (selOptInfo.supportsStreaming) add("Stream")
-                                        if (selOptInfo.supportsJsonMode) add("JSON")
-                                        if (selOptInfo.supportsVision) add("Vision")
-                                    }.joinToString(" • ")
-                                    Text(
-                                        text = "নির্বাচিত: ${selOptInfo.id} ($optCaps)",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = AyraCyanHighlight
-                                    )
-                                }
                             } else {
                                 Text(
                                     text = "উপরের Universal Optional AI সেকশন থেকে Connect করলে মডেল তালিকা দেখাবে বা Manual Model ID ব্যবহার করা যাবে।",
@@ -1925,21 +1691,6 @@ fun SettingsBackendScreen(
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Optional AI সংযোগ পরীক্ষা")
-                            }
-
-                            if (!aiDiagnostics.failoverNotice.isNullOrBlank()) {
-                                Surface(
-                                    color = AyraWarning.copy(alpha = 0.14f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = aiDiagnostics.failoverNotice,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = AyraWarning,
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                }
                             }
                         }
                     }
@@ -2274,6 +2025,17 @@ private fun ApiKeyConnectBlock(
                 }
             }
         }
+    }
+}
+
+private fun summarizeHealthStatus(status: ProviderHealthStatus, enabled: Boolean): String {
+    if (!enabled) return "নিষ্ক্রিয়"
+    return when (status) {
+        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
+        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
+        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
+        is ProviderHealthStatus.Connected -> "সংযুক্ত"
+        is ProviderHealthStatus.Failed -> "ব্যর্থ"
     }
 }
 

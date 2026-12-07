@@ -16,6 +16,7 @@ import com.example.ai.ProviderHealthStatus
 import com.example.data.firebase.AuthConnectionState
 import com.example.data.firebase.FirebaseManager
 import com.example.data.firebase.RtdbConnectionState
+import com.example.data.repository.AiProviderType
 import com.example.data.repository.AyraSettings
 import com.example.network.NetworkResilience
 import com.example.overlay.FloatingOrbService
@@ -90,7 +91,11 @@ class SystemHealthMonitor(
             geminiKey = aiEngine.geminiClient.configuredApiKey(),
             groqKey = aiEngine.groqClient.configuredApiKey(),
             optionalKey = aiEngine.optionalClient.configuredApiKey(),
-            cartesiaKey = voiceEngine.cartesiaClient.configuredApiKey()
+            cartesiaKey = voiceEngine.cartesiaClient.configuredApiKey(),
+            openRouterKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.OPENROUTER),
+            aimlApiKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.AIMLAPI),
+            openAiKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.OPENAI),
+            zAiKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.ZAI)
         )
         if (safeMsg.isBlank()) return
         synchronized(logLock) {
@@ -178,28 +183,57 @@ class SystemHealthMonitor(
             )
         }
 
-        // 3. Active AI Provider Router
+        // 3. Live Transcription Pipeline Readiness
+        val partialCapable = sttAvailable && micGranted
+        checks += if (partialCapable) {
+            SubsystemCheckResult(
+                id = "live_transcription",
+                titleBn = "লাইভ ভয়েস ট্রান্সক্রিপশন",
+                status = SubsystemHealthStatus.OK,
+                detailBn = "কথা বলার সময় সরাসরি লাইভ লেখা প্রদর্শন প্রস্তুত।"
+            )
+        } else {
+            SubsystemCheckResult(
+                id = "live_transcription",
+                titleBn = "লাইভ ভয়েস ট্রান্সক্রিপশন",
+                status = SubsystemHealthStatus.WARNING,
+                detailBn = "মাইক্রোফোন বা স্পিচ সার্ভিস অনুপস্থিত থাকায় লাইভ ট্রান্সক্রিপশন সীমিত।"
+            )
+        }
+
+        // 4. Active Multi-AI Provider Router
         val diag = aiEngine.diagnostics.value
-        val activeOrder = AIEngine.resolveProviderOrder(settings)
+        val activeOrder = aiEngine.effectiveProviderOrder(settings)
         checks += if (activeOrder.isEmpty()) {
             SubsystemCheckResult(
                 id = "ai_router",
-                titleBn = "অ্যাক্টিভ AI রাউটার",
+                titleBn = "মাল্টি-AI রাউটার (${settings.aiRoutingMode.label})",
                 status = SubsystemHealthStatus.ERROR,
-                detailBn = "কোনো AI প্রোভাইডার (Gemini/Groq/Optional) সক্রিয় নেই।",
-                fixHintBn = "সেটিং → API Connect থেকে অন্তত একটি AI কী সংযুক্ত করো।"
+                detailBn = "কোনো AI প্রোভাইডার (Gemini/Groq/OpenRouter/AIMLAPI/OpenAI/Z.AI) সক্রিয় নেই।",
+                fixHintBn = "সেটিং → AI Providers থেকে অন্তত একটি AI কী সংযুক্ত করো।"
             )
         } else {
             SubsystemCheckResult(
                 id = "ai_router",
-                titleBn = "অ্যাক্টিভ AI রাউটার",
+                titleBn = "মাল্টি-AI রাউটার (${settings.aiRoutingMode.label})",
                 status = SubsystemHealthStatus.OK,
                 detailBn = "প্রাথমিক: ${activeOrder.first().label}" +
-                    if (activeOrder.size > 1) " (ফেইলওভার: ${activeOrder.drop(1).joinToString(" → ") { it.label }})" else ""
+                    if (activeOrder.size > 1) " (ব্যাকআপ: ${activeOrder.drop(1).joinToString(" → ") { it.label }})" else ""
             )
         }
 
-        // 4. Groq Status & Model
+        // 5. Gemini Status & Model
+        checks += evaluateProviderCheck(
+            id = "gemini",
+            title = "Google Gemini AI",
+            configured = aiEngine.geminiClient.isConfigured(),
+            enabled = settings.geminiEnabled,
+            modelId = settings.geminiModelId.ifBlank { diag.geminiDetectedModel },
+            health = diag.geminiHealth,
+            lastError = diag.geminiLastError
+        )
+
+        // 6. Groq Status & Model
         checks += evaluateProviderCheck(
             id = "groq",
             title = "Groq AI",
@@ -210,18 +244,55 @@ class SystemHealthMonitor(
             lastError = diag.groqLastError
         )
 
-        // 5. Gemini Status & Model
+        // 7. OpenRouter Status & Model
+        val openRouterSlot = diag.providerStatuses[AiProviderType.OPENROUTER]
         checks += evaluateProviderCheck(
-            id = "gemini",
-            title = "Google Gemini AI",
-            configured = aiEngine.geminiClient.isConfigured(),
-            enabled = true,
-            modelId = settings.geminiModelId.ifBlank { diag.geminiDetectedModel },
-            health = diag.geminiHealth,
-            lastError = diag.geminiLastError
+            id = "openrouter",
+            title = "OpenRouter AI",
+            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENROUTER),
+            enabled = settings.openRouterEnabled,
+            modelId = settings.openRouterModelId.ifBlank { openRouterSlot?.selectedModel.orEmpty() },
+            health = openRouterSlot?.health ?: ProviderHealthStatus.Unconfigured,
+            lastError = openRouterSlot?.lastError
         )
 
-        // 6. Universal Optional AI Status
+        // 8. AIMLAPI Status & Model
+        val aimlSlot = diag.providerStatuses[AiProviderType.AIMLAPI]
+        checks += evaluateProviderCheck(
+            id = "aimlapi",
+            title = "AIMLAPI",
+            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.AIMLAPI),
+            enabled = settings.aimlApiEnabled,
+            modelId = settings.aimlApiModelId.ifBlank { aimlSlot?.selectedModel.orEmpty() },
+            health = aimlSlot?.health ?: ProviderHealthStatus.Unconfigured,
+            lastError = aimlSlot?.lastError
+        )
+
+        // 9. OpenAI Status & Model
+        val openAiSlot = diag.providerStatuses[AiProviderType.OPENAI]
+        checks += evaluateProviderCheck(
+            id = "openai",
+            title = "OpenAI",
+            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENAI),
+            enabled = settings.openAiEnabled,
+            modelId = settings.openAiModelId.ifBlank { openAiSlot?.selectedModel.orEmpty() },
+            health = openAiSlot?.health ?: ProviderHealthStatus.Unconfigured,
+            lastError = openAiSlot?.lastError
+        )
+
+        // 10. Z.AI (GLM) Status & Model
+        val zAiSlot = diag.providerStatuses[AiProviderType.ZAI]
+        checks += evaluateProviderCheck(
+            id = "zai",
+            title = "Z.AI (GLM)",
+            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.ZAI),
+            enabled = settings.zAiEnabled,
+            modelId = settings.zAiModelId.ifBlank { zAiSlot?.selectedModel.orEmpty() },
+            health = zAiSlot?.health ?: ProviderHealthStatus.Unconfigured,
+            lastError = zAiSlot?.lastError
+        )
+
+        // 11. Universal Optional AI Status
         checks += evaluateProviderCheck(
             id = "optional_ai",
             title = settings.effectiveOptionalProviderLabel().ifBlank { "Optional AI" },
@@ -328,25 +399,32 @@ class SystemHealthMonitor(
             )
         }
 
-        // 11. DNS Resolution Check (safe withTimeoutOrNull)
+        // 16. DNS Resolution Check (safe withTimeoutOrNull)
         if (probeDns && netDiag.canAttemptNetwork) {
-            val dnsResults = probeCoreHostDns()
+            val dnsResults = probeCoreHostDns(settings)
             val failedHosts = dnsResults.filterValues { !it }.keys
             checks += if (failedHosts.isEmpty()) {
                 SubsystemCheckResult(
                     id = "dns",
                     titleBn = "DNS রেজোলিউশন",
                     status = SubsystemHealthStatus.OK,
-                    detailBn = "Gemini, Groq ও Cartesia ডোমেইন DNS সমাধান হচ্ছে।"
+                    detailBn = "সক্রিয় AI ও Cartesia ডোমেইন DNS সমাধান হচ্ছে।"
                 )
             } else {
                 SubsystemCheckResult(
                     id = "dns",
                     titleBn = "DNS রেজোলিউশন",
                     status = SubsystemHealthStatus.WARNING,
-                    detailBn = "DNS সমাধান ব্যর্থ হয়েছে: ${failedHosts.joinToString(", ")} (নেটওয়ার্ক বা Private DNS চেক করো)।"
+                    detailBn = "DNS সমাধান ব্যর্থ হয়েছে: ${failedHosts.joinToString(", ")} (অন্য সুস্থ প্রোভাইডারে অটো-সুইচ সচল থাকবে)।"
                 )
             }
+        } else {
+            checks += SubsystemCheckResult(
+                id = "dns",
+                titleBn = "DNS রেজোলিউশন",
+                status = SubsystemHealthStatus.UNCONFIGURED,
+                detailBn = if (!netDiag.canAttemptNetwork) "ইন্টারনেট সংযোগ না থাকায় DNS পরীক্ষা স্থগিত।" else "দ্রুত লোকাল পরীক্ষায় DNS প্রোব স্কিপ করা হয়েছে।"
+            )
         }
 
         // 13. Accessibility Service
@@ -481,6 +559,20 @@ class SystemHealthMonitor(
             )
         }
 
+        // 22. Device Low-RAM / Nokia C30 Performance Profile
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val isLowRam = am?.isLowRamDevice == true
+        checks += SubsystemCheckResult(
+            id = "device_performance",
+            titleBn = "ডিভাইস মেমোরি ও পারফরম্যান্স",
+            status = SubsystemHealthStatus.OK,
+            detailBn = if (isLowRam) {
+                "লো-RAM ডিভাইস শনাক্ত; হালকা অ্যানিমেশন ও মেমোরি সেভার মোড (${settings.lowEndModeOption.label}) সচল।"
+            } else {
+                "মেমোরি প্রোফাইল স্বাভাবিক (${settings.lowEndModeOption.label})।"
+            }
+        )
+
         val logs = getRecentLogsSnapshot()
         val summaryBn = buildBengaliDiagnosticsReport(checks, logs, settings)
         val spokenSummaryBn = buildSpokenBengaliSummary(checks, settings)
@@ -587,12 +679,24 @@ class SystemHealthMonitor(
         }
     }
 
-    private suspend fun probeCoreHostDns(): Map<String, Boolean> {
-        val hosts = listOf(
+    private suspend fun probeCoreHostDns(settings: AyraSettings): Map<String, Boolean> {
+        val hosts = linkedSetOf(
             "api.groq.com",
             "generativelanguage.googleapis.com",
             "api.cartesia.ai"
         )
+        if (settings.openRouterEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENROUTER)) {
+            hosts += "openrouter.ai"
+        }
+        if (settings.aimlApiEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.AIMLAPI)) {
+            hosts += "api.aimlapi.com"
+        }
+        if (settings.openAiEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENAI)) {
+            hosts += "api.openai.com"
+        }
+        if (settings.zAiEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.ZAI)) {
+            hosts += "api.z.ai"
+        }
         val out = LinkedHashMap<String, Boolean>(hosts.size)
         for (host in hosts) {
             val resolved = withTimeoutOrNull(2200L) {
@@ -611,14 +715,22 @@ class SystemHealthMonitor(
             geminiKey: String = "",
             groqKey: String = "",
             optionalKey: String = "",
-            cartesiaKey: String = ""
+            cartesiaKey: String = "",
+            openRouterKey: String = "",
+            aimlApiKey: String = "",
+            openAiKey: String = "",
+            zAiKey: String = ""
         ): String {
             return SecretRedactor.sanitize(
                 raw,
                 geminiKey,
                 groqKey,
                 optionalKey,
-                cartesiaKey
+                cartesiaKey,
+                openRouterKey,
+                aimlApiKey,
+                openAiKey,
+                zAiKey
             )
         }
 

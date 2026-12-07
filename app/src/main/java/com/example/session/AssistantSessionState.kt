@@ -43,6 +43,8 @@ data class AssistantSessionSnapshot(
     val activeProviderLabel: String = "Gemini",
     val latestSystemHealthSummary: String = "",
     val floatingOrbAutoActivatedReason: String? = null,
+    val queuedCommandsCount: Int = 0,
+    val queuedCommandPreview: String = "",
     val shutdownComplete: Boolean = false
 )
 
@@ -95,6 +97,8 @@ class AssistantSessionStateHolder {
                 activeProviderLabel = current.activeProviderLabel,
                 latestSystemHealthSummary = current.latestSystemHealthSummary,
                 floatingOrbAutoActivatedReason = null,
+                queuedCommandsCount = 0,
+                queuedCommandPreview = "",
                 shutdownComplete = false
             )
         }
@@ -368,7 +372,18 @@ class AssistantSessionStateHolder {
                 activeProviderLabel = current.activeProviderLabel,
                 latestSystemHealthSummary = current.latestSystemHealthSummary,
                 floatingOrbAutoActivatedReason = null,
+                queuedCommandsCount = 0,
+                queuedCommandPreview = "",
                 shutdownComplete = true
+            )
+        }
+    }
+
+    fun updateQueueStatus(count: Int, preview: String = "") {
+        _snapshot.update {
+            it.copy(
+                queuedCommandsCount = count.coerceAtLeast(0),
+                queuedCommandPreview = if (count > 0) preview.trim().take(80) else ""
             )
         }
     }

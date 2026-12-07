@@ -58,10 +58,28 @@ class GroqClient(
         writeTimeoutSec = 20L
     )
 
+    @Volatile
+    var lastUsageInfo: String = "API কোটা/ব্যালেন্স তথ্য দেয় না"
+        private set
+
     fun configuredApiKey(): String =
         NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.GROQ))
 
     fun isConfigured(): Boolean = configuredApiKey().isNotBlank()
+
+    private fun captureRateLimitHeaders(resp: okhttp3.Response) {
+        val remReq = resp.header("x-ratelimit-remaining-requests")?.trim().orEmpty()
+        val remTok = resp.header("x-ratelimit-remaining-tokens")?.trim().orEmpty()
+        val resetReq = resp.header("x-ratelimit-reset-requests")?.trim().orEmpty()
+        val parts = buildList {
+            if (remReq.isNotBlank()) add("বাকি অনুরোধ: $remReq")
+            if (remTok.isNotBlank()) add("বাকি টোকেন: $remTok")
+            if (resetReq.isNotBlank()) add("রিসেট: $resetReq")
+        }
+        if (parts.isNotEmpty()) {
+            lastUsageInfo = parts.joinToString(" • ")
+        }
+    }
 
     suspend fun connectAndDetect(
         apiKeyOverride: String? = null,
@@ -146,6 +164,7 @@ class GroqClient(
                 .build()
 
             client.newCall(req).execute().use { resp ->
+                captureRateLimitHeaders(resp)
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     return@withContext Result.failure(
@@ -174,6 +193,7 @@ class GroqClient(
             .build()
 
         client.newCall(req).execute().use { resp ->
+            captureRateLimitHeaders(resp)
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 return Result.failure(
@@ -244,6 +264,7 @@ class GroqClient(
             .build()
 
         client.newCall(req).execute().use { resp ->
+            captureRateLimitHeaders(resp)
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 return Result.failure(
@@ -293,6 +314,7 @@ class GroqClient(
                 .build()
 
             client.newCall(req).execute().use { resp ->
+                captureRateLimitHeaders(resp)
                 if (!resp.isSuccessful) {
                     val body = resp.body?.string().orEmpty()
                     return@withContext Result.failure(

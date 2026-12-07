@@ -49,11 +49,19 @@ class AYRAAIApplication : Application() {
     val geminiClient: GeminiClient by lazy { GeminiClient(apiKeyStore, this) }
     val groqClient: GroqClient by lazy { GroqClient(apiKeyStore, this) }
     val optionalAiClient: UniversalOptionalAiClient by lazy { UniversalOptionalAiClient(apiKeyStore, this) }
+    val openAiCompatClient: com.example.ai.OpenAiCompatibleProviderClient by lazy {
+        com.example.ai.OpenAiCompatibleProviderClient(apiKeyStore, this)
+    }
+    val multiAiProviderManager: com.example.ai.MultiAiProviderManager by lazy {
+        com.example.ai.MultiAiProviderManager()
+    }
     val aiEngine: AIEngine by lazy {
         AIEngine(
             geminiClient = geminiClient,
             groqClient = groqClient,
-            optionalClient = optionalAiClient
+            optionalClient = optionalAiClient,
+            openAiCompatClient = openAiCompatClient,
+            providerManager = multiAiProviderManager
         )
     }
     val onDeviceOcrEngine: com.example.screen.OnDeviceOcrEngine by lazy {
@@ -94,7 +102,8 @@ class AYRAAIApplication : Application() {
     val unifiedSettingsController: com.example.session.UnifiedSettingsController by lazy {
         com.example.session.UnifiedSettingsController(
             settingsRepo = settingsRepository,
-            permissionManager = permissionManager
+            permissionManager = permissionManager,
+            aiEngine = aiEngine
         )
     }
 

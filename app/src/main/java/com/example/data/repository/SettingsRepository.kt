@@ -22,10 +22,55 @@ enum class ResponseStyle(val label: String) {
     DETAILED("বিস্তারিত")
 }
 
-enum class AiProviderType(val label: String) {
-    GEMINI("Dedicated Gemini"),
-    GROQ("Dedicated Groq"),
-    OPTIONAL("Optional AI")
+enum class AiProviderType(
+    val label: String,
+    val officialBaseUrl: String = "",
+    val apiKeyDocsUrl: String = ""
+) {
+    GEMINI(
+        label = "Gemini",
+        officialBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
+        apiKeyDocsUrl = "https://aistudio.google.com/app/apikey"
+    ),
+    GROQ(
+        label = "Groq",
+        officialBaseUrl = "https://api.groq.com/openai/v1",
+        apiKeyDocsUrl = "https://console.groq.com/keys"
+    ),
+    OPENROUTER(
+        label = "OpenRouter",
+        officialBaseUrl = "https://openrouter.ai/api/v1",
+        apiKeyDocsUrl = "https://openrouter.ai/keys"
+    ),
+    AIMLAPI(
+        label = "AIMLAPI",
+        officialBaseUrl = "https://api.aimlapi.com/v1",
+        apiKeyDocsUrl = "https://aimlapi.com/"
+    ),
+    OPENAI(
+        label = "OpenAI",
+        officialBaseUrl = "https://api.openai.com/v1",
+        apiKeyDocsUrl = "https://platform.openai.com/api-keys"
+    ),
+    ZAI(
+        label = "Z.AI (GLM)",
+        officialBaseUrl = "https://api.z.ai/api/paas/v4",
+        apiKeyDocsUrl = "https://z.ai/manage-apikey/apikey"
+    ),
+    OPTIONAL(
+        label = "Custom / Optional AI",
+        officialBaseUrl = "",
+        apiKeyDocsUrl = ""
+    );
+
+    companion object {
+        val DEDICATED_SIX: List<AiProviderType> = listOf(GEMINI, GROQ, OPENROUTER, AIMLAPI, OPENAI, ZAI)
+    }
+}
+
+enum class AiRoutingMode(val label: String) {
+    AUTOMATIC("স্বয়ংক্রিয় (Quality + Reliability)"),
+    MANUAL("ম্যানুয়াল Priority")
 }
 
 enum class LowEndModeOption(val label: String) {
@@ -48,20 +93,39 @@ enum class LanguagePreference(val label: String, val code: String) {
  * - Zero hardcoded AI API keys
  * - Zero hardcoded forced model IDs on fresh install
  * - Stores ONLY non-secret preferences & dynamically detected model metadata (never API keys)
- * - Supports 3 independent AI slots: Dedicated Gemini, Dedicated Groq, and Universal Optional AI
+ * - Supports 6 dedicated AI providers (Gemini, Groq, OpenRouter, AIMLAPI, OpenAI, Z.AI) + Custom Optional AI
  * - Preserves Cartesia Voice settings untouched
  */
 data class AyraSettings(
+    val geminiEnabled: Boolean = true,
     val geminiModelId: String = "",
     val geminiModelDisplayName: String = "",
     val geminiAvailableModels: List<String> = emptyList(),
     val geminiConnectedMeta: Boolean = false,
     val primaryAiProvider: AiProviderType = AiProviderType.GEMINI,
     val fallbackAiProvider: AiProviderType? = AiProviderType.GROQ,
+    val aiRoutingMode: AiRoutingMode = AiRoutingMode.AUTOMATIC,
+    val manualPriorityOrder: List<AiProviderType> = AiProviderType.DEDICATED_SIX,
     val groqEnabled: Boolean = false,
     val groqModelId: String = "",
     val groqAvailableModels: List<String> = emptyList(),
     val groqConnectedMeta: Boolean = false,
+    val openRouterEnabled: Boolean = false,
+    val openRouterModelId: String = "",
+    val openRouterAvailableModels: List<String> = emptyList(),
+    val openRouterConnectedMeta: Boolean = false,
+    val aimlApiEnabled: Boolean = false,
+    val aimlApiModelId: String = "",
+    val aimlApiAvailableModels: List<String> = emptyList(),
+    val aimlApiConnectedMeta: Boolean = false,
+    val openAiEnabled: Boolean = false,
+    val openAiModelId: String = "",
+    val openAiAvailableModels: List<String> = emptyList(),
+    val openAiConnectedMeta: Boolean = false,
+    val zAiEnabled: Boolean = false,
+    val zAiModelId: String = "",
+    val zAiAvailableModels: List<String> = emptyList(),
+    val zAiConnectedMeta: Boolean = false,
     val optionalEnabled: Boolean = false,
     val optionalProviderPreset: OptionalProviderPreset = OptionalProviderPreset.OPENAI_OFFICIAL,
     val optionalProviderName: String = "",
@@ -110,6 +174,18 @@ data class AyraSettings(
     fun effectiveGroqModelLabel(): String =
         groqModelId.ifBlank { "সংযুক্ত নয়" }
 
+    fun effectiveOpenRouterModelLabel(): String =
+        openRouterModelId.ifBlank { "সংযুক্ত নয়" }
+
+    fun effectiveAimlApiModelLabel(): String =
+        aimlApiModelId.ifBlank { "সংযুক্ত নয়" }
+
+    fun effectiveOpenAiModelLabel(): String =
+        openAiModelId.ifBlank { "সংযুক্ত নয়" }
+
+    fun effectiveZAiModelLabel(): String =
+        zAiModelId.ifBlank { "সংযুক্ত নয়" }
+
     fun effectiveOptionalProviderLabel(): String =
         optionalProviderName.ifBlank { optionalProviderPreset.label }
 
@@ -118,6 +194,56 @@ data class AyraSettings(
 
     fun effectiveOptionalBaseUrl(): String =
         optionalBaseUrl.ifBlank { optionalProviderPreset.defaultBaseUrl }
+
+    fun isProviderEnabled(type: AiProviderType): Boolean = when (type) {
+        AiProviderType.GEMINI -> geminiEnabled
+        AiProviderType.GROQ -> groqEnabled
+        AiProviderType.OPENROUTER -> openRouterEnabled
+        AiProviderType.AIMLAPI -> aimlApiEnabled
+        AiProviderType.OPENAI -> openAiEnabled
+        AiProviderType.ZAI -> zAiEnabled
+        AiProviderType.OPTIONAL -> optionalEnabled
+    }
+
+    fun isProviderConnectedMeta(type: AiProviderType): Boolean = when (type) {
+        AiProviderType.GEMINI -> geminiConnectedMeta
+        AiProviderType.GROQ -> groqConnectedMeta
+        AiProviderType.OPENROUTER -> openRouterConnectedMeta
+        AiProviderType.AIMLAPI -> aimlApiConnectedMeta
+        AiProviderType.OPENAI -> openAiConnectedMeta
+        AiProviderType.ZAI -> zAiConnectedMeta
+        AiProviderType.OPTIONAL -> optionalConnectedMeta
+    }
+
+    fun effectiveModelIdFor(type: AiProviderType): String = when (type) {
+        AiProviderType.GEMINI -> geminiModelId
+        AiProviderType.GROQ -> groqModelId
+        AiProviderType.OPENROUTER -> openRouterModelId
+        AiProviderType.AIMLAPI -> aimlApiModelId
+        AiProviderType.OPENAI -> openAiModelId
+        AiProviderType.ZAI -> zAiModelId
+        AiProviderType.OPTIONAL -> optionalModelId
+    }
+
+    fun effectiveModelLabelFor(type: AiProviderType): String = when (type) {
+        AiProviderType.GEMINI -> effectiveGeminiModelLabel()
+        AiProviderType.GROQ -> effectiveGroqModelLabel()
+        AiProviderType.OPENROUTER -> effectiveOpenRouterModelLabel()
+        AiProviderType.AIMLAPI -> effectiveAimlApiModelLabel()
+        AiProviderType.OPENAI -> effectiveOpenAiModelLabel()
+        AiProviderType.ZAI -> effectiveZAiModelLabel()
+        AiProviderType.OPTIONAL -> effectiveOptionalModelLabel()
+    }
+
+    fun availableModelsFor(type: AiProviderType): List<String> = when (type) {
+        AiProviderType.GEMINI -> geminiAvailableModels
+        AiProviderType.GROQ -> groqAvailableModels
+        AiProviderType.OPENROUTER -> openRouterAvailableModels
+        AiProviderType.AIMLAPI -> aimlApiAvailableModels
+        AiProviderType.OPENAI -> openAiAvailableModels
+        AiProviderType.ZAI -> zAiAvailableModels
+        AiProviderType.OPTIONAL -> optionalAvailableModels
+    }
 
     fun effectiveCartesiaVoiceId(): String =
         if (isCustomVoiceActive && customVoiceId.isNotBlank()) customVoiceId else cartesiaDefaultVoiceId
@@ -133,6 +259,7 @@ data class AyraSettings(
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
+        val GEMINI_ENABLED = booleanPreferencesKey("gemini_enabled")
         val GEMINI_MODEL_ID = stringPreferencesKey("detected_gemini_model_id")
         val GEMINI_MODEL_NAME = stringPreferencesKey("detected_gemini_model_name")
         val GEMINI_MODELS_JSON = stringPreferencesKey("detected_gemini_models_json")
@@ -140,11 +267,33 @@ class SettingsRepository(private val context: Context) {
 
         val PRIMARY_PROVIDER = stringPreferencesKey("primary_ai_provider")
         val FALLBACK_PROVIDER = stringPreferencesKey("fallback_ai_provider")
+        val AI_ROUTING_MODE = stringPreferencesKey("ai_routing_mode")
+        val MANUAL_PRIORITY_JSON = stringPreferencesKey("ai_manual_priority_json")
 
         val GROQ_ENABLED = booleanPreferencesKey("groq_enabled")
         val GROQ_MODEL_ID = stringPreferencesKey("detected_groq_model_id")
         val GROQ_MODELS_JSON = stringPreferencesKey("detected_groq_models_json")
         val GROQ_CONNECTED = booleanPreferencesKey("groq_connected_meta")
+
+        val OPENROUTER_ENABLED = booleanPreferencesKey("openrouter_enabled")
+        val OPENROUTER_MODEL_ID = stringPreferencesKey("openrouter_model_id")
+        val OPENROUTER_MODELS_JSON = stringPreferencesKey("openrouter_models_json")
+        val OPENROUTER_CONNECTED = booleanPreferencesKey("openrouter_connected_meta")
+
+        val AIMLAPI_ENABLED = booleanPreferencesKey("aimlapi_enabled")
+        val AIMLAPI_MODEL_ID = stringPreferencesKey("aimlapi_model_id")
+        val AIMLAPI_MODELS_JSON = stringPreferencesKey("aimlapi_models_json")
+        val AIMLAPI_CONNECTED = booleanPreferencesKey("aimlapi_connected_meta")
+
+        val OPENAI_ENABLED = booleanPreferencesKey("openai_enabled")
+        val OPENAI_MODEL_ID = stringPreferencesKey("openai_model_id")
+        val OPENAI_MODELS_JSON = stringPreferencesKey("openai_models_json")
+        val OPENAI_CONNECTED = booleanPreferencesKey("openai_connected_meta")
+
+        val ZAI_ENABLED = booleanPreferencesKey("zai_enabled")
+        val ZAI_MODEL_ID = stringPreferencesKey("zai_model_id")
+        val ZAI_MODELS_JSON = stringPreferencesKey("zai_models_json")
+        val ZAI_CONNECTED = booleanPreferencesKey("zai_connected_meta")
 
         val OPTIONAL_ENABLED = booleanPreferencesKey("optional_ai_enabled")
         val OPTIONAL_PRESET = stringPreferencesKey("optional_ai_preset")
@@ -206,6 +355,15 @@ class SettingsRepository(private val context: Context) {
             else -> runCatching { AiProviderType.valueOf(rawFallback) }.getOrNull()
         }
 
+        val routingMode = runCatching {
+            AiRoutingMode.valueOf(prefs[Keys.AI_ROUTING_MODE] ?: AiRoutingMode.AUTOMATIC.name)
+        }.getOrDefault(AiRoutingMode.AUTOMATIC)
+
+        val storedPriority = decodeStringList(prefs[Keys.MANUAL_PRIORITY_JSON])
+            .mapNotNull { runCatching { AiProviderType.valueOf(it) }.getOrNull() }
+            .distinct()
+        val manualOrder = (storedPriority + AiProviderType.DEDICATED_SIX).distinct()
+
         val optionalPreset = runCatching {
             OptionalProviderPreset.valueOf(
                 prefs[Keys.OPTIONAL_PRESET] ?: OptionalProviderPreset.OPENAI_OFFICIAL.name
@@ -226,16 +384,35 @@ class SettingsRepository(private val context: Context) {
         val onboardingDone = prefs[Keys.ONBOARDING_DONE] ?: savedName.isNotBlank()
 
         AyraSettings(
+            geminiEnabled = prefs[Keys.GEMINI_ENABLED] ?: true,
             geminiModelId = prefs[Keys.GEMINI_MODEL_ID].orEmpty().trim(),
             geminiModelDisplayName = prefs[Keys.GEMINI_MODEL_NAME].orEmpty().trim(),
             geminiAvailableModels = decodeStringList(prefs[Keys.GEMINI_MODELS_JSON]),
             geminiConnectedMeta = prefs[Keys.GEMINI_CONNECTED] ?: false,
             primaryAiProvider = primaryProv,
             fallbackAiProvider = fallbackProv,
+            aiRoutingMode = routingMode,
+            manualPriorityOrder = manualOrder,
             groqEnabled = prefs[Keys.GROQ_ENABLED] ?: false,
             groqModelId = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
             groqAvailableModels = decodeStringList(prefs[Keys.GROQ_MODELS_JSON]),
             groqConnectedMeta = prefs[Keys.GROQ_CONNECTED] ?: false,
+            openRouterEnabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
+            openRouterModelId = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+            openRouterAvailableModels = decodeStringList(prefs[Keys.OPENROUTER_MODELS_JSON]),
+            openRouterConnectedMeta = prefs[Keys.OPENROUTER_CONNECTED] ?: false,
+            aimlApiEnabled = prefs[Keys.AIMLAPI_ENABLED] ?: false,
+            aimlApiModelId = prefs[Keys.AIMLAPI_MODEL_ID].orEmpty().trim(),
+            aimlApiAvailableModels = decodeStringList(prefs[Keys.AIMLAPI_MODELS_JSON]),
+            aimlApiConnectedMeta = prefs[Keys.AIMLAPI_CONNECTED] ?: false,
+            openAiEnabled = prefs[Keys.OPENAI_ENABLED] ?: false,
+            openAiModelId = prefs[Keys.OPENAI_MODEL_ID].orEmpty().trim(),
+            openAiAvailableModels = decodeStringList(prefs[Keys.OPENAI_MODELS_JSON]),
+            openAiConnectedMeta = prefs[Keys.OPENAI_CONNECTED] ?: false,
+            zAiEnabled = prefs[Keys.ZAI_ENABLED] ?: false,
+            zAiModelId = prefs[Keys.ZAI_MODEL_ID].orEmpty().trim(),
+            zAiAvailableModels = decodeStringList(prefs[Keys.ZAI_MODELS_JSON]),
+            zAiConnectedMeta = prefs[Keys.ZAI_CONNECTED] ?: false,
             optionalEnabled = prefs[Keys.OPTIONAL_ENABLED] ?: false,
             optionalProviderPreset = optionalPreset,
             optionalProviderName = prefs[Keys.OPTIONAL_PROVIDER_NAME].orEmpty().trim(),
@@ -278,6 +455,10 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    suspend fun setGeminiEnabled(enabled: Boolean) {
+        context.ayraDataStore.edit { it[Keys.GEMINI_ENABLED] = enabled }
+    }
+
     suspend fun saveGeminiConnectionMetadata(
         selectedModelId: String,
         displayName: String,
@@ -285,6 +466,7 @@ class SettingsRepository(private val context: Context) {
         connected: Boolean
     ) {
         context.ayraDataStore.edit {
+            it[Keys.GEMINI_ENABLED] = connected
             it[Keys.GEMINI_MODEL_ID] = selectedModelId.trim()
             it[Keys.GEMINI_MODEL_NAME] = displayName.trim()
             it[Keys.GEMINI_MODELS_JSON] = encodeStringList(availableModels)
@@ -316,6 +498,18 @@ class SettingsRepository(private val context: Context) {
         context.ayraDataStore.edit { it[Keys.FALLBACK_PROVIDER] = provider?.name ?: "NONE" }
     }
 
+    suspend fun setAiRoutingMode(mode: AiRoutingMode) {
+        context.ayraDataStore.edit { it[Keys.AI_ROUTING_MODE] = mode.name }
+    }
+
+    suspend fun setManualPriorityOrder(order: List<AiProviderType>) {
+        val normalized = (order + AiProviderType.DEDICATED_SIX).distinct()
+        context.ayraDataStore.edit {
+            it[Keys.MANUAL_PRIORITY_JSON] = encodeStringList(normalized.map { p -> p.name })
+            normalized.firstOrNull()?.let { first -> it[Keys.PRIMARY_PROVIDER] = first.name }
+        }
+    }
+
     suspend fun setGroqEnabled(enabled: Boolean) {
         context.ayraDataStore.edit { it[Keys.GROQ_ENABLED] = enabled }
     }
@@ -343,6 +537,142 @@ class SettingsRepository(private val context: Context) {
             it[Keys.GROQ_MODEL_ID] = ""
             it[Keys.GROQ_MODELS_JSON] = "[]"
             it[Keys.GROQ_CONNECTED] = false
+        }
+    }
+
+    suspend fun setDedicatedProviderEnabled(provider: AiProviderType, enabled: Boolean) {
+        context.ayraDataStore.edit { prefs ->
+            when (provider) {
+                AiProviderType.GEMINI -> prefs[Keys.GEMINI_ENABLED] = enabled
+                AiProviderType.GROQ -> prefs[Keys.GROQ_ENABLED] = enabled
+                AiProviderType.OPENROUTER -> prefs[Keys.OPENROUTER_ENABLED] = enabled
+                AiProviderType.AIMLAPI -> prefs[Keys.AIMLAPI_ENABLED] = enabled
+                AiProviderType.OPENAI -> prefs[Keys.OPENAI_ENABLED] = enabled
+                AiProviderType.ZAI -> prefs[Keys.ZAI_ENABLED] = enabled
+                AiProviderType.OPTIONAL -> prefs[Keys.OPTIONAL_ENABLED] = enabled
+            }
+        }
+    }
+
+    suspend fun saveDedicatedProviderConnectionMetadata(
+        provider: AiProviderType,
+        selectedModelId: String,
+        availableModels: List<String>,
+        connected: Boolean
+    ) {
+        context.ayraDataStore.edit { prefs ->
+            when (provider) {
+                AiProviderType.OPENROUTER -> {
+                    prefs[Keys.OPENROUTER_ENABLED] = connected
+                    prefs[Keys.OPENROUTER_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.OPENROUTER_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.OPENROUTER_CONNECTED] = connected
+                }
+                AiProviderType.AIMLAPI -> {
+                    prefs[Keys.AIMLAPI_ENABLED] = connected
+                    prefs[Keys.AIMLAPI_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.AIMLAPI_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.AIMLAPI_CONNECTED] = connected
+                }
+                AiProviderType.OPENAI -> {
+                    prefs[Keys.OPENAI_ENABLED] = connected
+                    prefs[Keys.OPENAI_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.OPENAI_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.OPENAI_CONNECTED] = connected
+                }
+                AiProviderType.ZAI -> {
+                    prefs[Keys.ZAI_ENABLED] = connected
+                    prefs[Keys.ZAI_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.ZAI_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.ZAI_CONNECTED] = connected
+                }
+                AiProviderType.GROQ -> {
+                    prefs[Keys.GROQ_ENABLED] = connected
+                    prefs[Keys.GROQ_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.GROQ_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.GROQ_CONNECTED] = connected
+                }
+                AiProviderType.GEMINI -> {
+                    prefs[Keys.GEMINI_ENABLED] = connected
+                    prefs[Keys.GEMINI_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.GEMINI_MODEL_NAME] = selectedModelId.trim()
+                    prefs[Keys.GEMINI_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.GEMINI_CONNECTED] = connected
+                }
+                AiProviderType.OPTIONAL -> {
+                    prefs[Keys.OPTIONAL_ENABLED] = connected
+                    prefs[Keys.OPTIONAL_MODEL_ID] = selectedModelId.trim()
+                    prefs[Keys.OPTIONAL_MODELS_JSON] = encodeStringList(availableModels)
+                    prefs[Keys.OPTIONAL_CONNECTED] = connected
+                }
+            }
+        }
+    }
+
+    suspend fun setDedicatedProviderModelId(provider: AiProviderType, modelId: String) {
+        val clean = modelId.trim()
+        context.ayraDataStore.edit { prefs ->
+            when (provider) {
+                AiProviderType.GEMINI -> {
+                    prefs[Keys.GEMINI_MODEL_ID] = clean
+                    prefs[Keys.GEMINI_MODEL_NAME] = clean
+                }
+                AiProviderType.GROQ -> prefs[Keys.GROQ_MODEL_ID] = clean
+                AiProviderType.OPENROUTER -> prefs[Keys.OPENROUTER_MODEL_ID] = clean
+                AiProviderType.AIMLAPI -> prefs[Keys.AIMLAPI_MODEL_ID] = clean
+                AiProviderType.OPENAI -> prefs[Keys.OPENAI_MODEL_ID] = clean
+                AiProviderType.ZAI -> prefs[Keys.ZAI_MODEL_ID] = clean
+                AiProviderType.OPTIONAL -> prefs[Keys.OPTIONAL_MODEL_ID] = clean
+            }
+        }
+    }
+
+    suspend fun clearDedicatedProviderConnectionMetadata(provider: AiProviderType) {
+        context.ayraDataStore.edit { prefs ->
+            when (provider) {
+                AiProviderType.GEMINI -> {
+                    prefs[Keys.GEMINI_MODEL_ID] = ""
+                    prefs[Keys.GEMINI_MODEL_NAME] = ""
+                    prefs[Keys.GEMINI_MODELS_JSON] = "[]"
+                    prefs[Keys.GEMINI_CONNECTED] = false
+                }
+                AiProviderType.GROQ -> {
+                    prefs[Keys.GROQ_ENABLED] = false
+                    prefs[Keys.GROQ_MODEL_ID] = ""
+                    prefs[Keys.GROQ_MODELS_JSON] = "[]"
+                    prefs[Keys.GROQ_CONNECTED] = false
+                }
+                AiProviderType.OPENROUTER -> {
+                    prefs[Keys.OPENROUTER_ENABLED] = false
+                    prefs[Keys.OPENROUTER_MODEL_ID] = ""
+                    prefs[Keys.OPENROUTER_MODELS_JSON] = "[]"
+                    prefs[Keys.OPENROUTER_CONNECTED] = false
+                }
+                AiProviderType.AIMLAPI -> {
+                    prefs[Keys.AIMLAPI_ENABLED] = false
+                    prefs[Keys.AIMLAPI_MODEL_ID] = ""
+                    prefs[Keys.AIMLAPI_MODELS_JSON] = "[]"
+                    prefs[Keys.AIMLAPI_CONNECTED] = false
+                }
+                AiProviderType.OPENAI -> {
+                    prefs[Keys.OPENAI_ENABLED] = false
+                    prefs[Keys.OPENAI_MODEL_ID] = ""
+                    prefs[Keys.OPENAI_MODELS_JSON] = "[]"
+                    prefs[Keys.OPENAI_CONNECTED] = false
+                }
+                AiProviderType.ZAI -> {
+                    prefs[Keys.ZAI_ENABLED] = false
+                    prefs[Keys.ZAI_MODEL_ID] = ""
+                    prefs[Keys.ZAI_MODELS_JSON] = "[]"
+                    prefs[Keys.ZAI_CONNECTED] = false
+                }
+                AiProviderType.OPTIONAL -> {
+                    prefs[Keys.OPTIONAL_ENABLED] = false
+                    prefs[Keys.OPTIONAL_MODEL_ID] = ""
+                    prefs[Keys.OPTIONAL_MODELS_JSON] = "[]"
+                    prefs[Keys.OPTIONAL_CONNECTED] = false
+                }
+            }
         }
     }
 

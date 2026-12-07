@@ -48,21 +48,21 @@ class LocationHelper(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun fetchCurrentLocation(): LocationFetchResult = withContext(Dispatchers.Main) {
+    suspend fun fetchCurrentLocation(): LocationFetchResult {
         if (!hasLocationPermission()) {
-            return@withContext LocationFetchResult.MissingPermission(
+            return LocationFetchResult.MissingPermission(
                 permission = Manifest.permission.ACCESS_FINE_LOCATION,
                 reason = "তোমার বর্তমান লোকেশন পেতে লোকেশন অনুমতি প্রয়োজন।"
             )
         }
 
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-            ?: return@withContext LocationFetchResult.Unavailable("এই ডিভাইসে লোকেশন সেবা পাওয়া যায়নি।")
+            ?: return LocationFetchResult.Unavailable("এই ডিভাইসে লোকেশন সেবা পাওয়া যায়নি।")
 
         val gpsEnabled = runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
         val networkEnabled = runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)
         if (!gpsEnabled && !networkEnabled) {
-            return@withContext LocationFetchResult.Unavailable(
+            return LocationFetchResult.Unavailable(
                 "ফোনের লোকেশন (GPS) বন্ধ আছে। সেটিংস থেকে লোকেশন চালু করে আবার চেষ্টা করো।"
             )
         }
@@ -80,12 +80,12 @@ class LocationHelper(private val context: Context) {
 
         val best = liveLocation ?: getRecentLastKnownLocation(lm)
         if (best == null) {
-            return@withContext LocationFetchResult.Unavailable(
+            return LocationFetchResult.Unavailable(
                 "এই মুহূর্তে লাইভ লোকেশন পাওয়া যায়নি। জানালার পাশে গিয়ে আবার চেষ্টা করো।"
             )
         }
 
-        LocationFetchResult.Success(best.toDeviceLocation())
+        return LocationFetchResult.Success(best.toDeviceLocation())
     }
 
     @SuppressLint("MissingPermission")

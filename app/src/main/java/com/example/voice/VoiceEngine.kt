@@ -295,6 +295,7 @@ class VoiceEngine(
     fun startListening(
         preferredLocaleTag: String = "bn-BD",
         forceRestart: Boolean = false,
+        interruptSpeaking: Boolean = false,
         onResult: (String, DetectedLanguage) -> Unit
     ) {
         if (!forceRestart && isCurrentlyListening) {
@@ -322,14 +323,18 @@ class VoiceEngine(
         startListeningJob?.cancel()
         startListeningJob = engineScope.launch {
             val wasSpeaking = isCurrentlySpeaking
-            stopSpeakingAndAwaitDrain()
-            if (forceRestart || isRecognitionActive) {
+            if (interruptSpeaking && wasSpeaking) {
+                stopSpeakingAndAwaitDrain()
+            }
+            if (isRecognitionActive) {
                 runCatching { speechRecognizer?.cancel() }
                 isRecognitionActive = false
-                recognizerNeedsFreshCreate = true
+            }
+            if (forceRestart && recognizerNeedsFreshCreate) {
+                destroyBrokenRecognizer()
             }
             runCatching { onBeforeStartListening?.invoke() }
-            if (wasSpeaking || recognizerNeedsFreshCreate) {
+            if ((interruptSpeaking && wasSpeaking) || recognizerNeedsFreshCreate) {
                 // Nokia C30 / Android 11 audio route settle guard between TTS AudioTrack & SpeechRecognizer
                 delay(90L)
             }
@@ -359,9 +364,9 @@ class VoiceEngine(
                 )
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 4000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             }
 
             isRecognitionActive = true
@@ -458,17 +463,19 @@ class VoiceEngine(
         recognitionWatchdogJob = null
         speechEndReceived = false
 
-        // Guard: NEVER call SpeechRecognizer.stopListening() while idle (prevents repeated mic beep/chime!)
+        // Guard: NEVER call SpeechRecognizer.stopListening()/cancel() while idle (prevents repeated mic beep/chime!)
         val wasListening = isRecognitionActive || _state.value is VoiceUiState.Listening
         if (!wasListening) {
             return
         }
 
-        isRecognitionActive = false
-        runCatching {
-            speechRecognizer?.cancel()
+        if (isRecognitionActive) {
+            isRecognitionActive = false
+            runCatching {
+                speechRecognizer?.cancel()
+            }
         }
-        recognizerNeedsFreshCreate = true
+        // Keep healthy SpeechRecognizer instance alive across turns instead of recreating & chiming repeatedly
         _state.update { current ->
             if (current is VoiceUiState.Listening) VoiceUiState.Idle else current
         }
@@ -1080,6 +1087,19 @@ class VoiceEngine(
                 .replace(AYRA_SPOKEN_REGEX, "আয়রা")
                 .replace(AYRA_BAD_BENGALI_REGEX, "আয়রা")
                 .replace("আয়রা", "আয়রা")
+        }
+
+        fun isExplicitInterruptPhrase(input: String): Boolean {
+            val lower = input.lowercase().trim()
+            if (lower.isBlank()) return false
+            val phrases = listOf(
+                "ayra থামো", "আয়রা থামো", "আয়রা থামো", "থামো আয়রা", "থামো আয়রা",
+                "চুপ করো", "চুপ কর", "চুপ হও", "কথা বন্ধ করো", "কথা বলা বন্ধ করো",
+                "বলা থামাও", "পড়া বন্ধ করো", "পড়া বন্ধ করো",
+                "stop speaking", "stop talking", "be quiet", "quiet ayra", "shutup", "shut up",
+                "ayra stop", "thamo ayra", "chup koro", "kotha bondho koro"
+            )
+            return phrases.any { it in lower } || lower == "থামো" || lower == "চুপ"
         }
 
         fun detectLanguage(input: String): DetectedLanguage {

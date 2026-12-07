@@ -189,6 +189,10 @@ private fun AyraRootApp(
     val cartesiaDetectedModels by viewModel.cartesiaDetectedModels.collectAsStateWithLifecycle()
     val geminiKeyMasked by viewModel.geminiKeyMasked.collectAsStateWithLifecycle()
     val groqKeyMasked by viewModel.groqKeyMasked.collectAsStateWithLifecycle()
+    val openRouterKeyMasked by viewModel.openRouterKeyMasked.collectAsStateWithLifecycle()
+    val aimlApiKeyMasked by viewModel.aimlApiKeyMasked.collectAsStateWithLifecycle()
+    val openAiKeyMasked by viewModel.openAiKeyMasked.collectAsStateWithLifecycle()
+    val zAiKeyMasked by viewModel.zAiKeyMasked.collectAsStateWithLifecycle()
     val optionalKeyMasked by viewModel.optionalKeyMasked.collectAsStateWithLifecycle()
     val cartesiaKeyMasked by viewModel.cartesiaKeyMasked.collectAsStateWithLifecycle()
     val ambientWakeState by viewModel.ambientWakeState.collectAsStateWithLifecycle()
@@ -313,6 +317,10 @@ private fun AyraRootApp(
                 cartesiaDetectedModels = cartesiaDetectedModels,
                 geminiKeyMasked = geminiKeyMasked,
                 groqKeyMasked = groqKeyMasked,
+                openRouterKeyMasked = openRouterKeyMasked,
+                aimlApiKeyMasked = aimlApiKeyMasked,
+                openAiKeyMasked = openAiKeyMasked,
+                zAiKeyMasked = zAiKeyMasked,
                 optionalKeyMasked = optionalKeyMasked,
                 cartesiaKeyMasked = cartesiaKeyMasked,
                 ambientWakeState = ambientWakeState,
@@ -365,6 +373,10 @@ private fun MainAuthenticatedShell(
     cartesiaDetectedModels: List<String>,
     geminiKeyMasked: String,
     groqKeyMasked: String,
+    openRouterKeyMasked: String,
+    aimlApiKeyMasked: String,
+    openAiKeyMasked: String,
+    zAiKeyMasked: String,
     optionalKeyMasked: String,
     cartesiaKeyMasked: String,
     ambientWakeState: com.example.voice.AmbientWakeState,
@@ -595,6 +607,10 @@ private fun MainAuthenticatedShell(
                             aiDiagnostics = aiDiagnostics,
                             geminiKeyMasked = geminiKeyMasked,
                             groqKeyMasked = groqKeyMasked,
+                            openRouterKeyMasked = openRouterKeyMasked,
+                            aimlApiKeyMasked = aimlApiKeyMasked,
+                            openAiKeyMasked = openAiKeyMasked,
+                            zAiKeyMasked = zAiKeyMasked,
                             optionalKeyMasked = optionalKeyMasked,
                             cartesiaKeyMasked = cartesiaKeyMasked,
                             ambientWakeState = ambientWakeState,
@@ -646,10 +662,20 @@ private fun MainAuthenticatedShell(
                             onDisconnectCartesiaApi = viewModel::disconnectCartesiaApi,
                             onUpdatePrimaryAiProvider = viewModel::updatePrimaryAiProvider,
                             onUpdateFallbackAiProvider = viewModel::updateFallbackAiProvider,
+                            onUpdateGeminiEnabled = viewModel::updateGeminiEnabled,
                             onUpdateGroqEnabled = viewModel::updateGroqEnabled,
                             onUpdateGroqModelId = viewModel::updateGroqModelId,
                             onTestGeminiConnection = viewModel::testGeminiConnection,
                             onTestGroqConnection = viewModel::testGroqConnection,
+                            onUpdateAiRoutingMode = viewModel::updateAiRoutingMode,
+                            onMoveManualPriority = viewModel::moveManualPriority,
+                            onUpdateDedicatedProviderEnabled = viewModel::updateDedicatedProviderEnabled,
+                            onSaveDedicatedProviderKeyOnly = viewModel::saveDedicatedProviderApiKeyOnly,
+                            onConnectDedicatedProviderApi = viewModel::connectDedicatedProviderApi,
+                            onTestDedicatedProviderConnection = viewModel::testDedicatedProviderConnection,
+                            onRefreshDedicatedProviderModels = viewModel::refreshDedicatedProviderModels,
+                            onSelectDedicatedProviderModel = viewModel::selectDedicatedProviderModel,
+                            onDisconnectDedicatedProviderApi = viewModel::disconnectDedicatedProviderApi,
                             onUpdateSilentMode = viewModel::updateSilentModeEnabled,
                             onUpdateProactiveScreenAwareness = viewModel::updateProactiveScreenAwareness,
                             onUpdateAmbientListening = viewModel::updateAmbientListeningEnabled,

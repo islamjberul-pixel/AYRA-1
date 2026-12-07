@@ -190,7 +190,7 @@ class FloatingOrbService : Service() {
                 isSessionActive = true,
                 phase = AssistantPhase.LISTENING,
                 isMicrophoneLive = true,
-                statusText = "শুনছি..."
+                statusText = "কথা বলুন"
             )
         )
         return try {
@@ -330,7 +330,7 @@ class FloatingOrbService : Service() {
             snapshot.phase == AssistantPhase.SILENT || snapshot.isSilentMode ->
                 getString(R.string.orb_mode_silent)
             snapshot.isMicrophoneLive || snapshot.phase == AssistantPhase.LISTENING ->
-                "মাইক্রোফোন সক্রিয় • শুনছি..."
+                "মাইক্রোফোন সক্রিয় • কথা বলুন"
             snapshot.phase == AssistantPhase.THINKING -> "AYRA চিন্তা করছে..."
             snapshot.phase == AssistantPhase.SPEAKING -> "AYRA কথা বলছে..."
             snapshot.phase == AssistantPhase.EXECUTING -> "কাজ চলছে..."
@@ -380,7 +380,9 @@ class FloatingOrbService : Service() {
         val formattedTranscript = AssistantSessionStateHolder.buildTranscriptCardText(snapshot)
         val displayText = when {
             formattedTranscript.isNotBlank() -> formattedTranscript
-            snapshot.phase == AssistantPhase.LISTENING -> "শুনছি..."
+            snapshot.queuedCommandsCount > 0 ->
+                "অপেক্ষমাণ: ${snapshot.queuedCommandsCount}টি • ${snapshot.queuedCommandPreview}"
+            snapshot.phase == AssistantPhase.LISTENING -> "কথা বলুন"
             snapshot.phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
             snapshot.phase == AssistantPhase.EXECUTING -> snapshot.statusText.ifBlank { "কাজ চলছে..." }
             snapshot.phase == AssistantPhase.SPEAKING ->
@@ -587,7 +589,7 @@ class FloatingOrbService : Service() {
                                 when (phase) {
                                     AssistantPhase.LISTENING -> coordinator?.stopVoiceInput()
                                     AssistantPhase.SPEAKING -> {
-                                        coordinator?.interruptSpeaking()
+                                        // Full-duplex smart interruption: listen for interrupt phrase or next queued command
                                         handleTapToTalk(app)
                                     }
                                     AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {

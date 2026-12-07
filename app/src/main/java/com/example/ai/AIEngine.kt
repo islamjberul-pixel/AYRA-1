@@ -96,6 +96,20 @@ sealed interface ProviderHealthStatus {
     data class Failed(val error: String) : ProviderHealthStatus
 }
 
+data class ProviderUiDiagnostics(
+    val provider: AiProviderType,
+    val health: ProviderHealthStatus = ProviderHealthStatus.Unconfigured,
+    val selectedModel: String = "",
+    val availableModels: List<String> = emptyList(),
+    val lastTestedAt: Long? = null,
+    val lastError: String? = null,
+    val usageOrCredits: String = OpenAiCompatibleProviderClient.NO_QUOTA_INFO_BN,
+    val cooldownUntilMs: Long = 0L,
+    val qualityScore: Int = 70,
+    val reliabilityScore: Int = 90,
+    val avgLatencyMs: Long = 0L
+)
+
 data class AiProviderDiagnostics(
     val geminiHealth: ProviderHealthStatus = ProviderHealthStatus.Unconfigured,
     val geminiDetectedModel: String = "",
@@ -120,6 +134,8 @@ data class AiProviderDiagnostics(
     val optionalLastTestedAt: Long? = null,
     val optionalLastError: String? = null,
 
+    val providerStatuses: Map<AiProviderType, ProviderUiDiagnostics> = emptyMap(),
+
     val lastUsedProvider: AiProviderType? = null,
     val lastAiTestAt: Long? = null,
     val failoverNotice: String? = null
@@ -138,7 +154,9 @@ sealed interface AiTurnOutcome {
 class AIEngine(
     val geminiClient: GeminiClient = GeminiClient(),
     val groqClient: GroqClient = GroqClient(),
-    val optionalClient: UniversalOptionalAiClient = UniversalOptionalAiClient()
+    val optionalClient: UniversalOptionalAiClient = UniversalOptionalAiClient(),
+    val openAiCompatClient: OpenAiCompatibleProviderClient = OpenAiCompatibleProviderClient(),
+    val providerManager: MultiAiProviderManager = MultiAiProviderManager()
 ) {
 
     private val _diagnostics = MutableStateFlow(
@@ -205,6 +223,39 @@ class AIEngine(
                 }
             }
 
+            val updatedMap = current.providerStatuses.toMutableMap()
+            AiProviderType.DEDICATED_SIX.forEach { p ->
+                val hasKey = isProviderKeyConfigured(p)
+                val modelId = settings.effectiveModelIdFor(p)
+                val avail = settings.availableModelsFor(p)
+                val existing = updatedMap[p]
+                val metrics = providerManager.getMetrics(p, modelId)
+                val computedHealth = when (p) {
+                    AiProviderType.GEMINI -> nextGeminiHealth
+                    AiProviderType.GROQ -> nextGroqHealth
+                    else -> when {
+                        !hasKey -> ProviderHealthStatus.Unconfigured
+                        existing?.health is ProviderHealthStatus.Failed -> existing.health
+                        modelId.isNotBlank() && settings.isProviderConnectedMeta(p) ->
+                            ProviderHealthStatus.Connected("${p.label} ($modelId)")
+                        else -> ProviderHealthStatus.Ready
+                    }
+                }
+                updatedMap[p] = ProviderUiDiagnostics(
+                    provider = p,
+                    health = computedHealth,
+                    selectedModel = if (hasKey) modelId else "",
+                    availableModels = if (hasKey) (existing?.availableModels?.ifEmpty { avail } ?: avail) else emptyList(),
+                    lastTestedAt = existing?.lastTestedAt,
+                    lastError = if (hasKey) existing?.lastError else null,
+                    usageOrCredits = metrics.usageOrCredits,
+                    cooldownUntilMs = metrics.cooldownUntilMs,
+                    qualityScore = metrics.qualityScore,
+                    reliabilityScore = metrics.reliabilityScore,
+                    avgLatencyMs = metrics.avgLatencyMs
+                )
+            }
+
             current.copy(
                 geminiHealth = nextGeminiHealth,
                 geminiDetectedModel = if (geminiHasKey) settings.geminiModelId else "",
@@ -225,7 +276,8 @@ class AIEngine(
                 optionalProtocol = settings.optionalProtocol,
                 optionalDetectedModel = if (optionalHasKey) settings.optionalModelId else "",
                 detectedOptionalModels = if (optionalHasKey) restoredOptionalList else emptyList(),
-                optionalModelsApiSupported = settings.optionalModelsApiSupported
+                optionalModelsApiSupported = settings.optionalModelsApiSupported,
+                providerStatuses = updatedMap
             )
         }
     }
@@ -606,7 +658,269 @@ class AIEngine(
     }
 
     // =========================================================================
-    // Unified Routing Helpers
+    // 4. Dedicated First-Class Providers (OpenRouter, AIMLAPI, OpenAI, Z.AI)
+    // =========================================================================
+    suspend fun connectDedicatedOpenAiProvider(
+        provider: AiProviderType,
+        apiKeyOverride: String? = null,
+        preferredModelId: String = ""
+    ): Result<DedicatedProviderConnectionResult> {
+        updateDedicatedProviderSlot(provider) {
+            it.copy(health = ProviderHealthStatus.Checking, lastError = null)
+        }
+        val res = openAiCompatClient.connectAndDetect(
+            provider = provider,
+            apiKeyOverride = apiKeyOverride,
+            preferredModel = preferredModelId
+        )
+        return res.fold(
+            onSuccess = { conn ->
+                providerManager.resetProviderHealth(provider, conn.usageOrCredits)
+                providerManager.recordSuccess(provider, conn.selectedModel, conn.latencyMs, conn.usageOrCredits)
+                val metrics = providerManager.getMetrics(provider, conn.selectedModel)
+                updateDedicatedProviderSlot(provider) {
+                    it.copy(
+                        health = ProviderHealthStatus.Connected("${provider.label} সংযুক্ত (${conn.selectedModel})"),
+                        selectedModel = conn.selectedModel,
+                        availableModels = conn.availableModels,
+                        lastTestedAt = conn.testedAtMs,
+                        lastError = null,
+                        usageOrCredits = conn.usageOrCredits,
+                        cooldownUntilMs = 0L,
+                        qualityScore = metrics.qualityScore,
+                        reliabilityScore = metrics.reliabilityScore,
+                        avgLatencyMs = metrics.avgLatencyMs
+                    )
+                }
+                _diagnostics.update { it.copy(lastAiTestAt = conn.testedAtMs) }
+                Result.success(conn)
+            },
+            onFailure = { err ->
+                val safeMsg = sanitizeAgainstAllKeys(err.localizedMessage ?: "${provider.label} সংযোগ ব্যর্থ হয়েছে।", apiKeyOverride.orEmpty())
+                val (cat, retryAfter) = MultiAiProviderManager.classifyErrorMessage(err)
+                providerManager.recordFailure(provider, cat, safeMsg, retryAfter)
+                val metrics = providerManager.getMetrics(provider)
+                val now = System.currentTimeMillis()
+                updateDedicatedProviderSlot(provider) {
+                    it.copy(
+                        health = ProviderHealthStatus.Failed(safeMsg),
+                        lastTestedAt = now,
+                        lastError = safeMsg,
+                        cooldownUntilMs = metrics.cooldownUntilMs,
+                        reliabilityScore = metrics.reliabilityScore
+                    )
+                }
+                _diagnostics.update { it.copy(lastAiTestAt = now) }
+                Result.failure(IllegalStateException(safeMsg))
+            }
+        )
+    }
+
+    suspend fun refreshDedicatedProviderModels(
+        provider: AiProviderType,
+        preferredModel: String = ""
+    ): Result<List<String>> {
+        if (!isProviderKeyConfigured(provider)) {
+            return Result.failure(IllegalStateException("${provider.label} API Key সংযুক্ত নেই।"))
+        }
+        return when (provider) {
+            AiProviderType.GEMINI -> refreshGeminiModels(preferredModel).map { list -> list.map { it.id } }
+            AiProviderType.GROQ -> refreshGroqModels(preferredModel).map { list -> list.map { it.id } }
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                val res = openAiCompatClient.fetchAvailableModels(provider)
+                res.onSuccess { list ->
+                    if (list.isNotEmpty()) {
+                        val chosen = OpenAiCompatibleProviderClient.selectBestModel(provider, list, preferredModel)
+                        updateDedicatedProviderSlot(provider) {
+                            it.copy(
+                                selectedModel = chosen,
+                                availableModels = list,
+                                lastTestedAt = System.currentTimeMillis(),
+                                lastError = null
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    val safe = sanitizeAgainstAllKeys(err.localizedMessage.orEmpty())
+                    updateDedicatedProviderSlot(provider) { it.copy(lastError = safe) }
+                }
+            }
+            AiProviderType.OPTIONAL -> Result.failure(IllegalStateException("Optional provider refresh ব্যবহার করুন।"))
+        }
+    }
+
+    suspend fun testDedicatedProviderConnection(
+        provider: AiProviderType,
+        settings: AyraSettings
+    ): Result<String> {
+        return when (provider) {
+            AiProviderType.GEMINI -> {
+                providerManager.resetProviderHealth(provider)
+                testGeminiConnection(settings).also { res ->
+                    res.onSuccess {
+                        providerManager.recordSuccess(provider, effectiveGeminiModel(settings), 300L, geminiClient.lastUsageInfo)
+                        syncLegacySlotToProviderStatuses(provider)
+                    }.onFailure { err ->
+                        val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(err)
+                        providerManager.recordFailure(provider, cat, err.message.orEmpty(), retry)
+                        syncLegacySlotToProviderStatuses(provider)
+                    }
+                }
+            }
+            AiProviderType.GROQ -> {
+                providerManager.resetProviderHealth(provider)
+                testGroqConnection(effectiveGroqModel(settings)).also { res ->
+                    res.onSuccess {
+                        providerManager.recordSuccess(provider, effectiveGroqModel(settings), 250L, groqClient.lastUsageInfo)
+                        syncLegacySlotToProviderStatuses(provider)
+                    }.onFailure { err ->
+                        val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(err)
+                        providerManager.recordFailure(provider, cat, err.message.orEmpty(), retry)
+                        syncLegacySlotToProviderStatuses(provider)
+                    }
+                }
+            }
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                if (!openAiCompatClient.isConfigured(provider)) {
+                    val msg = "${provider.label} API Key সংযুক্ত নেই। Settings → AI Providers থেকে কী দিন।"
+                    updateDedicatedProviderSlot(provider) {
+                        it.copy(health = ProviderHealthStatus.Unconfigured, lastError = msg)
+                    }
+                    Result.failure(IllegalStateException(msg))
+                } else {
+                    providerManager.resetProviderHealth(provider)
+                    connectDedicatedOpenAiProvider(
+                        provider = provider,
+                        preferredModelId = effectiveDedicatedModel(provider, settings)
+                    ).map { conn ->
+                        "${provider.label} সংযুক্ত: ${conn.selectedModel} (${conn.latencyMs}ms)"
+                    }
+                }
+            }
+            AiProviderType.OPTIONAL -> testOptionalConnection(settings)
+        }
+    }
+
+    fun disconnectDedicatedProvider(provider: AiProviderType) {
+        providerManager.resetProviderHealth(provider, OpenAiCompatibleProviderClient.NO_QUOTA_INFO_BN)
+        when (provider) {
+            AiProviderType.GEMINI -> disconnectGemini()
+            AiProviderType.GROQ -> disconnectGroq()
+            AiProviderType.OPTIONAL -> disconnectOptionalAi()
+            else -> updateDedicatedProviderSlot(provider) {
+                ProviderUiDiagnostics(
+                    provider = provider,
+                    health = ProviderHealthStatus.Unconfigured
+                )
+            }
+        }
+        syncLegacySlotToProviderStatuses(provider)
+    }
+
+    fun selectDedicatedProviderModelDiagnostics(provider: AiProviderType, modelId: String) {
+        when (provider) {
+            AiProviderType.GEMINI -> selectGeminiModelDiagnostics(modelId, modelId)
+            AiProviderType.GROQ -> selectGroqModelDiagnostics(modelId)
+            AiProviderType.OPTIONAL -> selectOptionalModelDiagnostics(modelId, _diagnostics.value.optionalProviderName)
+            else -> updateDedicatedProviderSlot(provider) { slot ->
+                val health = if (slot.health is ProviderHealthStatus.Connected) {
+                    ProviderHealthStatus.Connected("${provider.label} সংযুক্ত ($modelId)")
+                } else slot.health
+                slot.copy(health = health, selectedModel = modelId)
+            }
+        }
+        syncLegacySlotToProviderStatuses(provider)
+    }
+
+    fun pickBestHealthyProvider(settings: AyraSettings): AiProviderType? {
+        val ready = readyProvidersSet(settings)
+        return providerManager.bestHealthyProvider(settings, ready)
+    }
+
+    fun isProviderKeyConfigured(provider: AiProviderType): Boolean = when (provider) {
+        AiProviderType.GEMINI -> geminiClient.isConfigured()
+        AiProviderType.GROQ -> groqClient.isConfigured()
+        AiProviderType.OPTIONAL -> optionalClient.isConfigured()
+        AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI ->
+            openAiCompatClient.isConfigured(provider)
+    }
+
+    private fun updateDedicatedProviderSlot(
+        provider: AiProviderType,
+        transform: (ProviderUiDiagnostics) -> ProviderUiDiagnostics
+    ) {
+        _diagnostics.update { current ->
+            val map = current.providerStatuses.toMutableMap()
+            val prev = map[provider] ?: ProviderUiDiagnostics(provider = provider)
+            map[provider] = transform(prev)
+            current.copy(providerStatuses = map)
+        }
+    }
+
+    private fun syncLegacySlotToProviderStatuses(provider: AiProviderType) {
+        val cur = _diagnostics.value
+        val metrics = providerManager.getMetrics(provider, when (provider) {
+            AiProviderType.GEMINI -> cur.geminiDetectedModel
+            AiProviderType.GROQ -> cur.groqDetectedModel
+            else -> cur.providerStatuses[provider]?.selectedModel.orEmpty()
+        })
+        when (provider) {
+            AiProviderType.GEMINI -> updateDedicatedProviderSlot(provider) {
+                it.copy(
+                    health = cur.geminiHealth,
+                    selectedModel = cur.geminiDetectedModel,
+                    availableModels = cur.detectedGeminiModels.map { m -> m.id },
+                    lastTestedAt = cur.geminiLastTestedAt,
+                    lastError = cur.geminiLastError,
+                    usageOrCredits = geminiClient.lastUsageInfo,
+                    cooldownUntilMs = metrics.cooldownUntilMs,
+                    qualityScore = metrics.qualityScore,
+                    reliabilityScore = metrics.reliabilityScore,
+                    avgLatencyMs = metrics.avgLatencyMs
+                )
+            }
+            AiProviderType.GROQ -> updateDedicatedProviderSlot(provider) {
+                it.copy(
+                    health = cur.groqHealth,
+                    selectedModel = cur.groqDetectedModel,
+                    availableModels = cur.detectedGroqModels,
+                    lastTestedAt = cur.groqLastTestedAt,
+                    lastError = cur.groqLastError,
+                    usageOrCredits = groqClient.lastUsageInfo,
+                    cooldownUntilMs = metrics.cooldownUntilMs,
+                    qualityScore = metrics.qualityScore,
+                    reliabilityScore = metrics.reliabilityScore,
+                    avgLatencyMs = metrics.avgLatencyMs
+                )
+            }
+            else -> updateDedicatedProviderSlot(provider) {
+                it.copy(
+                    cooldownUntilMs = metrics.cooldownUntilMs,
+                    qualityScore = metrics.qualityScore,
+                    reliabilityScore = metrics.reliabilityScore,
+                    avgLatencyMs = metrics.avgLatencyMs
+                )
+            }
+        }
+    }
+
+    private fun sanitizeAgainstAllKeys(raw: String, extraKey: String = ""): String {
+        val keys = buildList {
+            if (extraKey.isNotBlank()) add(extraKey)
+            add(geminiClient.configuredApiKey())
+            add(groqClient.configuredApiKey())
+            add(optionalClient.configuredApiKey())
+            AiProviderType.DEDICATED_SIX.forEach { p ->
+                if (p != AiProviderType.GEMINI && p != AiProviderType.GROQ) {
+                    add(openAiCompatClient.configuredApiKey(p))
+                }
+            }
+        }
+        return SecretRedactor.sanitize(raw, *keys.toTypedArray())
+    }
+
+    // =========================================================================
+    // Unified Routing Helpers (6 Dedicated Providers + Optional Fallback)
     // =========================================================================
     private fun effectiveGeminiModel(settings: AyraSettings): String =
         settings.geminiModelId.trim().ifBlank { _diagnostics.value.geminiDetectedModel.trim() }
@@ -617,19 +931,39 @@ class AIEngine(
     private fun effectiveOptionalModel(settings: AyraSettings): String =
         settings.optionalModelId.trim().ifBlank { _diagnostics.value.optionalDetectedModel.trim() }
 
-    private fun effectiveProviderOrder(settings: AyraSettings): List<AiProviderType> {
-        val hasGemini = geminiClient.isConfigured() && effectiveGeminiModel(settings).isNotBlank()
-        val hasGroq = settings.groqEnabled && groqClient.isConfigured() && effectiveGroqModel(settings).isNotBlank()
-        val hasOptional = settings.optionalEnabled &&
+    private fun effectiveDedicatedModel(provider: AiProviderType, settings: AyraSettings): String {
+        val fromSettings = settings.effectiveModelIdFor(provider).trim()
+        if (fromSettings.isNotBlank()) return fromSettings
+        return _diagnostics.value.providerStatuses[provider]?.selectedModel.orEmpty().trim()
+    }
+
+    private fun readyProvidersSet(settings: AyraSettings): Set<AiProviderType> {
+        val ready = mutableSetOf<AiProviderType>()
+        if (settings.geminiEnabled && geminiClient.isConfigured() && effectiveGeminiModel(settings).isNotBlank()) {
+            ready.add(AiProviderType.GEMINI)
+        }
+        if (settings.groqEnabled && groqClient.isConfigured() && effectiveGroqModel(settings).isNotBlank()) {
+            ready.add(AiProviderType.GROQ)
+        }
+        listOf(AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI).forEach { p ->
+            if (settings.isProviderEnabled(p) && openAiCompatClient.isConfigured(p) && effectiveDedicatedModel(p, settings).isNotBlank()) {
+                ready.add(p)
+            }
+        }
+        if (settings.optionalEnabled &&
             optionalClient.isConfigured() &&
             effectiveOptionalModel(settings).isNotBlank() &&
             settings.effectiveOptionalBaseUrl().isNotBlank()
-        return resolveProviderOrder(
-            settings = settings,
-            hasGeminiReady = hasGemini,
-            hasGroqReady = hasGroq,
-            hasOptionalReady = hasOptional
-        )
+        ) {
+            ready.add(AiProviderType.OPTIONAL)
+        }
+        return ready
+    }
+
+    fun effectiveProviderOrder(settings: AyraSettings): List<AiProviderType> {
+        val ready = readyProvidersSet(settings)
+        if (ready.isEmpty()) return emptyList()
+        return providerManager.rankProviders(settings, ready)
     }
 
     private fun buildSystemPromptText(
@@ -749,6 +1083,20 @@ class AIEngine(
                         val out = res.getOrNull()?.trim().orEmpty()
                         if (containsBengaliScript(out)) return out
                     }
+                    AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                        val modelId = effectiveDedicatedModel(provider, settings)
+                        val res = withTimeout(10_000L) {
+                            openAiCompatClient.streamChatCompletion(
+                                provider = provider,
+                                modelId = modelId,
+                                systemPrompt = systemRule,
+                                messages = listOf(GroqChatMessage("user", trimmed)),
+                                onDelta = {}
+                            )
+                        }
+                        val out = res.getOrNull()?.first?.trim().orEmpty()
+                        if (containsBengaliScript(out)) return out
+                    }
                     AiProviderType.OPTIONAL -> {
                         val modelId = effectiveOptionalModel(settings)
                         val res = withTimeout(10_000L) {
@@ -785,7 +1133,7 @@ class AIEngine(
         val providersOrder = effectiveProviderOrder(settings)
         if (providersOrder.isEmpty()) {
             return AiTurnOutcome.Error(
-                message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq বা Optional AI যুক্ত করুন।",
+                message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq, OpenRouter, OpenAI, AIMLAPI বা Z.AI যুক্ত করুন।",
                 isAppCheckOrConfig = true
             )
         }
@@ -793,12 +1141,23 @@ class AIEngine(
         var lastError: AiTurnOutcome.Error? = null
 
         for ((index, provider) in providersOrder.withIndex()) {
+            val startedAt = System.currentTimeMillis()
             val result = when (provider) {
                 AiProviderType.GEMINI -> runGeminiTurnPlan(userText, history, memories, settings)
                 AiProviderType.GROQ -> runGroqTurnPlan(userText, history, memories, settings)
+                AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI ->
+                    runDedicatedOpenAiTurnPlan(provider, userText, history, memories, settings)
                 AiProviderType.OPTIONAL -> runOptionalTurnPlan(userText, history, memories, settings)
             }
             if (result is AiTurnOutcome.PlanSuccess) {
+                val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                val usage = when (provider) {
+                    AiProviderType.GEMINI -> geminiClient.lastUsageInfo
+                    AiProviderType.GROQ -> groqClient.lastUsageInfo
+                    else -> _diagnostics.value.providerStatuses[provider]?.usageOrCredits.orEmpty()
+                }
+                providerManager.recordSuccess(provider, effectiveDedicatedModel(provider, settings), latency, usage)
+                syncLegacySlotToProviderStatuses(provider)
                 val failoverNotice = if (index > 0) {
                     "${providersOrder.first().label} সাড়া না দেওয়ায় ${provider.label} দিয়ে উত্তর দেওয়া হয়েছে।"
                 } else null
@@ -818,7 +1177,7 @@ class AIEngine(
     }
 
     /**
-     * Low-latency streaming path across Dedicated Gemini, Dedicated Groq, and Universal Optional AI.
+     * Low-latency streaming path across all 6 dedicated AI providers + Universal Optional AI.
      * Supports single slot or multi-slot auto failover BEFORE any sentence/chunk emits.
      * NEVER triggers fallback on a valid short response, and NEVER duplicates streamed text/TTS.
      */
@@ -833,7 +1192,7 @@ class AIEngine(
         val providersOrder = effectiveProviderOrder(settings)
         if (providersOrder.isEmpty()) {
             return Result.failure(
-                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq বা Optional AI যুক্ত করুন।")
+                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq বা অন্য AI যুক্ত করুন।")
             )
         }
 
@@ -844,6 +1203,7 @@ class AIEngine(
             val splitter = SentenceStreamSplitter()
             var emittedAnyDisplayOrSentence = false
             val acc = StringBuilder()
+            val startedAt = System.currentTimeMillis()
 
             try {
                 val fullText = when (provider) {
@@ -907,6 +1267,40 @@ class AIEngine(
                         out
                     }
 
+                    AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                        val modelId = effectiveDedicatedModel(provider, settings)
+                        val timeoutMs = if (index == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
+                        val res = withTimeout(timeoutMs) {
+                            openAiCompatClient.streamChatCompletion(
+                                provider = provider,
+                                modelId = modelId,
+                                systemPrompt = systemText,
+                                messages = buildOpenAiMessages(history, userText),
+                                onDelta = { delta ->
+                                    if (delta.isNotEmpty()) {
+                                        emittedAnyDisplayOrSentence = true
+                                        acc.append(delta)
+                                        onPartialDisplay(acc.toString())
+                                        splitter.append(delta).forEach { sentence ->
+                                            onSentenceReady(sentence)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        val (out, usage) = res.getOrThrow()
+                        providerManager.updateUsageInfo(provider, usage)
+                        updateDedicatedProviderSlot(provider) {
+                            it.copy(
+                                health = ProviderHealthStatus.Connected("${provider.label} ($modelId)"),
+                                selectedModel = modelId,
+                                lastError = null,
+                                usageOrCredits = usage
+                            )
+                        }
+                        out
+                    }
+
                     AiProviderType.OPTIONAL -> {
                         val modelId = effectiveOptionalModel(settings)
                         val providerLabel = settings.effectiveOptionalProviderLabel()
@@ -949,6 +1343,15 @@ class AIEngine(
                     onSentenceReady(trailing)
                 }
 
+                val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                val usage = when (provider) {
+                    AiProviderType.GEMINI -> geminiClient.lastUsageInfo
+                    AiProviderType.GROQ -> groqClient.lastUsageInfo
+                    else -> providerManager.getMetrics(provider).usageOrCredits
+                }
+                providerManager.recordSuccess(provider, effectiveDedicatedModel(provider, settings), latency, usage)
+                syncLegacySlotToProviderStatuses(provider)
+
                 val cleanReply = if (containsBengaliScript(fullText)) {
                     fullText.trim()
                 } else {
@@ -969,20 +1372,18 @@ class AIEngine(
             } catch (ce: CancellationException) {
                 if (ce is TimeoutCancellationException && !emittedAnyDisplayOrSentence) {
                     val timeoutMsg = "${provider.label} উত্তর দিতে সময় বেশি নিয়েছে।"
-                    markProviderFailure(provider, timeoutMsg)
+                    markProviderFailure(provider, timeoutMsg, ProviderFailureCategory.TIMEOUT)
                     lastException = ce
                     continue
                 }
                 throw ce
             } catch (e: Exception) {
-                val safeMsg = SecretRedactor.sanitize(
-                    e.localizedMessage ?: "${provider.label} থেকে উত্তর পাওয়া যায়নি।",
-                    geminiClient.configuredApiKey(),
-                    groqClient.configuredApiKey(),
-                    optionalClient.configuredApiKey()
+                val safeMsg = sanitizeAgainstAllKeys(
+                    e.localizedMessage ?: "${provider.label} থেকে উত্তর পাওয়া যায়নি।"
                 )
                 Log.w(TAG, "Streaming conversational reply failed for $provider: $safeMsg")
-                markProviderFailure(provider, safeMsg)
+                val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
+                markProviderFailure(provider, safeMsg, cat, retry)
                 lastException = IllegalStateException(safeMsg)
 
                 // Strict no-duplicate rule: if partial text/speech already streamed out, do NOT fail over
@@ -994,7 +1395,14 @@ class AIEngine(
         return Result.failure(lastException ?: IllegalStateException("AI উত্তর পাওয়া যায়নি।"))
     }
 
-    private fun markProviderFailure(provider: AiProviderType, safeMsg: String) {
+    private fun markProviderFailure(
+        provider: AiProviderType,
+        safeMsg: String,
+        category: ProviderFailureCategory = ProviderFailureCategory.UNKNOWN,
+        retryAfterSeconds: Long? = null
+    ) {
+        providerManager.recordFailure(provider, category, safeMsg, retryAfterSeconds)
+        val metrics = providerManager.getMetrics(provider)
         when (provider) {
             AiProviderType.GEMINI -> _diagnostics.update {
                 it.copy(
@@ -1014,7 +1422,18 @@ class AIEngine(
                     optionalLastError = safeMsg
                 )
             }
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                updateDedicatedProviderSlot(provider) {
+                    it.copy(
+                        health = ProviderHealthStatus.Failed(safeMsg),
+                        lastError = safeMsg,
+                        cooldownUntilMs = metrics.cooldownUntilMs,
+                        reliabilityScore = metrics.reliabilityScore
+                    )
+                }
+            }
         }
+        syncLegacySlotToProviderStatuses(provider)
     }
 
     private suspend fun runGeminiTurnPlan(
@@ -1195,13 +1614,80 @@ class AIEngine(
             )
         } catch (_: TimeoutCancellationException) {
             val err = "$providerName উত্তর দিতে সময় বেশি নিয়েছে।"
-            markProviderFailure(AiProviderType.OPTIONAL, err)
+            markProviderFailure(AiProviderType.OPTIONAL, err, ProviderFailureCategory.TIMEOUT)
             AiTurnOutcome.Error(err)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
             val classified = classifyError(e)
-            markProviderFailure(AiProviderType.OPTIONAL, classified.message)
+            val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
+            markProviderFailure(AiProviderType.OPTIONAL, classified.message, cat, retry)
+            classified
+        }
+    }
+
+    private suspend fun runDedicatedOpenAiTurnPlan(
+        provider: AiProviderType,
+        userText: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntity>,
+        settings: AyraSettings
+    ): AiTurnOutcome {
+        if (!openAiCompatClient.isConfigured(provider)) {
+            val err = "${provider.label} API Key সংযুক্ত নেই।"
+            updateDedicatedProviderSlot(provider) { it.copy(health = ProviderHealthStatus.Unconfigured, lastError = err) }
+            return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
+        }
+        val modelId = effectiveDedicatedModel(provider, settings)
+        if (modelId.isBlank()) {
+            val err = "${provider.label} মডেল নির্ধারিত নেই।"
+            updateDedicatedProviderSlot(provider) { it.copy(health = ProviderHealthStatus.Unconfigured, lastError = err) }
+            return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
+        }
+
+        val sysText = buildSystemPromptText(settings, memories, extraJsonInstruction = true)
+        return try {
+            val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                openAiCompatClient.requestStructuredJson(
+                    provider = provider,
+                    modelId = modelId,
+                    systemPrompt = sysText,
+                    messages = buildOpenAiMessages(history, userText)
+                )
+            }
+            res.fold(
+                onSuccess = { (jsonStr, usage) ->
+                    providerManager.updateUsageInfo(provider, usage)
+                    val parsed = parseTurnPlanJson(jsonStr, settings, provider)
+                    if (parsed is AiTurnOutcome.PlanSuccess) {
+                        updateDedicatedProviderSlot(provider) {
+                            it.copy(
+                                health = ProviderHealthStatus.Connected("${provider.label} ($modelId)"),
+                                selectedModel = modelId,
+                                lastError = null,
+                                usageOrCredits = usage
+                            )
+                        }
+                    }
+                    parsed
+                },
+                onFailure = { err ->
+                    val classified = classifyError(err)
+                    val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(err)
+                    markProviderFailure(provider, classified.message, cat, retry)
+                    classified
+                }
+            )
+        } catch (_: TimeoutCancellationException) {
+            val err = "${provider.label} উত্তর দিতে সময় বেশি নিয়েছে।"
+            markProviderFailure(provider, err, ProviderFailureCategory.TIMEOUT)
+            AiTurnOutcome.Error(err)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val classified = classifyError(e)
+            val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
+            markProviderFailure(provider, classified.message, cat, retry)
             classified
         }
     }
@@ -1330,6 +1816,26 @@ class AIEngine(
                         res.getOrThrow()
                     }
 
+                    AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                        val modelId = effectiveDedicatedModel(provider, settings)
+                        val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                            openAiCompatClient.streamChatCompletion(
+                                provider = provider,
+                                modelId = modelId,
+                                systemPrompt = systemText,
+                                messages = buildOpenAiMessages(history, promptText),
+                                onDelta = { delta ->
+                                    if (delta.isNotEmpty()) {
+                                        emitted = true
+                                        acc.append(delta)
+                                        onChunk(acc.toString())
+                                    }
+                                }
+                            )
+                        }
+                        res.getOrThrow().first
+                    }
+
                     AiProviderType.OPTIONAL -> {
                         val modelId = effectiveOptionalModel(settings)
                         val res = withTimeout(FALLBACK_TIMEOUT_MS) {
@@ -1366,13 +1872,9 @@ class AIEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                val safe = SecretRedactor.sanitize(
-                    e.localizedMessage ?: "বিশ্লেষণ ব্যর্থ হয়েছে।",
-                    geminiClient.configuredApiKey(),
-                    groqClient.configuredApiKey(),
-                    optionalClient.configuredApiKey()
-                )
-                markProviderFailure(provider, safe)
+                val safe = sanitizeAgainstAllKeys(e.localizedMessage ?: "বিশ্লেষণ ব্যর্থ হয়েছে।")
+                val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
+                markProviderFailure(provider, safe, cat, retry)
                 lastFailure = IllegalStateException(safe)
                 if (emitted) return Result.failure(lastFailure)
             }
@@ -1429,6 +1931,17 @@ class AIEngine(
                             )
                         }.getOrThrow()
                     }
+                    AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                        val modelId = effectiveDedicatedModel(provider, settings)
+                        withTimeout(FALLBACK_TIMEOUT_MS) {
+                            openAiCompatClient.requestStructuredJson(
+                                provider = provider,
+                                modelId = modelId,
+                                systemPrompt = promptRule,
+                                messages = listOf(GroqChatMessage("user", prompt))
+                            )
+                        }.getOrThrow().first
+                    }
                     AiProviderType.OPTIONAL -> {
                         val modelId = effectiveOptionalModel(settings)
                         withTimeout(FALLBACK_TIMEOUT_MS) {
@@ -1456,6 +1969,9 @@ class AIEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                val safe = sanitizeAgainstAllKeys(e.localizedMessage.orEmpty())
+                val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
+                markProviderFailure(provider, safe, cat, retry)
                 lastFailure = e
             }
         }
@@ -1512,22 +2028,36 @@ class AIEngine(
             settings: AyraSettings,
             hasGeminiReady: Boolean? = null,
             hasGroqReady: Boolean? = null,
-            hasOptionalReady: Boolean? = null
+            hasOptionalReady: Boolean? = null,
+            hasOpenRouterReady: Boolean? = null,
+            hasAimlApiReady: Boolean? = null,
+            hasOpenAiReady: Boolean? = null,
+            hasZAiReady: Boolean? = null
         ): List<AiProviderType> {
-            val geminiUsable = hasGeminiReady ?: (settings.geminiConnectedMeta && settings.geminiModelId.isNotBlank())
+            val geminiUsable = hasGeminiReady ?: (settings.geminiEnabled && settings.geminiConnectedMeta && settings.geminiModelId.isNotBlank())
             val groqUsable = hasGroqReady ?: (settings.groqEnabled && settings.groqConnectedMeta && settings.groqModelId.isNotBlank())
+            val openRouterUsable = hasOpenRouterReady ?: (settings.openRouterEnabled && settings.openRouterConnectedMeta && settings.openRouterModelId.isNotBlank())
+            val aimlApiUsable = hasAimlApiReady ?: (settings.aimlApiEnabled && settings.aimlApiConnectedMeta && settings.aimlApiModelId.isNotBlank())
+            val openAiUsable = hasOpenAiReady ?: (settings.openAiEnabled && settings.openAiConnectedMeta && settings.openAiModelId.isNotBlank())
+            val zAiUsable = hasZAiReady ?: (settings.zAiEnabled && settings.zAiConnectedMeta && settings.zAiModelId.isNotBlank())
             val optionalUsable = hasOptionalReady ?: (settings.optionalEnabled && settings.optionalConnectedMeta && settings.optionalModelId.isNotBlank())
-            if (!geminiUsable && !groqUsable && !optionalUsable) return emptyList()
 
             fun isUsable(type: AiProviderType): Boolean = when (type) {
                 AiProviderType.GEMINI -> geminiUsable
                 AiProviderType.GROQ -> groqUsable
+                AiProviderType.OPENROUTER -> openRouterUsable
+                AiProviderType.AIMLAPI -> aimlApiUsable
+                AiProviderType.OPENAI -> openAiUsable
+                AiProviderType.ZAI -> zAiUsable
                 AiProviderType.OPTIONAL -> optionalUsable
             }
 
+            val usableSet = AiProviderType.entries.filter(::isUsable)
+            if (usableSet.isEmpty()) return emptyList()
+
             val ordered = mutableListOf<AiProviderType>()
-            fun tryAdd(provider: AiProviderType) {
-                if (provider !in ordered && isUsable(provider)) {
+            fun tryAdd(provider: AiProviderType?) {
+                if (provider != null && provider !in ordered && isUsable(provider)) {
                     ordered.add(provider)
                 }
             }
@@ -1535,17 +2065,9 @@ class AIEngine(
             tryAdd(settings.primaryAiProvider)
             settings.fallbackAiProvider?.let { fb ->
                 tryAdd(fb)
-                // Also wire any 3rd connected slot as final failover in default priority order
-                listOf(AiProviderType.GEMINI, AiProviderType.GROQ, AiProviderType.OPTIONAL).forEach {
-                    tryAdd(it)
-                }
             }
-
-            if (ordered.isEmpty()) {
-                listOf(AiProviderType.GEMINI, AiProviderType.GROQ, AiProviderType.OPTIONAL).forEach {
-                    tryAdd(it)
-                }
-            }
+            settings.manualPriorityOrder.forEach { tryAdd(it) }
+            AiProviderType.entries.forEach { tryAdd(it) }
             return ordered
         }
 

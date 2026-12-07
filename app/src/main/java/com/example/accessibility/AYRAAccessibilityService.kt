@@ -406,6 +406,55 @@ class AYRAAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun automateYouTubeSearch(query: String): ScreenActionResult {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) {
+            return ScreenActionResult.Failed("ইউটিউবে কী খুঁজতে হবে তা বলো।")
+        }
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("ইউটিউব স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "com.google.android.youtube") {
+            return ScreenActionResult.Failed("ইউটিউব এখন সামনে খোলা নেই ($pkg)।")
+        }
+
+        // 1. If search bar is not yet editable, tap YouTube Search icon
+        var editable = findFirstEditableNode(root)
+        if (editable == null) {
+            val searchBtn = findNodeByDescriptionOrId(root, listOf("search", "সার্চ"), "menu_search")
+                ?: findNodeByDescriptionOrId(root, listOf("search youtube"), "search_button")
+            val clickable = searchBtn?.let { if (it.isClickable) it else findClickableParent(it) }
+            clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            val refreshed = rootInActiveWindow ?: root
+            editable = findFirstEditableNode(refreshed)
+        }
+
+        if (editable == null) {
+            return ScreenActionResult.Failed("ইউটিউবের সার্চ বক্স পাওয়া যায়নি।")
+        }
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, trimmed)
+        }
+        if (!editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return ScreenActionResult.Failed("ইউটিউব সার্চ বক্সে লেখা সম্ভব হয়নি।")
+        }
+
+        // Submit via IME action if supported on Android 11+, or tap search suggestion matching query
+        val imeSent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            editable.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } else {
+            false
+        }
+        if (!imeSent) {
+            val latestRoot = rootInActiveWindow ?: root
+            val submitBtn = findNodeByDescriptionOrId(latestRoot, listOf("search", "submit"), "search_type_icon")
+            val clickableSubmit = submitBtn?.let { if (it.isClickable) it else findClickableParent(it) }
+            clickableSubmit?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        return ScreenActionResult.Success("ইউটিউবে \"$trimmed\" সার্চ করা হয়েছে।")
+    }
+
     private fun collectShallowTexts(node: AccessibilityNodeInfo?, maxNodes: Int, depth: Int = 0): List<String> {
         val out = mutableListOf<String>()
         fun walk(n: AccessibilityNodeInfo?, d: Int) {

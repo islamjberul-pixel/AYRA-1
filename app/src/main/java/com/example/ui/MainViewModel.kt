@@ -19,6 +19,7 @@ import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
 import com.example.data.repository.AiProviderType
+import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.ResponseStyle
@@ -69,6 +70,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val cartesiaDetectedModels: StateFlow<List<String>> = coordinator.cartesiaDetectedModels
     val geminiKeyMasked: StateFlow<String> = coordinator.geminiKeyMasked
     val groqKeyMasked: StateFlow<String> = coordinator.groqKeyMasked
+    val openRouterKeyMasked: StateFlow<String> = coordinator.openRouterKeyMasked
+    val aimlApiKeyMasked: StateFlow<String> = coordinator.aimlApiKeyMasked
+    val openAiKeyMasked: StateFlow<String> = coordinator.openAiKeyMasked
+    val zAiKeyMasked: StateFlow<String> = coordinator.zAiKeyMasked
     val optionalKeyMasked: StateFlow<String> = coordinator.optionalKeyMasked
     val cartesiaKeyMasked: StateFlow<String> = coordinator.cartesiaKeyMasked
     val ambientWakeState: StateFlow<AmbientWakeState> = coordinator.ambientWakeState
@@ -233,10 +238,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePrimaryAiProvider(provider: AiProviderType) = coordinator.updatePrimaryAiProvider(provider)
     fun updateFallbackAiProvider(provider: AiProviderType?) = coordinator.updateFallbackAiProvider(provider)
+    fun updateGeminiEnabled(enabled: Boolean) = coordinator.updateGeminiEnabled(enabled)
     fun updateGroqEnabled(enabled: Boolean) = coordinator.updateGroqEnabled(enabled)
     fun updateGroqModelId(modelId: String) = coordinator.updateGroqModelId(modelId)
     fun testGeminiConnection() = coordinator.testGeminiConnection()
     fun testGroqConnection() = coordinator.testGroqConnection()
+    fun updateAiRoutingMode(mode: AiRoutingMode) = coordinator.updateAiRoutingMode(mode)
+    fun moveManualPriority(provider: AiProviderType, moveUp: Boolean) =
+        coordinator.moveManualPriority(provider, moveUp)
+    fun updateDedicatedProviderEnabled(provider: AiProviderType, enabled: Boolean) =
+        coordinator.updateDedicatedProviderEnabled(provider, enabled)
+    fun saveDedicatedProviderApiKeyOnly(provider: AiProviderType, rawKey: String) =
+        coordinator.saveDedicatedProviderApiKeyOnly(provider, rawKey)
+    fun connectDedicatedProviderApi(provider: AiProviderType, rawKey: String) =
+        coordinator.connectDedicatedProviderApi(provider, rawKey)
+    fun testDedicatedProviderConnection(provider: AiProviderType) =
+        coordinator.testDedicatedProviderConnection(provider)
+    fun refreshDedicatedProviderModels(provider: AiProviderType) =
+        coordinator.refreshDedicatedProviderModels(provider)
+    fun selectDedicatedProviderModel(provider: AiProviderType, modelId: String) =
+        coordinator.selectDedicatedProviderModel(provider, modelId)
+    fun disconnectDedicatedProviderApi(provider: AiProviderType) =
+        coordinator.disconnectDedicatedProviderApi(provider)
     fun updateSilentModeEnabled(enabled: Boolean) = coordinator.updateSilentModeEnabled(enabled)
     fun updateProactiveScreenAwareness(enabled: Boolean) = coordinator.updateProactiveScreenAwareness(enabled)
     fun updateAmbientListeningEnabled(enabled: Boolean) = coordinator.updateAmbientListeningEnabled(enabled)

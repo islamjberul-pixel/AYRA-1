@@ -19,7 +19,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -671,6 +674,13 @@ class CartesiaTtsClient(
         }
     }
 
+    private data class PrefetchedChunk(
+        val index: Int,
+        val text: String,
+        val pcmBytes: ByteArray,
+        val modelUsed: String
+    )
+
     suspend fun streamSpeak(
         text: String,
         voiceId: String,
@@ -690,7 +700,7 @@ class CartesiaTtsClient(
             return@withContext Result.failure(IllegalStateException("কোনো Cartesia ফিমেল ভয়েস নির্বাচিত নেই।"))
         }
 
-        val chunks = splitIntoSpeechChunks(text)
+        val chunks = deduplicateAdjacentChunks(splitIntoSpeechChunks(text))
         if (chunks.isEmpty()) return@withContext Result.success(Unit)
 
         stopRequested = false
@@ -714,55 +724,69 @@ class CartesiaTtsClient(
             val models = resolveCandidateModels(ttsModelId)
             var lastSuccessModel = models.first()
 
-            for (chunk in chunks) {
-                if (stopRequested || !currentCoroutineContext().isActive) {
-                    throw CancellationException("Speech interrupted by user")
-                }
-
-                var chunkStreamed = false
-                var lastChunkError: Exception? = null
-
-                for (modelId in models) {
-                    if (stopRequested || !currentCoroutineContext().isActive) {
-                        throw CancellationException("Speech interrupted by user")
-                    }
-
-                    val sseResult = streamSingleChunkViaSse(
-                        chunk = chunk,
-                        voiceId = cleanVoiceId,
-                        modelId = modelId,
-                        speed = speed,
-                        languageCode = languageCode,
-                        apiKey = apiKey,
-                        track = track,
-                        tracker = tracker
-                    )
-                    if (sseResult.isSuccess) {
-                        lastSuccessModel = modelId
-                        chunkStreamed = true
-                        break
-                    } else {
-                        lastChunkError = sseResult.exceptionOrNull() as? Exception
-                        val msg = lastChunkError?.message.orEmpty()
-                        if ("HTTP 401" in msg || "HTTP 403" in msg) {
-                            throw lastChunkError!!
+            if (chunks.size == 1) {
+                streamFirstChunkDirectly(
+                    chunk = chunks.first(),
+                    voiceId = cleanVoiceId,
+                    models = models,
+                    speed = speed,
+                    languageCode = languageCode,
+                    apiKey = apiKey,
+                    track = track,
+                    tracker = tracker
+                ).onSuccess { lastSuccessModel = it }.getOrThrow()
+            } else {
+                // 2-Stage Pipeline: stream chunk 0 immediately for ultra-low start latency
+                // while concurrently pre-fetching chunks 1..N into a bounded Channel(2) with retry.
+                coroutineScope {
+                    val prefetchChannel = Channel<Result<PrefetchedChunk>>(capacity = 2)
+                    val producerJob = launch(Dispatchers.IO) {
+                        try {
+                            for (idx in 1 until chunks.size) {
+                                if (stopRequested || !isActive) break
+                                val fetched = fetchChunkPcmWithRetry(
+                                    index = idx,
+                                    chunk = chunks[idx],
+                                    voiceId = cleanVoiceId,
+                                    models = listOf(lastSuccessModel) + models.filter { it != lastSuccessModel },
+                                    speed = speed,
+                                    languageCode = languageCode,
+                                    apiKey = apiKey
+                                )
+                                prefetchChannel.send(fetched)
+                                if (fetched.isFailure) break
+                            }
+                        } finally {
+                            prefetchChannel.close()
                         }
                     }
-                }
 
-                if (!chunkStreamed) {
-                    val bytesResult = streamSingleChunkViaBytesFallback(
-                        chunk = chunk,
-                        voiceId = cleanVoiceId,
-                        modelId = lastSuccessModel,
-                        speed = speed,
-                        languageCode = languageCode,
-                        apiKey = apiKey,
-                        track = track,
-                        tracker = tracker
-                    )
-                    if (bytesResult.isFailure) {
-                        throw (bytesResult.exceptionOrNull() ?: lastChunkError ?: IllegalStateException("Cartesia TTS ব্যর্থ"))
+                    try {
+                        streamFirstChunkDirectly(
+                            chunk = chunks.first(),
+                            voiceId = cleanVoiceId,
+                            models = models,
+                            speed = speed,
+                            languageCode = languageCode,
+                            apiKey = apiKey,
+                            track = track,
+                            tracker = tracker
+                        ).onSuccess { lastSuccessModel = it }.getOrThrow()
+
+                        for (prefetchedRes in prefetchChannel) {
+                            if (stopRequested || !currentCoroutineContext().isActive) {
+                                throw CancellationException("Speech interrupted by user")
+                            }
+                            val item = prefetchedRes.getOrThrow()
+                            lastSuccessModel = item.modelUsed
+                            writePrefetchedPcmToTrack(
+                                item = item,
+                                track = track,
+                                tracker = tracker
+                            )
+                        }
+                    } finally {
+                        producerJob.cancel()
                     }
                 }
             }
@@ -794,6 +818,146 @@ class CartesiaTtsClient(
             if (activeLipSyncTracker === tracker) activeLipSyncTracker = null
             releaseAudioTrack(track)
             abandonSpeechAudioFocus()
+        }
+    }
+
+    private suspend fun streamFirstChunkDirectly(
+        chunk: String,
+        voiceId: String,
+        models: List<String>,
+        speed: Float,
+        languageCode: String,
+        apiKey: String,
+        track: AudioTrack,
+        tracker: PlaybackLipSyncTracker
+    ): Result<String> {
+        var lastErr: Throwable? = null
+        for (modelId in models) {
+            if (stopRequested || !currentCoroutineContext().isActive) {
+                throw CancellationException("Speech interrupted by user")
+            }
+            val sseRes = streamSingleChunkViaSse(
+                chunk = chunk,
+                voiceId = voiceId,
+                modelId = modelId,
+                speed = speed,
+                languageCode = languageCode,
+                apiKey = apiKey,
+                track = track,
+                tracker = tracker
+            )
+            if (sseRes.isSuccess) return Result.success(modelId)
+            lastErr = sseRes.exceptionOrNull()
+            val msg = lastErr?.message.orEmpty()
+            if ("HTTP 401" in msg || "HTTP 403" in msg) {
+                return Result.failure(lastErr!!)
+            }
+        }
+        val bytesRes = streamSingleChunkViaBytesFallback(
+            chunk = chunk,
+            voiceId = voiceId,
+            modelId = models.first(),
+            speed = speed,
+            languageCode = languageCode,
+            apiKey = apiKey,
+            track = track,
+            tracker = tracker
+        )
+        return bytesRes.map { models.first() }
+            .recoverCatching { throw (lastErr ?: it) }
+    }
+
+    private suspend fun fetchChunkPcmWithRetry(
+        index: Int,
+        chunk: String,
+        voiceId: String,
+        models: List<String>,
+        speed: Float,
+        languageCode: String,
+        apiKey: String
+    ): Result<PrefetchedChunk> {
+        var lastError: Throwable? = null
+        repeat(2) { attempt ->
+            if (stopRequested || !currentCoroutineContext().isActive) {
+                return Result.failure(CancellationException("Interrupted"))
+            }
+            for (modelId in models) {
+                val res = downloadChunkWavPcm(
+                    chunk = chunk,
+                    voiceId = voiceId,
+                    modelId = modelId,
+                    speed = speed,
+                    languageCode = languageCode,
+                    apiKey = apiKey
+                )
+                if (res.isSuccess) {
+                    return Result.success(PrefetchedChunk(index, chunk, res.getOrThrow(), modelId))
+                }
+                lastError = res.exceptionOrNull()
+                val msg = lastError?.message.orEmpty()
+                if ("HTTP 401" in msg || "HTTP 403" in msg) {
+                    return Result.failure(lastError!!)
+                }
+            }
+            if (attempt == 0) delay(180L)
+        }
+        return Result.failure(lastError ?: IllegalStateException("Cartesia chunk prefetch ব্যর্থ"))
+    }
+
+    private fun downloadChunkWavPcm(
+        chunk: String,
+        voiceId: String,
+        modelId: String,
+        speed: Float,
+        languageCode: String,
+        apiKey: String
+    ): Result<ByteArray> {
+        val payload = buildTtsJsonPayload(
+            chunk = chunk,
+            voiceId = voiceId,
+            modelId = modelId,
+            speed = speed,
+            languageCode = languageCode,
+            container = "wav"
+        )
+        val request = Request.Builder()
+            .url("$CARTESIA_BASE_URL/tts/bytes")
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Cartesia-Version", CARTESIA_API_VERSION)
+            .addHeader("Accept", "audio/wav")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        return runCatching {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(mapHttpError(response.code, "Cartesia অডিও তৈরি ব্যর্থ"))
+                }
+                val wavBytes = response.body?.bytes()
+                    ?: throw IllegalStateException("Cartesia অডিও খালি।")
+                val offset = findWavDataOffset(wavBytes)
+                if (offset >= wavBytes.size) {
+                    throw IllegalStateException("অকার্যকর WAV অডিও ডেটা।")
+                }
+                wavBytes.copyOfRange(offset, wavBytes.size)
+            }
+        }
+    }
+
+    private suspend fun writePrefetchedPcmToTrack(
+        item: PrefetchedChunk,
+        track: AudioTrack,
+        tracker: PlaybackLipSyncTracker
+    ) {
+        tracker.prepareUtteranceVisemes(item.text)
+        var cursor = 0
+        val step = 2400
+        while (cursor < item.pcmBytes.size && !stopRequested && currentCoroutineContext().isActive) {
+            val end = minOf(cursor + step, item.pcmBytes.size)
+            val slice = item.pcmBytes.copyOfRange(cursor, end)
+            tracker.registerPcmChunk(slice)
+            writePcmToAudioTrack(track, slice)
+            cursor = end
         }
     }
 
@@ -963,7 +1127,7 @@ class CartesiaTtsClient(
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(minBuf * 4)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         }.getOrNull()
@@ -1239,6 +1403,17 @@ class CartesiaTtsClient(
             return dataMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         }
 
+        fun deduplicateAdjacentChunks(chunks: List<String>): List<String> {
+            val out = mutableListOf<String>()
+            for (c in chunks) {
+                val trimmed = c.trim()
+                if (trimmed.isBlank()) continue
+                if (out.lastOrNull()?.equals(trimmed, ignoreCase = true) == true) continue
+                out.add(trimmed)
+            }
+            return out
+        }
+
         fun splitIntoSpeechChunks(text: String, maxChunkChars: Int = 260): List<String> {
             val clean = text.trim()
             if (clean.isEmpty()) return emptyList()
@@ -1276,7 +1451,7 @@ class CartesiaTtsClient(
                 }
             }
             if (current.isNotEmpty()) result.add(current.toString().trim())
-            return result
+            return deduplicateAdjacentChunks(result)
         }
 
         fun computePcmRmsEnergy(pcmBytes: ByteArray): Float {

@@ -206,6 +206,15 @@ object ScreenEngine {
             ?: return ScreenActionResult.Failed("অ্যান্ড্রয়েড সেটিংসে অ্যাক্সেসিবিলিটি সার্ভিস চালু নেই।")
         return service.triggerWhatsAppVoiceCallButton()
     }
+
+    fun searchInYouTube(query: String): ScreenActionResult {
+        if (!_isUserAssistanceEnabled.value) {
+            return ScreenActionResult.Failed("AYRA AI-তে স্ক্রিন অ্যাসিস্ট্যান্স বন্ধ আছে।")
+        }
+        val service = serviceRef
+            ?: return ScreenActionResult.Failed("অ্যান্ড্রয়েড সেটিংসে অ্যাক্সেসিবিলিটি সার্ভিস চালু নেই।")
+        return service.automateYouTubeSearch(query)
+    }
 }
 
 data class WhatsAppUiCheck(
