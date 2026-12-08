@@ -159,16 +159,26 @@ class MultiAiProviderManager {
         settings: AyraSettings,
         readyProviders: Set<AiProviderType>,
         forceMode: AiRoutingMode? = null,
+        requiresToolCalling: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): List<AiProviderType> {
         if (readyProviders.isEmpty()) return emptyList()
+        val eligibleProviders = if (requiresToolCalling) {
+            val toolCapable = readyProviders.filter { provider ->
+                val modelId = settings.effectiveModelIdFor(provider)
+                OpenAiCompatibleProviderClient.isModelToolCapable(provider, modelId)
+            }.toSet()
+            toolCapable.ifEmpty { readyProviders }
+        } else {
+            readyProviders
+        }
         val mode = forceMode ?: settings.aiRoutingMode
 
         val orderedAll = when (mode) {
             AiRoutingMode.MANUAL -> {
                 val list = mutableListOf<AiProviderType>()
                 fun addIfReady(p: AiProviderType?) {
-                    if (p != null && p in readyProviders && p !in list) list.add(p)
+                    if (p != null && p in eligibleProviders && p !in list) list.add(p)
                 }
                 addIfReady(settings.primaryAiProvider)
                 settings.manualPriorityOrder.forEach { addIfReady(it) }
@@ -177,7 +187,7 @@ class MultiAiProviderManager {
                 list
             }
             AiRoutingMode.AUTOMATIC -> {
-                readyProviders.sortedByDescending { provider ->
+                eligibleProviders.sortedByDescending { provider ->
                     val m = getMetrics(provider, settings.effectiveModelIdFor(provider))
                     val primaryBonus = if (provider == settings.primaryAiProvider && !m.isInCooldown(nowMs) && !m.configBlocked) 6 else 0
                     m.qualityScore + m.reliabilityScore + primaryBonus

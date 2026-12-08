@@ -11,6 +11,8 @@
     <string name="orb_notification_text">AYRA AI — কথা বলতে ট্যাপ করুন</string>
     <string name="orb_tap_to_talk_action">কথা বলুন</string>
     <string name="orb_pause_action">বিরতি দিন</string>
+    <string name="orb_resume_action">পুনরায় চালু</string>
+    <string name="orb_stop_task_action">টাস্ক থামান</string>
     <string name="orb_stop_reading_action">পড়া থামান</string>
     <string name="orb_stop_action">বন্ধ করুন</string>
     <string name="screen_capture_channel_name">AYRA স্ক্রিন পড়া</string>

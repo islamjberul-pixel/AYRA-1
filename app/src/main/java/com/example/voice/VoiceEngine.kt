@@ -10,6 +10,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.data.repository.InterruptPolicy
 import com.example.security.ApiKeyStore
 import com.example.session.AssistantPhase
 import com.example.session.AssistantSessionStateHolder
@@ -32,6 +33,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 private const val TAG = "VoiceEngine"
@@ -90,6 +92,7 @@ class VoiceEngine(
     val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = cartesiaClient.femaleVoices
     val cartesiaDetectedModels: StateFlow<List<String>> = cartesiaClient.detectedModels
     val voiceCloneClipState: StateFlow<VoiceCloneClipState> = voiceRecorderHelper.clipState
+    val voiceMessageDraftState: StateFlow<VoiceMessageDraftState> = voiceRecorderHelper.voiceMessageState
 
     /**
      * Hook invoked right before SpeechRecognizer.startListening() so AmbientWakeAudioEngine
@@ -135,6 +138,20 @@ class VoiceEngine(
 
     private var lastSpokenHash: Int = 0
     private var lastSpokenAtMs: Long = 0L
+    private val streamingSessionEpoch = AtomicLong(0L)
+
+    init {
+        SharedMicSessionController.registerReleaseHook(MicOwner.SPEECH_RECOGNIZER) {
+            recognitionWatchdogJob?.cancel()
+            recognitionWatchdogJob = null
+            speechEndReceived = false
+            if (isRecognitionActive) {
+                isRecognitionActive = false
+                runCatching { speechRecognizer?.cancel() }
+            }
+            _state.update { if (it is VoiceUiState.Listening) VoiceUiState.Idle else it }
+        }
+    }
 
     val isSpeechRecognitionAvailable: Boolean
         get() = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
@@ -334,6 +351,15 @@ class VoiceEngine(
                 destroyBrokenRecognizer()
             }
             runCatching { onBeforeStartListening?.invoke() }
+            val micAcquired = SharedMicSessionController.acquire(MicOwner.SPEECH_RECOGNIZER)
+            if (!micAcquired) {
+                val msg = "মাইক্রোফোন এখন অন্য রেকর্ডিংয়ে ব্যস্ত।"
+                lastRecognitionError = msg
+                _state.value = VoiceUiState.Error(msg)
+                sessionState?.setError(msg)
+                onRecognitionEnded?.invoke()
+                return@launch
+            }
             if ((interruptSpeaking && wasSpeaking) || recognizerNeedsFreshCreate) {
                 // Nokia C30 / Android 11 audio route settle guard between TTS AudioTrack & SpeechRecognizer
                 delay(90L)
@@ -430,9 +456,10 @@ class VoiceEngine(
                         isRecognitionActive = false
                         recognizerNeedsFreshCreate = true
                         destroyBrokenRecognizer()
+                        SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
                         _state.value = VoiceUiState.Idle
                         if (salvaged.length >= 2) {
-                            sessionState?.finalizeTranscript(salvaged)
+                            sessionState?.finalizeTranscript(salvaged, scheduleHoldClear = true)
                             sessionState?.setIdle()
                             onRecognitionEnded?.invoke()
                             onFinalSpeechResult?.invoke(salvaged, detectLanguage(salvaged))
@@ -466,6 +493,7 @@ class VoiceEngine(
         // Guard: NEVER call SpeechRecognizer.stopListening()/cancel() while idle (prevents repeated mic beep/chime!)
         val wasListening = isRecognitionActive || _state.value is VoiceUiState.Listening
         if (!wasListening) {
+            SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
             return
         }
 
@@ -475,6 +503,7 @@ class VoiceEngine(
                 speechRecognizer?.cancel()
             }
         }
+        SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
         // Keep healthy SpeechRecognizer instance alive across turns instead of recreating & chiming repeatedly
         _state.update { current ->
             if (current is VoiceUiState.Listening) VoiceUiState.Idle else current
@@ -691,6 +720,7 @@ class VoiceEngine(
         initializeTtsIfNeeded()
 
         isStreamingSessionActive = true
+        val myEpoch = streamingSessionEpoch.incrementAndGet()
         val channel = Channel<String>(Channel.UNLIMITED)
         streamingQueueChannel = channel
 
@@ -701,6 +731,7 @@ class VoiceEngine(
             var openTrack: AudioTrack? = null
             var nativeFirstSentence = true
             val pendingNativeUtterances = mutableListOf<CompletableDeferred<Unit>>()
+            val spokenSentenceKeys = HashSet<String>()
 
             try {
                 if (cartesiaAvailable && resolvedCartesiaId.isBlank()) {
@@ -716,8 +747,11 @@ class VoiceEngine(
                 }
 
                 for (rawSentence in channel) {
+                    if (streamingSessionEpoch.get() != myEpoch) break
                     val clean = sanitizeSpeechText(rawSentence)
                     if (clean.isBlank()) continue
+                    val dedupKey = clean.lowercase()
+                    if (!spokenSentenceKeys.add(dedupKey)) continue
                     val preview = clean.take(80)
 
                     var spokenViaCartesia = false
@@ -859,6 +893,7 @@ class VoiceEngine(
     }
 
     fun stopSpeaking() {
+        streamingSessionEpoch.incrementAndGet()
         isStreamingSessionActive = false
         streamingQueueChannel?.close()
         streamingQueueChannel = null
@@ -960,7 +995,8 @@ class VoiceEngine(
                 salvagedPartial.length >= 2
             ) {
                 lastNonBlankPartial = ""
-                sessionState?.finalizeTranscript(salvagedPartial)
+                SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
+                sessionState?.finalizeTranscript(salvagedPartial, scheduleHoldClear = true)
                 _state.value = VoiceUiState.Idle
                 sessionState?.setIdle()
                 onRecognitionEnded?.invoke()
@@ -968,6 +1004,7 @@ class VoiceEngine(
                 return
             }
 
+            SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
             val message = when (error) {
                 SpeechRecognizer.ERROR_AUDIO -> "অডিও রেকর্ডিং সমস্যা হয়েছে।"
                 SpeechRecognizer.ERROR_CLIENT -> "ভয়েস শোনা বন্ধ হয়েছে।"
@@ -999,6 +1036,7 @@ class VoiceEngine(
             recognitionWatchdogJob = null
             isRecognitionActive = false
             speechEndReceived = false
+            SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
 
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val primary = matches?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
@@ -1008,7 +1046,7 @@ class VoiceEngine(
             lastNonBlankPartial = ""
 
             if (best.isNotBlank()) {
-                sessionState?.finalizeTranscript(best)
+                sessionState?.finalizeTranscript(best, scheduleHoldClear = true)
                 _state.value = VoiceUiState.Idle
                 sessionState?.setIdle()
                 onRecognitionEnded?.invoke()
@@ -1048,6 +1086,7 @@ class VoiceEngine(
         recognitionWatchdogJob = null
         isRecognitionActive = false
         speechEndReceived = false
+        SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
         stopSpeaking()
         voiceRecorderHelper.release()
         engineScope.cancel()
@@ -1100,6 +1139,15 @@ class VoiceEngine(
                 "ayra stop", "thamo ayra", "chup koro", "kotha bondho koro"
             )
             return phrases.any { it in lower } || lower == "থামো" || lower == "চুপ"
+        }
+
+        fun shouldInterruptSpeaking(transcript: String, policy: InterruptPolicy): Boolean {
+            val clean = transcript.trim()
+            if (clean.isBlank()) return false
+            return when (policy) {
+                InterruptPolicy.EXPLICIT_STOP_ONLY -> isExplicitInterruptPhrase(clean)
+                InterruptPolicy.ANY_SPEECH_INTERRUPTS -> clean.length >= 2
+            }
         }
 
         fun detectLanguage(input: String): DetectedLanguage {

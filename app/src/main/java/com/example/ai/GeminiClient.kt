@@ -19,6 +19,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 private const val TAG = "GeminiClient"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -32,7 +33,9 @@ data class GeminiModelInfo(
     val supportsTextGeneration: Boolean = true,
     val supportsStreaming: Boolean = true,
     val supportsJsonMode: Boolean = true,
-    val supportsVision: Boolean = true
+    val supportsVision: Boolean = true,
+    val supportsToolCalling: Boolean = true,
+    val isFreeTier: Boolean = true
 )
 
 data class GeminiConnectionResult(
@@ -349,6 +352,78 @@ class GeminiClient(
         }
     }
 
+    suspend fun transcribeAudioWav(
+        audioFile: File,
+        modelId: String = "gemini-2.5-flash",
+        apiKeyOverride: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Gemini API Key সংযুক্ত নেই।"))
+        }
+        if (!audioFile.exists() || audioFile.length() <= 44L) {
+            return@withContext Result.failure(IllegalArgumentException("অডিও ফাইল খালি বা পাওয়া যায়নি।"))
+        }
+        val targetModel = modelId.trim().ifBlank { "gemini-2.5-flash" }
+        try {
+            val audioBytes = audioFile.readBytes()
+            val b64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+            val payload = JSONObject().apply {
+                put("contents", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("inlineData", JSONObject().apply {
+                                    put("mimeType", "audio/wav")
+                                    put("data", b64)
+                                })
+                            })
+                            put(JSONObject().apply {
+                                put(
+                                    "text",
+                                    "Transcribe this voice message verbatim. Preserve Bengali, Banglish, or English words accurately. Output ONLY the exact spoken text with no extra commentary."
+                                )
+                            })
+                        })
+                    })
+                })
+                put("generationConfig", JSONObject().apply {
+                    put("temperature", 0.0)
+                    put("maxOutputTokens", 1024)
+                })
+            }.toString()
+
+            val req = Request.Builder()
+                .url("$GEMINI_BASE_URL/models/$targetModel:generateContent")
+                .addHeader("x-goog-api-key", apiKey)
+                .addHeader("Content-Type", "application/json")
+                .addHeader("Accept", "application/json")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(
+                        IllegalStateException(mapHttpError(resp.code, body, apiKey, "Gemini অডিও ট্রান্সক্রিপশন ব্যর্থ"))
+                    )
+                }
+                val text = extractGenerateContentText(body)?.trim()
+                if (text.isNullOrBlank()) {
+                    Result.failure(IllegalStateException("অডিও থেকে কোনো স্পষ্ট কথা শনাক্ত হয়নি।"))
+                } else {
+                    Result.success(text)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val diagnosed = NetworkResilience.classifyNetworkException(context, e, "generativelanguage.googleapis.com")
+            Result.failure(IllegalStateException("Gemini অডিও ট্রান্সক্রিপশন ত্রুটি: ${SecretRedactor.sanitize(diagnosed, apiKey)}"))
+        }
+    }
+
     private fun executeGenerateContent(
         apiKey: String,
         modelId: String,
@@ -454,12 +529,21 @@ class GeminiClient(
                                 supportsTextGeneration = true,
                                 supportsStreaming = "streamGenerateContent" in methods || "generateContent" in methods,
                                 supportsJsonMode = !isGemmaModel(id),
-                                supportsVision = !isGemmaModel(id) && "text-only" !in lower
+                                supportsVision = !isGemmaModel(id) && "text-only" !in lower,
+                                supportsToolCalling = isGeminiModelToolCapable(id),
+                                isFreeTier = true
                             )
                         )
                     }
                 }.distinctBy { it.id }.sortedByDescending { scoreModel(it) }
             }.getOrDefault(emptyList())
+        }
+
+        fun isGeminiModelToolCapable(modelId: String): Boolean {
+            val lower = modelId.lowercase().trim()
+            if (lower.isBlank()) return false
+            if (isGemmaModel(lower)) return false
+            return EXCLUDED_MODEL_KEYWORDS.none { it in lower }
         }
 
         fun scoreModel(info: GeminiModelInfo): Int {

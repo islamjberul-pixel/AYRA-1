@@ -45,6 +45,13 @@ class AYRAAIApplication : Application() {
             firebaseManager = firebaseManager
         )
     }
+    val taskRecoveryRepository: com.example.data.repository.TaskRecoveryRepository by lazy {
+        com.example.data.repository.TaskRecoveryRepository(
+            checkpointDao = localDatabase.taskCheckpointDao(),
+            timelineDao = localDatabase.actionTimelineDao(),
+            firebaseManager = firebaseManager
+        )
+    }
     val actionEngine: ActionEngine by lazy { ActionEngine(this) }
     val geminiClient: GeminiClient by lazy { GeminiClient(apiKeyStore, this) }
     val groqClient: GroqClient by lazy { GroqClient(apiKeyStore, this) }
@@ -115,6 +122,7 @@ class AYRAAIApplication : Application() {
             firebaseManager = firebaseManager,
             memoryEngine = memoryEngine,
             conversationRepo = conversationRepository,
+            taskRecoveryRepo = taskRecoveryRepository,
             actionEngine = actionEngine,
             aiEngine = aiEngine,
             screenUnderstandingEngine = screenUnderstandingEngine,

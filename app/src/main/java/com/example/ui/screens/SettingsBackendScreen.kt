@@ -85,6 +85,7 @@ import com.example.data.firebase.RtdbConnectionState
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
+import com.example.data.repository.InterruptPolicy
 import com.example.data.repository.LowEndModeOption
 import com.example.health.SubsystemHealthStatus
 import com.example.health.SystemHealthReport
@@ -228,6 +229,7 @@ fun SettingsBackendScreen(
     onUpdateAmbientListening: (Boolean) -> Unit = {},
     onUpdateHeyAyraWakeWord: (Boolean) -> Unit = {},
     onUpdateLowEndMode: (LowEndModeOption) -> Unit = {},
+    onUpdateInterruptPolicy: (InterruptPolicy) -> Unit = {},
     onEnterSleepMode: () -> Unit = {},
     onPerformFullShutdown: () -> Unit = {},
     onContactDeveloperWhatsApp: () -> Unit,
@@ -1747,6 +1749,25 @@ fun SettingsBackendScreen(
                                 onCheckedChange = onUpdateHeyAyraWakeWord,
                                 testTag = "hey_ayra_wake_switch"
                             )
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "কথার মাঝখানে থামানো (Interruption Policy)",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    InterruptPolicy.entries.forEach { policy ->
+                                        FilterChip(
+                                            selected = settings.interruptPolicy == policy,
+                                            onClick = { onUpdateInterruptPolicy(policy) },
+                                            label = { Text(policy.label) },
+                                            modifier = Modifier.testTag("interrupt_policy_${policy.name.lowercase()}")
+                                        )
+                                    }
+                                }
+                            }
 
                             Surface(
                                 color = AyraGraphiteElevated,

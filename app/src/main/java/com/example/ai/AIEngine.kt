@@ -63,7 +63,9 @@ enum class AyraIntentType {
     SILENT_MODE,
     SLEEP_MODE,
     FULL_SHUTDOWN,
-    SYSTEM_HEALTH_CHECK
+    SYSTEM_HEALTH_CHECK,
+    RESUME_PREVIOUS_TASK,
+    SWITCH_AI_MODEL
 }
 
 data class AyraTurnPlan(
@@ -205,7 +207,9 @@ class AIEngine(
                             id
                         },
                         supportsJsonMode = !GeminiClient.isGemmaModel(id),
-                        supportsVision = !GeminiClient.isGemmaModel(id)
+                        supportsVision = !GeminiClient.isGemmaModel(id),
+                        supportsToolCalling = GeminiClient.isGeminiModelToolCapable(id),
+                        isFreeTier = true
                     )
                 }
             }
@@ -837,6 +841,72 @@ class AIEngine(
         return providerManager.bestHealthyProvider(settings, ready)
     }
 
+    suspend fun probeSpecificModel(
+        provider: AiProviderType,
+        modelId: String,
+        settings: AyraSettings
+    ): Result<String> {
+        val clean = modelId.trim()
+        if (clean.isBlank()) {
+            return Result.failure(IllegalArgumentException("মডেল নাম খালি।"))
+        }
+        val currentModel = settings.effectiveModelIdFor(provider)
+        if (OpenAiCompatibleProviderClient.hasFreeTierConstraintConflict(provider, currentModel, clean)) {
+            return Result.failure(
+                IllegalStateException("OpenRouter-এ বর্তমান ফ্রি (:free) মডেল থেকে পেইড মডেলে স্বয়ংক্রিয় পরিবর্তন অনুমোদিত নয়। Settings থেকে নিশ্চিত করুন।")
+            )
+        }
+        return when (provider) {
+            AiProviderType.GEMINI -> {
+                val res = connectGemini(preferredModelId = clean)
+                res.map { conn -> conn.selectedModel.id }
+            }
+            AiProviderType.GROQ -> {
+                val res = connectGroq(preferredModelId = clean)
+                res.map { conn -> conn.selectedModel }
+            }
+            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                val res = connectDedicatedOpenAiProvider(provider = provider, preferredModelId = clean)
+                res.map { conn -> conn.selectedModel }
+            }
+            AiProviderType.OPTIONAL -> {
+                val res = connectOptionalAi(
+                    preset = settings.optionalProviderPreset,
+                    providerName = settings.effectiveOptionalProviderLabel(),
+                    baseUrl = settings.effectiveOptionalBaseUrl(),
+                    protocolOverride = settings.optionalProtocol,
+                    manualModelId = clean,
+                    preferredModelId = clean
+                )
+                res.map { conn -> conn.selectedModel }
+            }
+        }
+    }
+
+    fun formatModelsListForVoice(
+        targetProvider: AiProviderType?,
+        settings: AyraSettings
+    ): String {
+        val activeProvider = targetProvider ?: _diagnostics.value.lastUsedProvider ?: settings.primaryAiProvider
+        val activeModel = settings.effectiveModelIdFor(activeProvider).ifBlank { "নির্ধারিত নেই" }
+        val diag = _diagnostics.value
+        val models = when (activeProvider) {
+            AiProviderType.GEMINI -> diag.detectedGeminiModels.map { it.id }
+            AiProviderType.GROQ -> diag.detectedGroqModels
+            AiProviderType.OPTIONAL -> diag.detectedOptionalModels.map { it.id }
+            else -> diag.providerStatuses[activeProvider]?.availableModels.orEmpty()
+        }.ifEmpty { settings.availableModelsFor(activeProvider) }
+
+        if (models.isEmpty()) {
+            return "বর্তমানে ${activeProvider.label} প্রোভাইডারের মডেল '$activeModel' সক্রিয় আছে। নতুন মডেল তালিকা আনতে Settings → AI Providers-এ Refresh দিন।"
+        }
+        val preview = models.take(6).mapIndexed { idx, id ->
+            val toolBadge = if (OpenAiCompatibleProviderClient.isModelToolCapable(activeProvider, id)) "" else " (শুধু চ্যাট)"
+            "${idx + 1}. $id$toolBadge"
+        }.joinToString("\n")
+        return "বর্তমান প্রোভাইডার: ${activeProvider.label}\nসক্রিয় মডেল: $activeModel\nশনাক্তকৃত মডেল তালিকা:\n$preview\nপরিবর্তন করতে বলুন: \"মডেল পরিবর্তন করে [নাম] দাও\"।"
+    }
+
     fun isProviderKeyConfigured(provider: AiProviderType): Boolean = when (provider) {
         AiProviderType.GEMINI -> geminiClient.isConfigured()
         AiProviderType.GROQ -> groqClient.isConfigured()
@@ -960,10 +1030,17 @@ class AIEngine(
         return ready
     }
 
-    fun effectiveProviderOrder(settings: AyraSettings): List<AiProviderType> {
+    fun effectiveProviderOrder(
+        settings: AyraSettings,
+        requiresToolCalling: Boolean = false
+    ): List<AiProviderType> {
         val ready = readyProvidersSet(settings)
         if (ready.isEmpty()) return emptyList()
-        return providerManager.rankProviders(settings, ready)
+        return providerManager.rankProviders(
+            settings = settings,
+            readyProviders = ready,
+            requiresToolCalling = requiresToolCalling
+        )
     }
 
     private fun buildSystemPromptText(
@@ -1025,7 +1102,9 @@ class AIEngine(
             7. For phone/app diagnostics or troubleshooting ("আমার ফোনে কী সমস্যা হচ্ছে দেখো", "ভয়েস কাজ করছে না কেন", "সিস্টেম হেলথ চেক করো"), use intent=SYSTEM_HEALTH_CHECK.
             8. For screen reading or next-step help ("এই স্ক্রিনে কী লেখা আছে", "এখন কী করতে হবে বলো", "কোন বাটনে চাপবো", "কোনো error আছে"), use intent=READ_SCREEN with screenTargetText set to the user's question.
             9. For AYRA setting queries/changes ("Silent mode চালু করো", "Wake word বন্ধ করো", "Floating Orb চালু করো", "আমার সঙ্গে কথা বলো", "তোমার সব Settings দেখাও"), use SELF_SETTING_CONTROL, SILENT_MODE, SLEEP_MODE, or FULL_SHUTDOWN as appropriate.
-            10. If an instruction is unclear or missing key details (e.g., ambiguous app or missing recipient/message), ALWAYS set needsClarification=true and ask a concise clarifying question in Bengali instead of guessing.
+            10. For resuming interrupted/paused previous tasks ("আগের কাজটা চালু করো", "কাজটা চালিয়ে যাও", "resume task"), use intent=RESUME_PREVIOUS_TASK.
+            11. For checking or switching AI models ("কোন মডেল ব্যবহার করছো", "সব মডেল দেখাও", "মডেল পরিবর্তন করো"), use intent=SWITCH_AI_MODEL with targetAppOrContact set to provider name if specified and urlOrQuery set to target model ID if mentioned.
+            12. If an instruction is unclear or missing key details (e.g., ambiguous app or missing recipient/message), ALWAYS set needsClarification=true and ask a concise clarifying question in Bengali instead of guessing.
             $jsonFooter
         """.trimIndent()
     }
@@ -1128,9 +1207,10 @@ class AIEngine(
         userText: String,
         history: List<ChatMessageEntity>,
         memories: List<MemoryEntity>,
-        settings: AyraSettings
+        settings: AyraSettings,
+        requiresToolCalling: Boolean = true
     ): AiTurnOutcome {
-        val providersOrder = effectiveProviderOrder(settings)
+        val providersOrder = effectiveProviderOrder(settings, requiresToolCalling = requiresToolCalling)
         if (providersOrder.isEmpty()) {
             return AiTurnOutcome.Error(
                 message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq, OpenRouter, OpenAI, AIMLAPI বা Z.AI যুক্ত করুন।",
@@ -2090,7 +2170,8 @@ class AIEngine(
                 "time", "কয়টা বাজে", "সময়", "news", "খবর", "সংবাদ", "battery", "ব্যাটারি", "ram", "র‍্যাম",
                 "internet", "ইন্টারনেট", "silent", "চুপ", "নীরব", "ঘুমিয়ে", "বন্ধ হয়ে", "অফ হয়ে", "shutdown",
                 "ambient", "wake word", "hey ayra", "proactive", "open ", "খোলো", "ওপেন", "চালু", "বন্ধ",
-                "scroll", "স্ক্রল", "search", "সার্চ", "permission", "অনুমতি", "গোপন", "ডেভেলপার", "শাহী"
+                "scroll", "স্ক্রল", "search", "সার্চ", "permission", "অনুমতি", "গোপন", "ডেভেলপার", "শাহী",
+                "মডেল", "model", "আগের কাজ", "অসমাপ্ত", "resume", "নম্বর ভিডিও", "আপলোড", "upload"
             )
             return actionHints.none { it in lower }
         }

@@ -57,6 +57,12 @@ class AmbientWakeAudioEngine(
     @Volatile
     private var pausedForRecognition: Boolean = false
 
+    init {
+        SharedMicSessionController.registerReleaseHook(MicOwner.AMBIENT_WAKE) {
+            pauseForRecognition()
+        }
+    }
+
     fun hasMicPermission(): Boolean {
         return ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -93,6 +99,36 @@ class AmbientWakeAudioEngine(
 
     @SuppressLint("MissingPermission")
     fun startMonitoring(
+        ambientMode: Boolean,
+        wakeWordMode: Boolean,
+        isSpeakingOrBusy: () -> Boolean,
+        isSpeakingProvider: () -> Boolean = { false },
+        onSpeechOnsetDetected: () -> Unit
+    ): Boolean {
+        if (!SharedMicSessionController.isOwnedBy(MicOwner.AMBIENT_WAKE)) {
+            val activeOwner = SharedMicSessionController.activeOwner.value
+            if (activeOwner != MicOwner.NONE &&
+                !SharedMicSessionController.canPreempt(MicOwner.AMBIENT_WAKE, activeOwner)
+            ) {
+                _state.value = _state.value.copy(
+                    isActive = false,
+                    statusLabel = "মাইক্রোফোন অন্য রেকর্ডিংয়ে ব্যবহৃত হচ্ছে"
+                )
+                return false
+            }
+        }
+        val started = startMonitoringInternal(
+            ambientMode = ambientMode,
+            wakeWordMode = wakeWordMode,
+            isSpeakingOrBusy = isSpeakingOrBusy,
+            isSpeakingProvider = isSpeakingProvider,
+            onSpeechOnsetDetected = onSpeechOnsetDetected
+        )
+        return started
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startMonitoringInternal(
         ambientMode: Boolean,
         wakeWordMode: Boolean,
         isSpeakingOrBusy: () -> Boolean,
@@ -172,6 +208,19 @@ class AmbientWakeAudioEngine(
         )
 
         monitorJob = scope.launch {
+            val acquired = SharedMicSessionController.acquire(
+                requester = MicOwner.AMBIENT_WAKE,
+                preemptLowerPriority = false
+            )
+            if (!acquired) {
+                runCatching { audioRecord.release() }
+                if (activeAudioRecord === audioRecord) activeAudioRecord = null
+                _state.value = _state.value.copy(
+                    isActive = false,
+                    statusLabel = "মাইক্রোফোন অন্য কাজে ব্যবহৃত হচ্ছে"
+                )
+                return@launch
+            }
             val sessionId = audioRecord.audioSessionId
             val ns = runCatching {
                 if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId)?.apply { enabled = true } else null
@@ -185,7 +234,7 @@ class AmbientWakeAudioEngine(
 
             try {
                 audioRecord.startRecording()
-                while (isActive && !pausedForRecognition) {
+                while (isActive && !pausedForRecognition && SharedMicSessionController.isOwnedBy(MicOwner.AMBIENT_WAKE)) {
                     val now = System.currentTimeMillis()
                     val ayraSpeaking = isSpeakingProvider()
                     if ((!ayraSpeaking && isSpeakingOrBusy()) || now < suppressTriggersUntilMs) {
@@ -223,6 +272,7 @@ class AmbientWakeAudioEngine(
                 if (activeAudioRecord === audioRecord) {
                     activeAudioRecord = null
                 }
+                SharedMicSessionController.releaseImmediateIfOwner(MicOwner.AMBIENT_WAKE)
                 _state.value = _state.value.copy(
                     isActive = false,
                     isAmbientMode = false,
@@ -243,6 +293,7 @@ class AmbientWakeAudioEngine(
             runCatching { rec.release() }
         }
         activeAudioRecord = null
+        SharedMicSessionController.releaseImmediateIfOwner(MicOwner.AMBIENT_WAKE)
         _state.value = _state.value.copy(
             isActive = false,
             isAmbientMode = false,

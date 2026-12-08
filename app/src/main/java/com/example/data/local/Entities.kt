@@ -14,7 +14,11 @@ data class ChatMessageEntity(
     val actionSummary: String? = null,
     val isError: Boolean = false,
     val timestamp: Long = System.currentTimeMillis(),
-    val syncedToCloud: Boolean = false
+    val syncedToCloud: Boolean = false,
+    val voiceDurationMs: Long = 0L,
+    val transcriptSource: String = "text", // "text", "voice_live", "voice_message"
+    val timelineTaskId: String = "",
+    val actionStatusLabel: String = ""
 )
 
 @Entity(tableName = "memories")
@@ -47,5 +51,42 @@ data class ReminderEntity(
     val isCompleted: Boolean = false,
     val isCancelled: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
+    val syncedToCloud: Boolean = false
+)
+
+@Entity(tableName = "task_checkpoints")
+data class TaskCheckpointEntity(
+    @PrimaryKey val taskId: String = UUID.randomUUID().toString(),
+    val title: String,
+    val intentName: String,
+    val targetPackage: String = "",
+    val queryOrArgsJson: String = "",
+    val completedStepsJson: String = "[]",
+    val executedActionIdsJson: String = "[]",
+    val completedStepCount: Int = 0,
+    val totalSteps: Int = 1,
+    val currentStepLabel: String = "",
+    val lastUserCommand: String = "",
+    val status: String = "RUNNING", // "RUNNING", "PAUSED", "INTERRUPTED", "COMPLETED", "CANCELLED"
+    val requiresSensitiveConfirm: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val syncedToCloud: Boolean = false
+)
+
+@Entity(tableName = "action_timeline")
+data class ActionTimelineEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val taskId: String,
+    val turnId: String = "",
+    val actionId: String,
+    val stepLabel: String,
+    val previousState: String = "",
+    val currentState: String = "",
+    val expectedResult: String = "",
+    val actualResult: String = "",
+    val errorMessage: String = "",
+    val retryCount: Int = 0,
+    val status: String = "PENDING", // "PENDING", "RUNNING", "SUCCESS", "FAILED", "CANCELLED", "WAITING_USER"
+    val createdAtMs: Long = System.currentTimeMillis(),
     val syncedToCloud: Boolean = false
 )

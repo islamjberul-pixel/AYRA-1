@@ -494,4 +494,114 @@ class AYRAAccessibilityService : AccessibilityService() {
         }
         return null
     }
+
+    fun clickResultByOrdinal(ordinalIndex: Int, fallbackKeywords: List<String> = emptyList()): ScreenActionResult {
+        if (ordinalIndex < 1) {
+            return ScreenActionResult.Failed("সঠিক ক্রমিক নম্বর (যেমন ১, ২, ৩...) বলো।")
+        }
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+
+        val clickableCards = collectClickableContentCards(root)
+        val filtered = if (fallbackKeywords.isNotEmpty()) {
+            val kw = clickableCards.filter { (_, label) ->
+                fallbackKeywords.any { k -> k in label.lowercase() }
+            }
+            kw.ifEmpty { clickableCards }
+        } else {
+            clickableCards
+        }
+
+        if (filtered.isEmpty()) {
+            return ScreenActionResult.Failed("স্ক্রিনে ক্লিক করার মতো কোনো ফলাফল কার্ড পাওয়া যায়নি।")
+        }
+        if (ordinalIndex > filtered.size) {
+            return ScreenActionResult.Failed("বর্তমান স্ক্রিনে মাত্র ${filtered.size}টি আইটেম দেখা যাচ্ছে। আরও নিচে স্ক্রল করতে বলো।")
+        }
+        val (targetNode, label) = filtered[ordinalIndex - 1]
+        return if (targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            val shortLabel = label.take(55)
+            ScreenActionResult.Success("${ordinalIndex} নম্বর আইটেম (\"$shortLabel\") খোলা হয়েছে।")
+        } else {
+            ScreenActionResult.Failed("${ordinalIndex} নম্বর আইটেমে ক্লিক করা যায়নি।")
+        }
+    }
+
+    private fun collectClickableContentCards(root: AccessibilityNodeInfo): List<Pair<AccessibilityNodeInfo, String>> {
+        val candidates = mutableListOf<Triple<AccessibilityNodeInfo, String, Int>>()
+        val ignoreNavLabels = setOf(
+            "back", "navigate up", "search", "menu", "more options", "home", "shorts",
+            "subscriptions", "you", "library", "notifications", "cast", "voice search"
+        )
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 18 || candidates.size >= 40) return
+            if (node.isClickable && !node.isPassword && !node.isEditable) {
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val height = rect.bottom - rect.top
+                val width = rect.right - rect.left
+                val combinedText = collectShallowTexts(node, maxNodes = 8)
+                    .joinToString(" • ")
+                    .trim()
+                val lower = combinedText.lowercase()
+                val isTopToolbar = rect.top < 190 && height < 170
+                val isBottomNav = height < 190 && width < 260 && lower in ignoreNavLabels
+                if (combinedText.length >= 4 && !isTopToolbar && !isBottomNav && height >= 90) {
+                    candidates.add(Triple(node, combinedText, rect.top))
+                    return
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i), depth + 1)
+            }
+        }
+        walk(root, 0)
+        return candidates
+            .sortedBy { it.third }
+            .distinctBy { it.second.lowercase() }
+            .map { it.first to it.second }
+    }
+
+    fun inspectYouTubeVideoPlayer(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (root.packageName?.toString() != "com.google.android.youtube") return false
+        val texts = collectShallowTexts(root, maxNodes = 30).map { it.lowercase() }
+        val playerMarkers = listOf("pause video", "play video", "fullscreen", "subscribe", "share", "save", "remix", "মন্তব্য", "লাইক")
+        return playerMarkers.any { marker -> texts.any { marker in it } } ||
+            findNodeByDescriptionOrId(root, listOf("pause video", "play video", "enter fullscreen"), "player_view") != null
+    }
+
+    fun automateTikTokSearch(query: String): ScreenActionResult {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) {
+            return ScreenActionResult.Failed("টিকটকে কী খুঁজতে হবে তা বলো।")
+        }
+        val root = rootInActiveWindow
+            ?: return ScreenActionResult.Failed("টিকটক স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "com.zhiliaoapp.musically" && pkg != "com.ss.android.ugc.trill") {
+            return ScreenActionResult.Failed("টিকটক এখন সামনে খোলা নেই।")
+        }
+        var editable = findFirstEditableNode(root)
+        if (editable == null) {
+            val searchBtn = findNodeByDescriptionOrId(root, listOf("search", "সার্চ"), "search")
+            val clickable = searchBtn?.let { if (it.isClickable) it else findClickableParent(it) }
+            clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            val refreshed = rootInActiveWindow ?: root
+            editable = findFirstEditableNode(refreshed)
+        }
+        if (editable == null) {
+            return ScreenActionResult.Failed("টিকটকের সার্চ বক্স পাওয়া যায়নি।")
+        }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, trimmed)
+        }
+        if (!editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return ScreenActionResult.Failed("টিকটক সার্চ বক্সে লেখা যায়নি।")
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            editable.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return ScreenActionResult.Success("টিকটকে \"$trimmed\" সার্চ করা হয়েছে।")
+    }
 }

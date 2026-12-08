@@ -608,6 +608,12 @@ fun DedicatedProviderApiCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     resolved.availableModels.take(8).forEachIndexed { idx, modelId ->
+                        val toolCapable = OpenAiCompatibleProviderClient.isModelToolCapable(provider, modelId)
+                        val isFree = OpenAiCompatibleProviderClient.isFreeTierModel(provider, modelId)
+                        val badgeSuffix = buildString {
+                            if (isFree) append(" • :free")
+                            append(if (toolCapable) " • Tools✓" else " • Chat")
+                        }
                         FilterChip(
                             selected = resolved.selectedModel == modelId,
                             onClick = {
@@ -616,7 +622,7 @@ fun DedicatedProviderApiCard(
                             },
                             label = {
                                 Text(
-                                    text = modelId,
+                                    text = "$modelId$badgeSuffix",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )

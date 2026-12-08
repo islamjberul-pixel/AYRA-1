@@ -124,6 +124,9 @@ fun AyraOrb(
         phase == AssistantPhase.SHUTDOWN -> Color(0xFF33394D)
         phase == AssistantPhase.SLEEPING -> Color(0xFF4C3C82)
         phase == AssistantPhase.SILENT -> Color(0xFF56608A)
+        phase == AssistantPhase.PAUSED -> Color(0xFFF59E0B)
+        phase == AssistantPhase.WAITING -> Color(0xFF38BDF8)
+        phase == AssistantPhase.TRANSCRIBING -> AyraMetallicPurple
         !isOnline && phase == AssistantPhase.IDLE -> Color(0xFF56608A)
         phase == AssistantPhase.LISTENING -> AyraCyanHighlight
         phase == AssistantPhase.THINKING -> AyraMetallicPurple
@@ -136,9 +139,12 @@ fun AyraOrb(
         AssistantPhase.ERROR -> Color(0xFF991B1B)
         AssistantPhase.SUCCESS -> AyraCyanHighlight
         AssistantPhase.LISTENING -> AyraSapphireBlue
+        AssistantPhase.TRANSCRIBING -> AyraCyanHighlight
         AssistantPhase.THINKING -> AyraCyanHighlight
         AssistantPhase.EXECUTING -> AyraMetallicPurple
+        AssistantPhase.WAITING -> AyraMetallicPurple
         AssistantPhase.SPEAKING -> AyraMetallicPurple
+        AssistantPhase.PAUSED -> Color(0xFFB45309)
         AssistantPhase.SILENT -> Color(0xFF282E45)
         AssistantPhase.SLEEPING -> Color(0xFF231942)
         AssistantPhase.SHUTDOWN -> Color(0xFF171A24)
@@ -171,9 +177,12 @@ fun AyraOrb(
             val animatedRadius = when (phase) {
                 AssistantPhase.IDLE -> baseRadius * breath
                 AssistantPhase.LISTENING -> baseRadius * (0.95f + smoothMicLevel * 0.24f)
+                AssistantPhase.TRANSCRIBING -> baseRadius * (0.97f + (breath - 1f) * 0.45f)
                 AssistantPhase.THINKING -> baseRadius * 0.99f
                 AssistantPhase.SPEAKING -> baseRadius * (0.96f + smoothSpeakLevel * 0.22f)
                 AssistantPhase.EXECUTING -> baseRadius * 0.98f
+                AssistantPhase.WAITING -> baseRadius * (0.95f + (breath - 1f) * 0.35f)
+                AssistantPhase.PAUSED -> baseRadius * 0.92f
                 AssistantPhase.SUCCESS -> baseRadius * (1.02f + (breath - 1f) * 0.6f)
                 AssistantPhase.ERROR -> baseRadius * breath
                 AssistantPhase.SILENT -> baseRadius * 0.94f
@@ -446,6 +455,45 @@ fun AyraOrb(
                         radius = outerRingR,
                         center = center,
                         style = Stroke(width = 1.8.dp.toPx())
+                    )
+                }
+
+                AssistantPhase.TRANSCRIBING -> {
+                    drawArc(
+                        color = AyraMetallicPurple,
+                        startAngle = orbitAngle,
+                        sweepAngle = 160f,
+                        useCenter = false,
+                        topLeft = Offset(center.x - outerRingR, center.y - outerRingR),
+                        size = Size(outerRingR * 2f, outerRingR * 2f),
+                        style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                    drawCircle(
+                        color = AyraCyanHighlight.copy(alpha = 0.5f),
+                        radius = midRingR,
+                        center = center,
+                        style = Stroke(width = 1.8.dp.toPx())
+                    )
+                }
+
+                AssistantPhase.WAITING -> {
+                    drawArc(
+                        color = AyraCyanHighlight.copy(alpha = 0.78f),
+                        startAngle = -orbitAngle * 0.6f,
+                        sweepAngle = 120f,
+                        useCenter = false,
+                        topLeft = Offset(center.x - outerRingR, center.y - outerRingR),
+                        size = Size(outerRingR * 2f, outerRingR * 2f),
+                        style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                AssistantPhase.PAUSED -> {
+                    drawCircle(
+                        color = Color(0xFFF59E0B).copy(alpha = 0.72f),
+                        radius = outerRingR,
+                        center = center,
+                        style = Stroke(width = 2.4.dp.toPx())
                     )
                 }
             }

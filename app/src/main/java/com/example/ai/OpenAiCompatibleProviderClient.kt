@@ -613,6 +613,37 @@ class OpenAiCompatibleProviderClient(
             return models.maxByOrNull { scoreModel(provider, it) } ?: models.first()
         }
 
+        fun isModelToolCapable(provider: AiProviderType, modelId: String): Boolean {
+            val lower = modelId.lowercase().trim()
+            if (lower.isBlank() || !isModelUsableForChat(lower)) return false
+            if ("gemma" in lower || lower.startsWith("o1-mini") || lower.startsWith("o1-preview")) return false
+            if ("compound" in lower || "deepseek-r1-distill" in lower) return false
+            return when (provider) {
+                AiProviderType.GEMINI -> GeminiClient.isGeminiModelToolCapable(lower)
+                AiProviderType.GROQ -> GroqClient.isGroqModelToolCapable(lower)
+                else -> true
+            }
+        }
+
+        fun isFreeTierModel(provider: AiProviderType, modelId: String): Boolean {
+            val lower = modelId.lowercase().trim()
+            return when (provider) {
+                AiProviderType.OPENROUTER -> ":free" in lower
+                AiProviderType.GEMINI, AiProviderType.GROQ -> true
+                AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI, AiProviderType.OPTIONAL ->
+                    ":free" in lower || "free" in lower
+            }
+        }
+
+        fun hasFreeTierConstraintConflict(
+            provider: AiProviderType,
+            currentModelId: String,
+            candidateModelId: String
+        ): Boolean {
+            if (provider != AiProviderType.OPENROUTER) return false
+            return isFreeTierModel(provider, currentModelId) && !isFreeTierModel(provider, candidateModelId)
+        }
+
         fun extractRateLimitHeaders(resp: Response): String? {
             val remReq = resp.header("x-ratelimit-remaining-requests")?.trim().orEmpty()
             val remTok = resp.header("x-ratelimit-remaining-tokens")?.trim().orEmpty()

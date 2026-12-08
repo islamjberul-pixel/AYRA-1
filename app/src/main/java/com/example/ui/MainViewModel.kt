@@ -14,13 +14,16 @@ import com.example.ai.AiProviderDiagnostics
 import com.example.ai.OptionalAiProtocol
 import com.example.ai.OptionalProviderPreset
 import com.example.data.firebase.BackendStatus
+import com.example.data.local.ActionTimelineEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
+import com.example.data.local.TaskCheckpointEntity
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
+import com.example.data.repository.InterruptPolicy
 import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.ResponseStyle
 import com.example.health.SystemHealthReport
@@ -37,6 +40,7 @@ import com.example.voice.CartesiaStatus
 import com.example.voice.CartesiaVoiceInfo
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceCloneClipState
+import com.example.voice.VoiceMessageDraftState
 import com.example.voice.VoiceOption
 import com.example.voice.VoiceUiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -90,6 +94,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val pendingAttachment: StateFlow<PendingAttachment?> = coordinator.pendingAttachment
     val permissionItems: StateFlow<List<PermissionItemState>> = coordinator.permissionItems
     val toastBanner: StateFlow<String?> = coordinator.toastBanner
+    val restorableCheckpoint: StateFlow<TaskCheckpointEntity?> = coordinator.restorableCheckpoint
+    val actionTimelineEvents: StateFlow<List<ActionTimelineEntity>> = coordinator.actionTimelineEvents
+    val voiceMessageDraftState: StateFlow<VoiceMessageDraftState> = coordinator.voiceMessageDraftState
     val systemHealthReport: StateFlow<SystemHealthReport?> = coordinator.systemHealthReport
 
     init {
@@ -114,11 +121,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stopVoiceInput() = coordinator.stopVoiceInput()
     fun interruptSpeaking() = coordinator.interruptSpeaking()
     fun pauseVoiceSession() = coordinator.pauseVoiceSession()
+    fun resumeFromPause() = coordinator.resumeFromPause()
+    fun resumeRestoredCheckpoint() = coordinator.resumeRestoredCheckpoint()
+    fun dismissRestoredCheckpoint() = coordinator.dismissRestoredCheckpoint()
     fun endAssistantSession() = coordinator.endAssistantSession()
     fun stopActiveAutomationTask() = coordinator.stopActiveAutomationTask()
     fun enterSleepMode() = coordinator.enterSleepMode()
     fun wakeUpFromSleepOrShutdown() = coordinator.wakeUpFromSleepOrShutdown()
     fun performGracefulFullShutdown() = coordinator.performGracefulFullShutdown()
+
+    fun startVoiceMessageRecording() = coordinator.startVoiceMessageRecording()
+    fun pauseVoiceMessageRecording() = coordinator.pauseVoiceMessageRecording()
+    fun resumeVoiceMessageRecording() = coordinator.resumeVoiceMessageRecording()
+    fun stopVoiceMessageRecording() = coordinator.stopVoiceMessageRecording()
+    fun toggleVoiceMessagePreview() = coordinator.toggleVoiceMessagePreview()
+    fun cancelVoiceMessageRecording() = coordinator.cancelVoiceMessageRecording()
+    fun sendVoiceMessageDraft() = coordinator.sendVoiceMessageDraft()
 
     fun verifyCartesiaConnection() = coordinator.verifyCartesiaConnection()
     fun previewFemaleVoice() = coordinator.previewFemaleVoice()
@@ -265,6 +283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAmbientListeningEnabled(enabled: Boolean) = coordinator.updateAmbientListeningEnabled(enabled)
     fun updateHeyAyraWakeWordEnabled(enabled: Boolean) = coordinator.updateHeyAyraWakeWordEnabled(enabled)
     fun updateLowEndModeOption(option: LowEndModeOption) = coordinator.updateLowEndModeOption(option)
+    fun updateInterruptPolicy(policy: InterruptPolicy) = coordinator.updateInterruptPolicy(policy)
     fun updateResponseStyle(style: ResponseStyle) = coordinator.updateResponseStyle(style)
     fun updateAutoSpeak(enabled: Boolean) = coordinator.updateAutoSpeak(enabled)
     fun updatePreferredName(name: String) = coordinator.updatePreferredName(name)

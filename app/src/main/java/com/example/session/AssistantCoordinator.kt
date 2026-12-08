@@ -11,6 +11,7 @@ import com.example.accessibility.ScreenActionResult
 import com.example.accessibility.ScreenEngine
 import com.example.accessibility.ScreenReadResult
 import com.example.action.ActionEngine
+import com.example.action.ActionExecutionRecord
 import com.example.action.ActionOutcome
 import com.example.action.CallControlCapabilities
 import com.example.action.CallControlManager
@@ -28,25 +29,30 @@ import com.example.ai.IdentityResolution
 import com.example.ai.LiveInfoService
 import com.example.ai.LiveNewsResult
 import com.example.ai.LiveWeatherResult
+import com.example.ai.OpenAiCompatibleProviderClient
 import com.example.ai.OptionalAiProtocol
 import com.example.ai.OptionalProviderPreset
 import com.example.ai.WebSearchResult
 import com.example.ai.WebSearchService
 import com.example.data.firebase.BackendStatus
 import com.example.data.firebase.FirebaseManager
+import com.example.data.local.ActionTimelineEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
+import com.example.data.local.TaskCheckpointEntity
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.ConversationRepository
+import com.example.data.repository.InterruptPolicy
 import com.example.data.repository.LanguagePreference
 import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.MemoryEngine
 import com.example.data.repository.ResponseStyle
 import com.example.data.repository.SettingsRepository
+import com.example.data.repository.TaskRecoveryRepository
 import com.example.health.SystemHealthMonitor
 import com.example.health.SystemHealthReport
 import com.example.location.LocationFetchResult
@@ -73,8 +79,10 @@ import com.example.voice.DetectedLanguage
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceCloneClipState
 import com.example.voice.VoiceEngine
+import com.example.voice.VoiceMessageDraftState
 import com.example.voice.VoiceOption
 import com.example.voice.VoiceUiState
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -130,6 +138,7 @@ class AssistantCoordinator(
     val firebaseManager: FirebaseManager,
     val memoryEngine: MemoryEngine,
     val conversationRepo: ConversationRepository,
+    val taskRecoveryRepo: TaskRecoveryRepository? = null,
     val actionEngine: ActionEngine,
     val aiEngine: AIEngine,
     val screenUnderstandingEngine: ScreenUnderstandingEngine,
@@ -241,6 +250,15 @@ class AssistantCoordinator(
     private val _toastBanner = MutableStateFlow<String?>(null)
     val toastBanner: StateFlow<String?> = _toastBanner.asStateFlow()
 
+    private val _restorableCheckpoint = MutableStateFlow<TaskCheckpointEntity?>(null)
+    val restorableCheckpoint: StateFlow<TaskCheckpointEntity?> = _restorableCheckpoint.asStateFlow()
+
+    val actionTimelineEvents: StateFlow<List<ActionTimelineEntity>> = (
+        taskRecoveryRepo?.recentTimelineEvents ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    ).stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val voiceMessageDraftState: StateFlow<VoiceMessageDraftState> = voiceEngine.voiceMessageDraftState
+
     val systemHealthReport: StateFlow<SystemHealthReport?> =
         systemHealthMonitor?.latestReport ?: MutableStateFlow(null)
 
@@ -258,6 +276,7 @@ class AssistantCoordinator(
     private var consecutiveVoiceLoopErrors = 0
     private var crossAppOrbHandoffActive = false
     private var activeAutomationJob: Job? = null
+    private var activeCheckpointTaskId: String? = null
     private var proactiveIdleJob: Job? = null
     private var lastProactiveOfferedPkg: String = ""
     private var lastProactiveOfferAtMs: Long = 0L
@@ -283,6 +302,19 @@ class AssistantCoordinator(
             }
         }
         refreshPermissions()
+
+        // Pre-warm app launcher index off main thread for fast cold-launch app lookup
+        scope.launch(Dispatchers.IO) {
+            runCatching { actionEngine.warmUpLauncherIndex() }
+        }
+
+        // Safely transition any stale RUNNING tasks to INTERRUPTED without auto-resuming
+        scope.launch {
+            val recovered = runCatching { taskRecoveryRepo?.restoreOnStartup() }.getOrNull()
+            if (recovered != null) {
+                _restorableCheckpoint.value = recovered
+            }
+        }
 
         scope.launch {
             val initialSettings = settingsRepo.settingsFlow.first()
@@ -482,7 +514,11 @@ class AssistantCoordinator(
             val clean = recognizedText.trim()
             if (clean.isBlank()) return@startListening
             val snapshotNow = sessionState.snapshot.value
-            if (VoiceEngine.isExplicitInterruptPhrase(clean)) {
+            if (voiceEngine.isCurrentlySpeaking &&
+                VoiceEngine.shouldInterruptSpeaking(clean, st.interruptPolicy)
+            ) {
+                sendMessage(clean, fromVoiceTurn = true)
+            } else if (VoiceEngine.isExplicitInterruptPhrase(clean)) {
                 sendMessage(clean, fromVoiceTurn = true)
             } else if (snapshotNow.phase == AssistantPhase.SLEEPING || (!st.ambientListeningEnabled && st.heyAyraWakeWordEnabled)) {
                 if (AmbientWakeAudioEngine.isHeyAyraWakePhrase(clean)) {
@@ -708,7 +744,221 @@ class AssistantCoordinator(
         sessionState.setVoiceConversationActive(false)
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
+        activeAutomationJob?.cancel()
+        activeAutomationJob = null
+        sessionState.updateOperationalFlags(isTaskRunning = false)
+        val cpId = activeCheckpointTaskId
+        if (!cpId.isNullOrBlank()) {
+            scope.launch {
+                val paused = taskRecoveryRepo?.markPaused(cpId, "ব্যবহারকারীর বিরতিতে")
+                if (paused != null) {
+                    _restorableCheckpoint.value = paused
+                }
+            }
+        }
+        sessionState.setPaused("বিরতিতে আছে")
+        syncAmbientAndWakeWordMonitor(settings.value)
+    }
+
+    fun resumeFromPause() {
+        val snap = sessionState.snapshot.value
+        val cp = _restorableCheckpoint.value
+        if (cp != null && (snap.phase == AssistantPhase.PAUSED || cp.status in setOf("PAUSED", "INTERRUPTED"))) {
+            resumeRestoredCheckpoint()
+            return
+        }
+        sessionState.startSession()
         sessionState.setIdle(keepSessionActive = true)
+        syncAmbientAndWakeWordMonitor(settings.value)
+        startVoiceSession(greetIfFirstTurn = false)
+    }
+
+    fun dismissRestoredCheckpoint() {
+        val cp = _restorableCheckpoint.value ?: return
+        _restorableCheckpoint.value = null
+        scope.launch {
+            taskRecoveryRepo?.markCancelled(cp.taskId)
+            _toastBanner.value = "অসমাপ্ত কাজ বাতিল করা হয়েছে।"
+        }
+    }
+
+    fun resumeRestoredCheckpoint() {
+        val cp = _restorableCheckpoint.value
+        if (cp == null) {
+            scope.launch {
+                val latest = taskRecoveryRepo?.getLatestRecoverableSync()
+                if (latest == null) {
+                    _toastBanner.value = "পুনরায় চালানোর মতো কোনো অসমাপ্ত কাজ নেই।"
+                } else {
+                    _restorableCheckpoint.value = latest
+                    executeRecoveredCheckpoint(latest)
+                }
+            }
+            return
+        }
+        executeRecoveredCheckpoint(cp)
+    }
+
+    private fun executeRecoveredCheckpoint(cp: TaskCheckpointEntity) {
+        _restorableCheckpoint.value = null
+        activeCheckpointTaskId = cp.taskId
+        scope.launch {
+            sessionState.startSession()
+            sessionState.setExecuting("আগের কাজ চালু হচ্ছে: ${cp.title}")
+            taskRecoveryRepo?.upsertCheckpoint(
+                cp.copy(status = "RUNNING", updatedAtMs = System.currentTimeMillis())
+            )
+            // Enforce explicit re-confirmation for sensitive actions recovered after interruption
+            val cmd = cp.lastUserCommand.trim().ifBlank { cp.queryOrArgsJson.trim() }
+            if (cp.requiresSensitiveConfirm || cp.intentName in setOf("WHATSAPP_MESSAGE", "SEND_SMS", "DIAL_NUMBER", "CALL_CONTACT", "WHATSAPP_CALL")) {
+                taskRecoveryRepo?.recordTimelineEvent(
+                    ActionExecutionRecord(
+                        taskId = cp.taskId,
+                        stepLabel = "সংবেদনশীল কাজ পুনরায় নিশ্চিতকরণ প্রয়োজন",
+                        currentState = cp.title,
+                        expectedResult = "ব্যবহারকারীর অনুমতি নিয়ে সম্পন্ন করা"
+                    ).toTimelineEntity("WAITING_USER")
+                )
+                processTurnExecution(cmd, fromVoiceTurn = false, attachment = null)
+                return@launch
+            }
+            if (cmd.isNotBlank()) {
+                processTurnExecution(cmd, fromVoiceTurn = false, attachment = null)
+            } else {
+                taskRecoveryRepo?.markCompleted(cp.taskId, "পুনরুদ্ধার সম্পন্ন")
+                saveAndSpeakAssistantReply(
+                    "আগের কাজ \"${cp.title}\" আবার পরীক্ষা করা হয়েছে, তবে এতে চালানোর মতো অতিরিক্ত কমান্ড নেই।",
+                    "bn",
+                    actionSummary = "পুনরুদ্ধার"
+                )
+            }
+        }
+    }
+
+    // --- WhatsApp-Style Voice Message Recording, Preview & Whisper/Gemini STT Pipeline ---
+    fun startVoiceMessageRecording() {
+        if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+            _toastBanner.value = "ভয়েস মেসেজ রেকর্ড করতে মাইক্রোফোন অনুমতি দিন।"
+            _missingPermissionPrompt.value = MissingPermissionPrompt(
+                permission = Manifest.permission.RECORD_AUDIO,
+                reason = "ভয়েস মেসেজ রেকর্ড করতে মাইক্রোফোন অনুমতি প্রয়োজন।"
+            )
+            return
+        }
+        voiceConversationLoopActive = false
+        sessionState.setVoiceConversationActive(false)
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        scope.launch {
+            ambientWakeAudioEngine.pauseForRecognition()
+            voiceEngine.voiceRecorderHelper.startVoiceMessageRecording()
+        }
+    }
+
+    fun pauseVoiceMessageRecording() {
+        voiceEngine.voiceRecorderHelper.pauseVoiceMessageRecording()
+        syncAmbientAndWakeWordMonitor(settings.value)
+    }
+
+    fun resumeVoiceMessageRecording() {
+        if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) return
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+        scope.launch {
+            ambientWakeAudioEngine.pauseForRecognition()
+            voiceEngine.voiceRecorderHelper.startVoiceMessageRecording()
+        }
+    }
+
+    fun stopVoiceMessageRecording() {
+        voiceEngine.voiceRecorderHelper.stopVoiceMessageRecording()
+        syncAmbientAndWakeWordMonitor(settings.value)
+    }
+
+    fun toggleVoiceMessagePreview() {
+        voiceEngine.voiceRecorderHelper.toggleVoiceMessagePreview()
+    }
+
+    fun cancelVoiceMessageRecording() {
+        voiceEngine.voiceRecorderHelper.cancelVoiceMessageRecording(deleteFile = true)
+        syncAmbientAndWakeWordMonitor(settings.value)
+    }
+
+    fun sendVoiceMessageDraft() {
+        val currentDraft = voiceEngine.voiceMessageDraftState.value
+        val ready = when (currentDraft) {
+            is VoiceMessageDraftState.Ready -> currentDraft
+            is VoiceMessageDraftState.Paused -> {
+                voiceEngine.voiceRecorderHelper.stopVoiceMessageRecording()
+                voiceEngine.voiceMessageDraftState.value as? VoiceMessageDraftState.Ready
+            }
+            else -> null
+        } ?: return
+
+        val wavFile = ready.wavFile
+        val durationMs = ready.durationMs
+        voiceEngine.voiceRecorderHelper.stopVoiceMessagePreview()
+        voiceEngine.voiceRecorderHelper.clearVoiceMessageDraft(deleteFile = false)
+        syncAmbientAndWakeWordMonitor(settings.value)
+
+        scope.launch {
+            sessionState.startSession()
+            sessionState.setTranscribing("ভয়েস মেসেজ লেখা হচ্ছে...")
+
+            val st = settings.value
+            val transcriptResult = if (aiEngine.groqClient.isConfigured()) {
+                val res = aiEngine.groqClient.transcribeAudioWav(wavFile)
+                if (res.isSuccess || !aiEngine.geminiClient.isConfigured()) res
+                else aiEngine.geminiClient.transcribeAudioWav(
+                    audioFile = wavFile,
+                    modelId = st.geminiModelId.ifBlank { "gemini-2.5-flash" }
+                )
+            } else if (aiEngine.geminiClient.isConfigured()) {
+                aiEngine.geminiClient.transcribeAudioWav(
+                    audioFile = wavFile,
+                    modelId = st.geminiModelId.ifBlank { "gemini-2.5-flash" }
+                )
+            } else {
+                Result.failure(
+                    IllegalStateException("ভয়েস মেসেজ ট্রান্সক্রাইব করতে Settings → AI Providers থেকে Groq অথবা Gemini API Key যুক্ত করুন।")
+                )
+            }
+
+            withContext(Dispatchers.IO) { runCatching { wavFile.delete() } }
+
+            transcriptResult.fold(
+                onSuccess = { transcript ->
+                    val clean = transcript.trim()
+                    if (clean.isBlank()) {
+                        sessionState.setError("ভয়েস মেসেজে স্পষ্ট কথা পাওয়া যায়নি")
+                        saveAndSpeakAssistantReply(
+                            "ভয়েস মেসেজে কোনো স্পষ্ট কথা শনাক্ত করা যায়নি। আবার চেষ্টা করো।",
+                            "bn",
+                            actionSummary = "STT খালি",
+                            isError = true
+                        )
+                    } else {
+                        processTurnExecution(
+                            text = clean,
+                            fromVoiceTurn = false,
+                            attachment = null,
+                            transcriptSource = "voice_message",
+                            voiceDurationMs = durationMs
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val errMsg = err.localizedMessage ?: "ভয়েস মেসেজ ট্রান্সক্রিপশন ব্যর্থ হয়েছে।"
+                    sessionState.setError(errMsg)
+                    saveAndSpeakAssistantReply(
+                        errMsg,
+                        "bn",
+                        actionSummary = "STT ব্যর্থ",
+                        isError = true
+                    )
+                }
+            )
+        }
     }
 
     fun verifyCartesiaConnection() {
@@ -930,6 +1180,7 @@ class AssistantCoordinator(
         firebaseManager.syncDeviceInfo(actionEngine.readDeviceInfo())
         memoryEngine.syncFromCloud()
         conversationRepo.syncWithCloud()
+        taskRecoveryRepo?.syncFromCloud()
         firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
         applyRemoteSettingsFromFirebase()
     }
@@ -937,6 +1188,7 @@ class AssistantCoordinator(
     suspend fun pullRemoteFirebaseDataNow() {
         memoryEngine.pullAndMergeFromCloud()
         conversationRepo.pullAndMergeFromCloud()
+        taskRecoveryRepo?.pullAndMergeFromCloud()
         applyRemoteSettingsFromFirebase()
     }
 
@@ -1016,8 +1268,20 @@ class AssistantCoordinator(
         val attachment = _pendingAttachment.value
         if (text.isBlank() && attachment == null) return
 
-        // Smart interruption: ONLY explicit stop phrases cut off TTS immediately!
-        if (attachment == null && VoiceEngine.isExplicitInterruptPhrase(text)) {
+        // Smart interruption gated by user InterruptPolicy
+        if (attachment == null && voiceEngine.isCurrentlySpeaking &&
+            VoiceEngine.shouldInterruptSpeaking(text, settings.value.interruptPolicy)
+        ) {
+            voiceEngine.stopSpeaking()
+            clearCommandQueue()
+            if (VoiceEngine.isExplicitInterruptPhrase(text)) {
+                _toastBanner.value = "কথা বলা থামানো হয়েছে"
+                if (!_isThinking.value) {
+                    sessionState.setIdle()
+                }
+                return
+            }
+        } else if (attachment == null && VoiceEngine.isExplicitInterruptPhrase(text)) {
             voiceEngine.stopSpeaking()
             clearCommandQueue()
             _toastBanner.value = "কথা বলা থামানো হয়েছে"
@@ -1042,13 +1306,21 @@ class AssistantCoordinator(
         }
 
         _pendingAttachment.value = null
-        processTurnExecution(text, fromVoiceTurn, attachment)
+        processTurnExecution(
+            text = text,
+            fromVoiceTurn = fromVoiceTurn,
+            attachment = attachment,
+            transcriptSource = if (fromVoiceTurn) "voice_live" else "text",
+            voiceDurationMs = 0L
+        )
     }
 
     private fun processTurnExecution(
         text: String,
         fromVoiceTurn: Boolean,
-        attachment: PendingAttachment?
+        attachment: PendingAttachment?,
+        transcriptSource: String = if (fromVoiceTurn) "voice_live" else "text",
+        voiceDurationMs: Long = 0L
     ) {
         if (fromVoiceTurn) {
             voiceConversationLoopActive = true
@@ -1060,6 +1332,7 @@ class AssistantCoordinator(
         _missingPermissionPrompt.value = null
         _pendingDisambiguation.value = null
 
+        val turnTaskId = UUID.randomUUID().toString()
         val currentSettings = settings.value
         val effectiveText = when {
             text.isNotBlank() -> text
@@ -1084,7 +1357,10 @@ class AssistantCoordinator(
                         effectiveText
                     },
                     languageTag = inputLangTag,
-                    attachmentUri = if (attachment?.isImage == true) attachment.uri.toString() else null
+                    attachmentUri = if (attachment?.isImage == true) attachment.uri.toString() else null,
+                    voiceDurationMs = voiceDurationMs,
+                    transcriptSource = transcriptSource,
+                    timelineTaskId = turnTaskId
                 )
             )
 
@@ -1397,6 +1673,24 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.OPEN_YOUTUBE -> {
+                val ordinalIdx = ActionEngine.parseBengaliOrEnglishOrdinal(
+                    plan.screenTargetText.ifBlank { plan.replyText }
+                )
+                val cpTaskId = activeCheckpointTaskId ?: UUID.randomUUID().toString()
+                activeCheckpointTaskId = cpTaskId
+                taskRecoveryRepo?.upsertCheckpoint(
+                    TaskCheckpointEntity(
+                        taskId = cpTaskId,
+                        title = if (plan.urlOrQuery.isNotBlank()) "YouTube: ${plan.urlOrQuery}" else "YouTube চালানো",
+                        intentName = plan.intent.name,
+                        targetPackage = "com.google.android.youtube",
+                        queryOrArgsJson = plan.urlOrQuery,
+                        totalSteps = if (ordinalIdx != null) 2 else 1,
+                        currentStepLabel = "ইউটিউব চালু হচ্ছে",
+                        lastUserCommand = plan.urlOrQuery.ifBlank { plan.screenTargetText },
+                        status = "RUNNING"
+                    )
+                )
                 val ackText = if (plan.urlOrQuery.isNotBlank()) {
                     "ঠিক আছে $preferredUser, ইউটিউবে খুঁজছি।"
                 } else {
@@ -1404,19 +1698,38 @@ class AssistantCoordinator(
                 }
                 speakAckIfEnabled(ackText)
                 maybeAutoActivateFloatingOrb("YouTube খোলা হয়েছে")
-                when (val outcome = actionEngine.openYouTube(plan.urlOrQuery)) {
+                when (val outcome = actionEngine.openYouTube(plan.urlOrQuery, ordinalIndex = ordinalIdx)) {
                     is ActionOutcome.Executed -> {
                         actionSummary = outcome.message
                         finalReply = outcome.message
                         showSuccess = true
+                        taskRecoveryRepo?.markCompleted(cpTaskId, outcome.message)
+                        taskRecoveryRepo?.recordTimelineEvent(
+                            ActionExecutionRecord(
+                                taskId = cpTaskId,
+                                stepLabel = if (ordinalIdx != null) "ইউটিউব #${ordinalIdx} ভিডিও প্লে" else "ইউটিউব চালানো",
+                                currentState = "com.google.android.youtube",
+                                actualResult = outcome.message,
+                                verifiedOnScreen = true
+                            ).toTimelineEntity("SUCCESS")
+                        )
                     }
                     is ActionOutcome.Failed -> {
                         actionSummary = outcome.reason
                         finalReply = outcome.reason
                         sessionState.setError(outcome.reason)
+                        taskRecoveryRepo?.markPaused(cpTaskId, outcome.reason)
+                        taskRecoveryRepo?.recordTimelineEvent(
+                            ActionExecutionRecord(
+                                taskId = cpTaskId,
+                                stepLabel = "ইউটিউব চালানো",
+                                error = outcome.reason
+                            ).toTimelineEntity("FAILED")
+                        )
                     }
                     else -> Unit
                 }
+                activeCheckpointTaskId = null
             }
 
             AyraIntentType.OPEN_BROWSER, AyraIntentType.OPEN_URL -> {
@@ -1915,9 +2228,89 @@ class AssistantCoordinator(
                 handleSystemHealthCheck(attemptRecovery = true)
                 return
             }
+
+            AyraIntentType.RESUME_PREVIOUS_TASK -> {
+                val latest = _restorableCheckpoint.value ?: taskRecoveryRepo?.getLatestRecoverableSync()
+                if (latest == null) {
+                    actionSummary = "অসমাপ্ত কাজ নেই"
+                    finalReply = "এই মুহূর্তে পুনরায় চালানোর মতো কোনো অসমাপ্ত বা বিরতিতে থাকা কাজ পাওয়া যায়নি।"
+                } else {
+                    executeRecoveredCheckpoint(latest)
+                    return
+                }
+            }
+
+            AyraIntentType.SWITCH_AI_MODEL -> {
+                val targetProvider = parseRequestedProviderType(
+                    plan.targetAppOrContact.ifBlank { plan.screenTargetText }
+                )
+                val requestedModel = plan.urlOrQuery.ifBlank { plan.messageBody }.trim()
+                if (requestedModel.isBlank()) {
+                    actionSummary = "মডেল তালিকা"
+                    finalReply = aiEngine.formatModelsListForVoice(targetProvider, settings.value)
+                    showSuccess = true
+                } else {
+                    val activeProvider = targetProvider
+                        ?: aiDiagnostics.value.lastUsedProvider
+                        ?: settings.value.primaryAiProvider
+                    val previousModel = settings.value.effectiveModelIdFor(activeProvider)
+                    val probeResult = aiEngine.probeSpecificModel(activeProvider, requestedModel, settings.value)
+                    probeResult.fold(
+                        onSuccess = { verifiedModel ->
+                            persistSelectedModelForProvider(activeProvider, verifiedModel)
+                            actionSummary = "মডেল পরিবর্তন: $verifiedModel"
+                            finalReply = "${activeProvider.label}-এর মডেল সফলভাবে \"$verifiedModel\"-এ পরিবর্তন ও যাচাই করা হয়েছে।"
+                            showSuccess = true
+                        },
+                        onFailure = { err ->
+                            actionSummary = "মডেল পরিবর্তন ব্যর্থ"
+                            finalReply = "${activeProvider.label}-এ \"$requestedModel\" মডেলটি চালু করা যায়নি (${err.localizedMessage ?: "ত্রুটি"})। আগের মডেল \"$previousModel\" অপরিবর্তিত রাখা হয়েছে।"
+                            sessionState.setError(finalReply)
+                        }
+                    )
+                }
+            }
         }
 
         saveAndSpeakAssistantReply(finalReply, "bn", actionSummary = actionSummary, showSuccessPulse = showSuccess)
+    }
+
+    private fun parseRequestedProviderType(raw: String): AiProviderType? {
+        val lower = raw.lowercase().trim()
+        if (lower.isBlank()) return null
+        return when {
+            "gemini" in lower || "জেমিনি" in lower -> AiProviderType.GEMINI
+            "groq" in lower || "গ্রক" in lower -> AiProviderType.GROQ
+            "openrouter" in lower || "ওপেনরাউটার" in lower -> AiProviderType.OPENROUTER
+            "aiml" in lower -> AiProviderType.AIMLAPI
+            "openai" in lower || "gpt" in lower -> AiProviderType.OPENAI
+            "z.ai" in lower || "zai" in lower || "glm" in lower -> AiProviderType.ZAI
+            "optional" in lower -> AiProviderType.OPTIONAL
+            else -> null
+        }
+    }
+
+    private suspend fun persistSelectedModelForProvider(provider: AiProviderType, modelId: String) {
+        when (provider) {
+            AiProviderType.GEMINI -> {
+                val info = aiDiagnostics.value.detectedGeminiModels.firstOrNull { it.id == modelId }
+                settingsRepo.setSelectedGeminiModel(modelId, info?.displayName ?: modelId)
+                aiEngine.selectGeminiModelDiagnostics(modelId, info?.displayName ?: modelId)
+            }
+            AiProviderType.GROQ -> {
+                settingsRepo.setGroqModelId(modelId)
+                aiEngine.selectGroqModelDiagnostics(modelId)
+            }
+            AiProviderType.OPTIONAL -> {
+                settingsRepo.setOptionalModelId(modelId)
+                aiEngine.selectOptionalModelDiagnostics(modelId, settings.value.effectiveOptionalProviderLabel())
+            }
+            else -> {
+                settingsRepo.setDedicatedProviderModelId(provider, modelId)
+                aiEngine.selectDedicatedProviderModelDiagnostics(provider, modelId)
+            }
+        }
+        firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
     }
 
     private fun startTikTokAutoScrollLoop() {
@@ -1985,6 +2378,13 @@ class AssistantCoordinator(
         activeAutomationJob?.cancel()
         activeAutomationJob = null
         sessionState.updateOperationalFlags(isTaskRunning = false)
+        val cpId = activeCheckpointTaskId
+        if (!cpId.isNullOrBlank()) {
+            activeCheckpointTaskId = null
+            scope.launch {
+                taskRecoveryRepo?.markCancelled(cpId)
+            }
+        }
         return wasRunning
     }
 
@@ -3292,6 +3692,13 @@ class AssistantCoordinator(
         scope.launch {
             settingsRepo.setLowEndModeOption(option)
             _toastBanner.value = "ডিভাইস মোড: ${option.label}"
+        }
+    }
+
+    fun updateInterruptPolicy(policy: InterruptPolicy) {
+        scope.launch {
+            settingsRepo.setInterruptPolicy(policy)
+            _toastBanner.value = "ইন্টারাপশন মোড: ${policy.label}"
         }
     }
 

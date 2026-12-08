@@ -162,13 +162,13 @@ class MultiAiAndVoiceUpgradeTest {
         manager.recordFailure(AiProviderType.ZAI, ProviderFailureCategory.AUTH_OR_KEY, "HTTP 401", null, now)
         manager.recordSuccess(AiProviderType.OPENROUTER, "google/gemini-2.5-flash", 650L, "বাকি: $4.50")
 
-        val rankedDuringCooldown = manager.rankProviders(settings, ready, AiRoutingMode.AUTOMATIC, now + 5_000L)
+        val rankedDuringCooldown = manager.rankProviders(settings, ready, AiRoutingMode.AUTOMATIC, nowMs = now + 5_000L)
         // Healthy providers come first; Gemini in cooldown and Z.AI auth-blocked are demoted
         assertTrue(rankedDuringCooldown.indexOf(AiProviderType.OPENROUTER) < rankedDuringCooldown.indexOf(AiProviderType.GEMINI))
         assertEquals(AiProviderType.ZAI, rankedDuringCooldown.last())
 
         // After 50s cooldown expires, Gemini automatically recovers back out of cooldown
-        val rankedAfterRecovery = manager.rankProviders(settings, ready, AiRoutingMode.AUTOMATIC, now + 50_000L)
+        val rankedAfterRecovery = manager.rankProviders(settings, ready, AiRoutingMode.AUTOMATIC, nowMs = now + 50_000L)
         assertFalse(manager.getMetrics(AiProviderType.GEMINI).isInCooldown(now + 50_000L))
         assertTrue(rankedAfterRecovery.indexOf(AiProviderType.GEMINI) < rankedAfterRecovery.indexOf(AiProviderType.ZAI))
 

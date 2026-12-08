@@ -43,7 +43,10 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.Button
@@ -82,6 +85,7 @@ import com.example.action.ContactMatch
 import com.example.action.PendingSensitiveAction
 import com.example.ai.AiProviderDiagnostics
 import com.example.data.local.ChatMessageEntity
+import com.example.data.local.TaskCheckpointEntity
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.SettingsRepository
 import com.example.session.AssistantPhase
@@ -121,11 +125,16 @@ fun VoiceHomeScreen(
     browserSearchUrl: String?,
     aiDiagnostics: AiProviderDiagnostics = AiProviderDiagnostics(),
     ambientWakeState: AmbientWakeState = AmbientWakeState(),
+    restorableCheckpoint: TaskCheckpointEntity? = null,
     onStartVoice: () -> Unit,
     onStopVoice: () -> Unit,
     onInterruptSpeaking: () -> Unit,
     onEndSession: () -> Unit,
     onStopActiveTask: () -> Unit = {},
+    onPauseSession: () -> Unit = {},
+    onResumeFromPause: () -> Unit = {},
+    onResumeCheckpoint: () -> Unit = {},
+    onDismissCheckpoint: () -> Unit = {},
     onWakeUp: () -> Unit = {},
     onRefreshPermissions: () -> Unit,
     onConfirmAction: () -> Unit,
@@ -153,9 +162,12 @@ fun VoiceHomeScreen(
 
     val (statusLabel, statusColor) = when (phase) {
         AssistantPhase.LISTENING -> "কথা বলুন" to AyraCyanHighlight
+        AssistantPhase.TRANSCRIBING -> "শব্দ বুঝতেছি..." to AyraCyanHighlight
         AssistantPhase.THINKING -> "চিন্তা করছি..." to AyraMetallicPurple
         AssistantPhase.SPEAKING -> "বলছি..." to Color(0xFFD946EF)
         AssistantPhase.EXECUTING -> "কাজ চলছে..." to AyraCyanHighlight
+        AssistantPhase.WAITING -> "অপেক্ষা করছি..." to AyraWarning
+        AssistantPhase.PAUSED -> "বিরতিতে আছে" to AyraWarning
         AssistantPhase.SUCCESS -> "সম্পন্ন হয়েছে" to AyraSuccess
         AssistantPhase.ERROR -> "সমস্যা হয়েছে" to AyraError
         AssistantPhase.SILENT -> "নীরব মোড" to Color(0xFF94A3B8)
@@ -334,7 +346,7 @@ fun VoiceHomeScreen(
                 Spacer(modifier = Modifier.height(if (isCompactHeight) 6.dp else 10.dp))
 
                 // Personalized Bengali Greeting (concise in active Listening/Speaking so Avatar takes center stage)
-                if (phase == AssistantPhase.IDLE || phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN) {
+                if (phase == AssistantPhase.IDLE || phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN || phase == AssistantPhase.PAUSED) {
                     Text(
                         text = greetingText,
                         style = MaterialTheme.typography.titleMedium,
@@ -347,6 +359,78 @@ fun VoiceHomeScreen(
                             .padding(horizontal = 8.dp)
                             .testTag("voice_home_greeting")
                     )
+                }
+
+                if (restorableCheckpoint != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    AyraGlassCard(
+                        cornerRadius = 16.dp,
+                        borderColor = AyraWarning.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("crash_recovery_banner")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Restore,
+                                    contentDescription = null,
+                                    tint = AyraWarning,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "অসমাপ্ত কাজ পাওয়া গেছে",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = AyraWarning,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${restorableCheckpoint.title} • ${restorableCheckpoint.currentStepLabel.ifBlank { "${restorableCheckpoint.completedStepCount}/${restorableCheckpoint.totalSteps} ধাপ" }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = onResumeCheckpoint,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("resume_checkpoint_button")
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("চালিয়ে যান")
+                                }
+                                OutlinedButton(
+                                    onClick = onDismissCheckpoint,
+                                    border = BorderStroke(1.dp, AyraGlassBorder),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("dismiss_checkpoint_button")
+                                ) {
+                                    Text("বাতিল", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (!hasMicPermission) {
@@ -391,6 +475,7 @@ fun VoiceHomeScreen(
                             when (phase) {
                                 AssistantPhase.LISTENING -> onStopVoice()
                                 AssistantPhase.SPEAKING -> onStartVoice()
+                                AssistantPhase.PAUSED -> onResumeFromPause()
                                 AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {
                                     onWakeUp()
                                     onStartVoice()
@@ -416,9 +501,12 @@ fun VoiceHomeScreen(
                     liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
                         AssistantSessionStateHolder.HEADER_FINAL_COMMAND
                     phase == AssistantPhase.LISTENING -> "কথা বলুন"
+                    phase == AssistantPhase.TRANSCRIBING -> "অডিও ট্রান্সক্রাইব হচ্ছে..."
                     phase == AssistantPhase.SPEAKING -> "AYRA বলছে..."
                     phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
                     phase == AssistantPhase.EXECUTING -> "কাজ চলছে..."
+                    phase == AssistantPhase.WAITING -> "আপনার উত্তরের অপেক্ষায়..."
+                    phase == AssistantPhase.PAUSED -> "সেশন বিরতিতে"
                     else -> null
                 }
 
@@ -427,6 +515,8 @@ fun VoiceHomeScreen(
                         "\"$livePartial\""
                     phase == AssistantPhase.LISTENING ->
                         "এখন বলুন (বাংলা, সিলেটি, বাংলিশ বা ইংরেজি)"
+                    phase == AssistantPhase.TRANSCRIBING ->
+                        sessionSnapshot.statusText.ifBlank { "তোমার ভয়েস বার্তা লেখা হচ্ছে..." }
                     liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
                         "\"$liveFinal\""
                     phase == AssistantPhase.SPEAKING ->
@@ -435,6 +525,10 @@ fun VoiceHomeScreen(
                         sessionSnapshot.statusText.ifBlank { "তোমার জন্য উত্তর তৈরি করছি..." }
                     phase == AssistantPhase.EXECUTING ->
                         sessionSnapshot.statusText.ifBlank { "ফোনের কাজ সম্পন্ন করছি..." }
+                    phase == AssistantPhase.WAITING ->
+                        sessionSnapshot.statusText.ifBlank { "পরবর্তী নির্দেশের জন্য অপেক্ষা করছি।" }
+                    phase == AssistantPhase.PAUSED ->
+                        "সেশন পজ করা আছে — চালিয়ে যেতে 'পুনরায় চালু' ট্যাপ করুন অথবা কথা বলুন।"
                     phase == AssistantPhase.SUCCESS ->
                         sessionSnapshot.statusText.ifBlank { "কাজটি সম্পন্ন হয়েছে।" }
                     phase == AssistantPhase.SILENT ->
@@ -552,13 +646,42 @@ fun VoiceHomeScreen(
                     modifier = Modifier.testTag("voice_home_waveform")
                 )
 
-                // Stop Task / Wake Up Action Row (only visible when needed)
-                if (sessionSnapshot.isTaskRunning || phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN) {
+                // Stop Task / Pause-Resume / Wake Up Action Row (only visible when needed)
+                val showPauseResume = phase == AssistantPhase.PAUSED ||
+                    (sessionSnapshot.isSessionActive &&
+                        phase != AssistantPhase.SHUTDOWN &&
+                        phase != AssistantPhase.SLEEPING)
+                if (sessionSnapshot.isTaskRunning || showPauseResume || phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        if (showPauseResume) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (phase == AssistantPhase.PAUSED) onResumeFromPause() else onPauseSession()
+                                },
+                                border = BorderStroke(1.dp, if (phase == AssistantPhase.PAUSED) AyraCyanHighlight else AyraWarning),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("voice_pause_resume_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (phase == AssistantPhase.PAUSED) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                    contentDescription = null,
+                                    tint = if (phase == AssistantPhase.PAUSED) AyraCyanHighlight else AyraWarning,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (phase == AssistantPhase.PAUSED) "পুনরায় চালু" else "বিরতি",
+                                    color = if (phase == AssistantPhase.PAUSED) AyraCyanHighlight else AyraWarning
+                                )
+                            }
+                        }
                         if (sessionSnapshot.isTaskRunning) {
                             OutlinedButton(
                                 onClick = onStopActiveTask,
@@ -690,6 +813,10 @@ fun VoiceHomeScreen(
                                     if (isListening) {
                                         onStopVoice()
                                     } else {
+                                        if (phase == AssistantPhase.PAUSED) {
+                                            onResumeFromPause()
+                                            return@clickable
+                                        }
                                         if (phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN) {
                                             onWakeUp()
                                         }
@@ -714,6 +841,9 @@ fun VoiceHomeScreen(
                 Text(
                     text = when (phase) {
                         AssistantPhase.LISTENING -> "থামাতে ট্যাপ করুন"
+                        AssistantPhase.TRANSCRIBING -> "অডিও রূপান্তর হচ্ছে..."
+                        AssistantPhase.WAITING -> "অপেক্ষায় আছি — কথা বলুন"
+                        AssistantPhase.PAUSED -> "পুনরায় চালু করতে ট্যাপ করুন"
                         AssistantPhase.SPEAKING -> "ট্যাপ করে নতুন কথা বলুন"
                         AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> "আবার শুরু করতে ট্যাপ করুন"
                         else -> "কথা বলতে ট্যাপ করুন"

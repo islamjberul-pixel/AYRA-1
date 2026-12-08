@@ -6,10 +6,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Log
+import com.example.data.local.ActionTimelineEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.MemoryEntity
 import com.example.data.local.NoteEntity
 import com.example.data.local.ReminderEntity
+import com.example.data.local.TaskCheckpointEntity
 import com.example.data.repository.AyraSettings
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -554,7 +556,7 @@ class FirebaseManager(private val context: Context) {
         }
         stopRealtimeObservers()
         observedUserRoot = userRoot
-        val watchedPaths = listOf("memories", "notes", "reminders", "chat_history")
+        val watchedPaths = listOf("memories", "notes", "reminders", "chat_history", "task_checkpoints", "action_timeline")
         for (path in watchedPaths) {
             val childRef = userRoot.child(path)
             val listener = object : ChildEventListener {
@@ -613,7 +615,11 @@ class FirebaseManager(private val context: Context) {
             "text" to safeText,
             "languageTag" to message.languageTag,
             "actionSummary" to message.actionSummary,
-            "timestamp" to message.timestamp
+            "timestamp" to message.timestamp,
+            "voiceDurationMs" to message.voiceDurationMs,
+            "transcriptSource" to message.transcriptSource,
+            "timelineTaskId" to message.timelineTaskId,
+            "actionStatusLabel" to message.actionStatusLabel
         )
         val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
         if (!isOnlineConnected) {
@@ -803,6 +809,10 @@ class FirebaseManager(private val context: Context) {
                 val languageTag = child.child("languageTag").getValue(String::class.java) ?: "bn"
                 val actionSummary = child.child("actionSummary").getValue(String::class.java)
                 val timestamp = child.child("timestamp").readLong() ?: System.currentTimeMillis()
+                val voiceDurationMs = child.child("voiceDurationMs").readLong() ?: 0L
+                val transcriptSource = child.child("transcriptSource").getValue(String::class.java) ?: "text"
+                val timelineTaskId = child.child("timelineTaskId").getValue(String::class.java) ?: ""
+                val actionStatusLabel = child.child("actionStatusLabel").getValue(String::class.java) ?: ""
                 ChatMessageEntity(
                     id = id,
                     role = role,
@@ -811,6 +821,152 @@ class FirebaseManager(private val context: Context) {
                     actionSummary = actionSummary,
                     isError = false,
                     timestamp = timestamp,
+                    syncedToCloud = true,
+                    voiceDurationMs = voiceDurationMs,
+                    transcriptSource = transcriptSource,
+                    timelineTaskId = timelineTaskId,
+                    actionStatusLabel = actionStatusLabel
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun syncTaskCheckpoint(checkpoint: TaskCheckpointEntity): Boolean = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = false) ?: return@withContext false
+        if (!_status.value.cloudSyncEnabled) return@withContext false
+        val map = mapOf(
+            "taskId" to checkpoint.taskId,
+            "title" to checkpoint.title.take(300),
+            "intentName" to checkpoint.intentName,
+            "targetPackage" to checkpoint.targetPackage,
+            "queryOrArgsJson" to checkpoint.queryOrArgsJson.take(1500),
+            "completedStepsJson" to checkpoint.completedStepsJson.take(3000),
+            "executedActionIdsJson" to checkpoint.executedActionIdsJson.take(3000),
+            "completedStepCount" to checkpoint.completedStepCount,
+            "totalSteps" to checkpoint.totalSteps,
+            "currentStepLabel" to checkpoint.currentStepLabel.take(300),
+            "lastUserCommand" to checkpoint.lastUserCommand.take(800),
+            "status" to checkpoint.status,
+            "requiresSensitiveConfirm" to checkpoint.requiresSensitiveConfirm,
+            "updatedAtMs" to checkpoint.updatedAtMs
+        )
+        val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
+        if (!isOnlineConnected) {
+            runCatching { root.child("task_checkpoints").child(checkpoint.taskId).setValue(map) }
+            return@withContext false
+        }
+        return@withContext runCatching {
+            withTimeoutOrNull(8_000L) {
+                root.child("task_checkpoints").child(checkpoint.taskId).setValue(map).await()
+                _status.update { it.copy(lastSuccessfulSyncAt = System.currentTimeMillis()) }
+                true
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    suspend fun deleteCloudTaskCheckpoint(taskId: String): Boolean = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext false
+        return@withContext runCatching {
+            withTimeoutOrNull(8_000L) {
+                root.child("task_checkpoints").child(taskId).removeValue().await()
+                true
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    suspend fun fetchRemoteTaskCheckpoints(): List<TaskCheckpointEntity> = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyList()
+        return@withContext runCatching {
+            val snap = withTimeoutOrNull(8_000L) {
+                root.child("task_checkpoints").get().await()
+            } ?: return@withContext emptyList()
+            snap.children.mapNotNull { child ->
+                val taskId = child.child("taskId").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
+                val title = child.child("title").getValue(String::class.java) ?: return@mapNotNull null
+                val intentName = child.child("intentName").getValue(String::class.java) ?: "CHAT"
+                val rawStatus = child.child("status").getValue(String::class.java) ?: "INTERRUPTED"
+                TaskCheckpointEntity(
+                    taskId = taskId,
+                    title = title,
+                    intentName = intentName,
+                    targetPackage = child.child("targetPackage").getValue(String::class.java).orEmpty(),
+                    queryOrArgsJson = child.child("queryOrArgsJson").getValue(String::class.java).orEmpty(),
+                    completedStepsJson = child.child("completedStepsJson").getValue(String::class.java) ?: "[]",
+                    executedActionIdsJson = child.child("executedActionIdsJson").getValue(String::class.java) ?: "[]",
+                    completedStepCount = child.child("completedStepCount").readLong()?.toInt() ?: 0,
+                    totalSteps = child.child("totalSteps").readLong()?.toInt() ?: 1,
+                    currentStepLabel = child.child("currentStepLabel").getValue(String::class.java).orEmpty(),
+                    lastUserCommand = child.child("lastUserCommand").getValue(String::class.java).orEmpty(),
+                    // Never restore remote task as auto-RUNNING on startup; normalize RUNNING -> INTERRUPTED safely
+                    status = if (rawStatus == "RUNNING") "INTERRUPTED" else rawStatus,
+                    requiresSensitiveConfirm = child.child("requiresSensitiveConfirm").getValue(Boolean::class.java) ?: false,
+                    updatedAtMs = child.child("updatedAtMs").readLong() ?: System.currentTimeMillis(),
+                    syncedToCloud = true
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun syncActionTimeline(event: ActionTimelineEntity): Boolean = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = false) ?: return@withContext false
+        if (!_status.value.cloudSyncEnabled) return@withContext false
+        val map = mapOf(
+            "id" to event.id,
+            "taskId" to event.taskId,
+            "turnId" to event.turnId,
+            "actionId" to event.actionId,
+            "stepLabel" to event.stepLabel.take(300),
+            "previousState" to event.previousState.take(300),
+            "currentState" to event.currentState.take(300),
+            "expectedResult" to event.expectedResult.take(300),
+            "actualResult" to event.actualResult.take(500),
+            "errorMessage" to event.errorMessage.take(500),
+            "retryCount" to event.retryCount,
+            "status" to event.status,
+            "createdAtMs" to event.createdAtMs
+        )
+        val isOnlineConnected = _status.value.rtdbState is RtdbConnectionState.Connected && isOnlineNow()
+        if (!isOnlineConnected) {
+            runCatching { root.child("action_timeline").child(event.id).setValue(map) }
+            return@withContext false
+        }
+        return@withContext runCatching {
+            withTimeoutOrNull(8_000L) {
+                root.child("action_timeline").child(event.id).setValue(map).await()
+                _status.update { it.copy(lastSuccessfulSyncAt = System.currentTimeMillis()) }
+                true
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    suspend fun fetchRemoteActionTimeline(limit: Int = 60): List<ActionTimelineEntity> = withContext(Dispatchers.IO) {
+        val root = getUserRootRef(requireOnlineConnected = true) ?: return@withContext emptyList()
+        return@withContext runCatching {
+            val snap = withTimeoutOrNull(8_000L) {
+                root.child("action_timeline")
+                    .orderByChild("createdAtMs")
+                    .limitToLast(limit)
+                    .get()
+                    .await()
+            } ?: return@withContext emptyList()
+            snap.children.mapNotNull { child ->
+                val id = child.child("id").getValue(String::class.java) ?: child.key ?: return@mapNotNull null
+                val taskId = child.child("taskId").getValue(String::class.java) ?: return@mapNotNull null
+                val actionId = child.child("actionId").getValue(String::class.java) ?: id
+                ActionTimelineEntity(
+                    id = id,
+                    taskId = taskId,
+                    turnId = child.child("turnId").getValue(String::class.java).orEmpty(),
+                    actionId = actionId,
+                    stepLabel = child.child("stepLabel").getValue(String::class.java).orEmpty(),
+                    previousState = child.child("previousState").getValue(String::class.java).orEmpty(),
+                    currentState = child.child("currentState").getValue(String::class.java).orEmpty(),
+                    expectedResult = child.child("expectedResult").getValue(String::class.java).orEmpty(),
+                    actualResult = child.child("actualResult").getValue(String::class.java).orEmpty(),
+                    errorMessage = child.child("errorMessage").getValue(String::class.java).orEmpty(),
+                    retryCount = child.child("retryCount").readLong()?.toInt() ?: 0,
+                    status = child.child("status").getValue(String::class.java) ?: "SUCCESS",
+                    createdAtMs = child.child("createdAtMs").readLong() ?: System.currentTimeMillis(),
                     syncedToCloud = true
                 )
             }

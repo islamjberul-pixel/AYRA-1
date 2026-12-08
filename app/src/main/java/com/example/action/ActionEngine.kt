@@ -21,8 +21,45 @@ import com.example.accessibility.ScreenActionResult
 import com.example.accessibility.ScreenEngine
 import com.example.ai.AyraIntentType
 import com.example.ai.AyraTurnPlan
+import com.example.data.local.ActionTimelineEntity
 import kotlinx.coroutines.delay
 import java.net.URLEncoder
+import java.util.UUID
+
+data class ActionExecutionRecord(
+    val actionId: String = UUID.randomUUID().toString(),
+    val taskId: String,
+    val stepLabel: String,
+    val previousState: String = "",
+    val currentState: String = "",
+    val expectedResult: String = "",
+    val actualResult: String = "",
+    val error: String = "",
+    val retryCount: Int = 0,
+    val verifiedOnScreen: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis()
+) {
+    fun toTimelineEntity(status: String, turnId: String = ""): ActionTimelineEntity = ActionTimelineEntity(
+        id = actionId,
+        taskId = taskId,
+        turnId = turnId,
+        actionId = actionId,
+        stepLabel = stepLabel,
+        previousState = previousState,
+        currentState = currentState,
+        expectedResult = expectedResult,
+        actualResult = if (verifiedOnScreen && actualResult.isNotBlank()) {
+            "$actualResult (স্ক্রিনে যাচাইকৃত)"
+        } else {
+            actualResult
+        },
+        errorMessage = error,
+        retryCount = retryCount,
+        status = status,
+        createdAtMs = timestampMs,
+        syncedToCloud = false
+    )
+}
 
 data class ContactMatch(
     val displayName: String,
@@ -115,6 +152,19 @@ sealed interface PendingSensitiveAction {
         override val title = "লোকেশন শেয়ার নিশ্চিত করুন"
         override val summary = "$recipientName ($phoneNumber)-কে ${if (viaWhatsApp) "হোয়াটসঅ্যাপে" else "SMS-এ"} পাঠানো হবে:\n\"$messageBody\""
     }
+
+    data class YouTubeUploadDraft(
+        val videoTitle: String,
+        val description: String = ""
+    ) : PendingSensitiveAction {
+        override val title: String = "ইউটিউব ভিডিও আপলোড নিশ্চিত করুন"
+        override val summary: String = buildString {
+            append("ইউটিউব/স্টুডিও আপলোড স্ক্রিন প্রস্তুত করা হবে")
+            if (videoTitle.isNotBlank()) append("\nশিরোনাম: $videoTitle")
+            if (description.isNotBlank()) append("\nবিবরণ: $description")
+            append("\n(চূড়ান্ত Publish বাটন আপনি নিজে নিশ্চিত করবেন)")
+        }
+    }
 }
 
 sealed interface ActionOutcome {
@@ -161,6 +211,27 @@ class ActionEngine(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var cachedLauncherApps: List<Pair<String, String>>? = null
+
+    fun warmUpLauncherIndex(): List<Pair<String, String>> {
+        val cached = cachedLauncherApps
+        if (cached != null) return cached
+        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val activities = runCatching {
+            context.packageManager.queryIntentActivities(launcherIntent, 0)
+        }.getOrDefault(emptyList())
+        val pairs = activities.map { resolveInfo ->
+            val label = resolveInfo.loadLabel(context.packageManager).toString()
+            val pkg = resolveInfo.activityInfo.packageName
+            label to pkg
+        }
+        cachedLauncherApps = pairs
+        return pairs
+    }
+
     fun resolveLaunchableAppCandidate(queryName: String): AppLaunchResolution {
         val cleanedQuery = cleanAppQueryForMatching(queryName)
         if (cleanedQuery.isBlank()) {
@@ -182,15 +253,7 @@ class ActionEngine(private val context: Context) {
             return AppLaunchResolution.NotFound(cleanedQuery, canonicalKnownAppMissing = true)
         }
 
-        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
-        val activities = context.packageManager.queryIntentActivities(launcherIntent, 0)
-        val installedPairs = activities.map { resolveInfo ->
-            val label = resolveInfo.loadLabel(context.packageManager).toString()
-            val pkg = resolveInfo.activityInfo.packageName
-            label to pkg
-        }
+        val installedPairs = warmUpLauncherIndex()
         return selectBestLaunchableCandidate(cleanedQuery, installedPairs)
     }
 
@@ -221,9 +284,13 @@ class ActionEngine(private val context: Context) {
                     context.startActivity(launchIntent)
                     val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
                     if (accessReady) {
-                        delay(650L)
+                        val becameForeground = ScreenEngine.waitForPackageForeground(
+                            expectedPackages = setOf(resolution.packageName),
+                            timeoutMs = 1800L
+                        )
                         val fg = ScreenEngine.currentForegroundPackage().orEmpty()
-                        if (fg.isNotBlank() &&
+                        if (!becameForeground &&
+                            fg.isNotBlank() &&
                             fg != resolution.packageName &&
                             fg != context.packageName &&
                             !fg.startsWith("com.android.systemui") &&
@@ -291,7 +358,7 @@ class ActionEngine(private val context: Context) {
         }
     }
 
-    suspend fun openYouTube(searchQuery: String = ""): ActionOutcome {
+    suspend fun openYouTube(searchQuery: String = "", ordinalIndex: Int? = null): ActionOutcome {
         val trimmed = searchQuery.trim()
         val ytInstalled = isPackageInstalled("com.google.android.youtube")
         val accessReady = ScreenEngine.isUserAssistanceEnabled.value && ScreenEngine.isServiceEnabledInSystem.value
@@ -299,7 +366,6 @@ class ActionEngine(private val context: Context) {
         if (trimmed.isNotBlank()) {
             val encoded = URLEncoder.encode(trimmed, "UTF-8")
 
-            // 1. Try direct YouTube app search Intent first if installed
             if (ytInstalled) {
                 val appSearchIntent = Intent(Intent.ACTION_SEARCH).apply {
                     setPackage("com.google.android.youtube")
@@ -314,13 +380,20 @@ class ActionEngine(private val context: Context) {
                     }.getOrDefault(false)
                     if (launched) {
                         if (accessReady) {
-                            delay(800L)
+                            ScreenEngine.waitForPackageForeground(setOf("com.google.android.youtube"), 2000L)
                             val fg = ScreenEngine.currentForegroundPackage()
                             if (fg == "com.google.android.youtube") {
                                 val screenSnap = (ScreenEngine.readCurrentScreen() as? com.example.accessibility.ScreenReadResult.Success)?.snapshot
                                 val queryVisible = screenSnap?.visibleTexts?.any { it.contains(trimmed, ignoreCase = true) } == true
                                 if (!queryVisible) {
                                     ScreenEngine.searchInYouTube(trimmed)
+                                    ScreenEngine.waitForCondition(1400L) {
+                                        val s = (ScreenEngine.readCurrentScreen() as? com.example.accessibility.ScreenReadResult.Success)?.snapshot
+                                        s?.orderedElements?.isNotEmpty() == true
+                                    }
+                                }
+                                if (ordinalIndex != null) {
+                                    return clickYouTubeNthVideoAndVerify(ordinalIndex, trimmed)
                                 }
                                 return ActionOutcome.Executed("ইউটিউব খুলে \"$trimmed\" সার্চ করা হয়েছে।")
                             }
@@ -331,7 +404,6 @@ class ActionEngine(private val context: Context) {
                 }
             }
 
-            // 2. Fallback to YouTube results URI (inside YouTube app if installed, else browser)
             val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
                 if (ytInstalled) setPackage("com.google.android.youtube")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -339,7 +411,7 @@ class ActionEngine(private val context: Context) {
             return try {
                 context.startActivity(viewIntent)
                 if (ytInstalled && accessReady) {
-                    delay(800L)
+                    ScreenEngine.waitForPackageForeground(setOf("com.google.android.youtube"), 2000L)
                     val fg = ScreenEngine.currentForegroundPackage()
                     if (fg == "com.google.android.youtube") {
                         val screenSnap = (ScreenEngine.readCurrentScreen() as? com.example.accessibility.ScreenReadResult.Success)?.snapshot
@@ -347,11 +419,13 @@ class ActionEngine(private val context: Context) {
                         if (!queryVisible) {
                             ScreenEngine.searchInYouTube(trimmed)
                         }
+                        if (ordinalIndex != null) {
+                            return clickYouTubeNthVideoAndVerify(ordinalIndex, trimmed)
+                        }
                     }
                 }
                 ActionOutcome.Executed("ইউটিউবে \"$trimmed\" সার্চ করা হয়েছে।")
             } catch (e: Exception) {
-                // 3. Fallback to any browser
                 runCatching {
                     context.startActivity(
                         Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded"))
@@ -364,6 +438,13 @@ class ActionEngine(private val context: Context) {
             }
         }
 
+        if (ordinalIndex != null && accessReady) {
+            val fgNow = ScreenEngine.currentForegroundPackage()
+            if (fgNow == "com.google.android.youtube") {
+                return clickYouTubeNthVideoAndVerify(ordinalIndex, "")
+            }
+        }
+
         val intent = context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         } ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com")).apply {
@@ -372,16 +453,64 @@ class ActionEngine(private val context: Context) {
         return try {
             context.startActivity(intent)
             if (ytInstalled && accessReady) {
-                delay(650L)
+                val ok = ScreenEngine.waitForPackageForeground(setOf("com.google.android.youtube"), 1800L)
                 val fg = ScreenEngine.currentForegroundPackage().orEmpty()
-                if (fg.isNotBlank() && fg != "com.google.android.youtube" && fg != context.packageName) {
+                if (!ok && fg.isNotBlank() && fg != "com.google.android.youtube" && fg != context.packageName) {
                     return ActionOutcome.Failed("ইউটিউব খোলার চেষ্টা করা হয়েছে, কিন্তু সামনে অন্য অ্যাপ ($fg) দেখা যাচ্ছে।")
+                }
+                if (ordinalIndex != null) {
+                    return clickYouTubeNthVideoAndVerify(ordinalIndex, "")
                 }
             }
             ActionOutcome.Executed("ইউটিউব খোলা হয়েছে।")
         } catch (e: Exception) {
             ActionOutcome.Failed("ইউটিউব খোলা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}")
         }
+    }
+
+    private suspend fun clickYouTubeNthVideoAndVerify(ordinalIndex: Int, queryLabel: String): ActionOutcome {
+        if (!ScreenEngine.isUserAssistanceEnabled.value || !ScreenEngine.isServiceEnabledInSystem.value) {
+            return ActionOutcome.Failed("ইউটিউবের ${ordinalIndex} নম্বর ভিডিও খুলতে অ্যাক্সেসিবিলিটি অনুমতি চালু থাকতে হবে।")
+        }
+        ScreenEngine.waitForCondition(1500L) {
+            ScreenEngine.currentForegroundPackage() == "com.google.android.youtube"
+        }
+        var res = ScreenEngine.clickResultByOrdinal(ordinalIndex)
+        if (res is ScreenActionResult.Failed && ordinalIndex > 3) {
+            // Adaptive scroll down once and retry Nth card selection
+            ScreenEngine.scrollScreen(forward = true)
+            delay(500L)
+            res = ScreenEngine.clickResultByOrdinal(ordinalIndex)
+        }
+        return when (res) {
+            is ScreenActionResult.Success -> {
+                val playerOpened = ScreenEngine.waitForCondition(1800L) {
+                    ScreenEngine.inspectYouTubePlayerActive()
+                }
+                val prefix = if (queryLabel.isNotBlank()) "ইউটিউবে \"$queryLabel\" থেকে " else "ইউটিউবে "
+                if (playerOpened) {
+                    ActionOutcome.Executed("${prefix}${res.message} প্লেয়ার সক্রিয় আছে।")
+                } else {
+                    ActionOutcome.Executed("${prefix}${res.message}")
+                }
+            }
+            is ScreenActionResult.Failed -> ActionOutcome.Failed(res.reason)
+        }
+    }
+
+    fun prepareYouTubeUploadDraft(title: String, description: String = ""): ActionOutcome {
+        if (!isPackageInstalled("com.google.android.youtube") &&
+            !isPackageInstalled("com.google.android.apps.youtube.creator")
+        ) {
+            return ActionOutcome.Failed("এই ফোনে ইউটিউব বা ইউটিউব স্টুডিও অ্যাপ ইনস্টল করা নেই।")
+        }
+        return ActionOutcome.NeedsConfirmation(
+            pending = PendingSensitiveAction.YouTubeUploadDraft(
+                videoTitle = title.trim(),
+                description = description.trim()
+            ),
+            message = "ইউটিউব ভিডিও আপলোড সহকারী প্রস্তুত। ভিডিও বাছাই ও চূড়ান্ত Publish আপনি নিজে নিশ্চিত করবেন। এগোতে নিশ্চিত করুন।"
+        )
     }
 
     fun openBrowser(urlOrQuery: String = ""): ActionOutcome {
@@ -1008,6 +1137,26 @@ class ActionEngine(private val context: Context) {
                     launchSmsComposer(pending.recipientName, pending.phoneNumber, pending.messageBody)
                 }
             }
+
+            is PendingSensitiveAction.YouTubeUploadDraft -> {
+                val studioPkg = "com.google.android.apps.youtube.creator"
+                val ytPkg = "com.google.android.youtube"
+                val targetPkg = if (isPackageInstalled(studioPkg)) studioPkg else ytPkg
+                val launch = context.packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (launch != null) {
+                    runCatching {
+                        context.startActivity(launch)
+                        val titleHint = if (pending.videoTitle.isNotBlank()) " প্রস্তাবিত শিরোনাম: \"${pending.videoTitle}\"।" else ""
+                        ActionOutcome.Executed("ইউটিউব আপলোডের জন্য খোলা হয়েছে।$titleHint ভিডিও বাছাই ও Publish আপনি নিজে সম্পন্ন করুন।")
+                    }.getOrElse {
+                        ActionOutcome.Failed("ইউটিউব আপলোড স্ক্রিন খোলা যায়নি।")
+                    }
+                } else {
+                    ActionOutcome.Failed("ইউটিউব বা ইউটিউব স্টুডিও খোলা যায়নি।")
+                }
+            }
         }
     }
 
@@ -1037,7 +1186,7 @@ class ActionEngine(private val context: Context) {
                 if (!accessActive) {
                     return ActionOutcome.Executed("হোয়াটসঅ্যাপ খোলা হয়েছে। \"${pending.recipientName}\" স্বয়ংক্রিয়ভাবে খুলতে অ্যাক্সেসিবিলিটি সার্ভিস চালু করো।")
                 }
-                delay(900L)
+                ScreenEngine.waitForPackageForeground(setOf(pending.packageName), 1800L)
                 val openRes = ScreenEngine.searchAndOpenWhatsAppConversation(pending.recipientName)
                 if (openRes is ScreenActionResult.Failed) {
                     return ActionOutcome.Failed(openRes.reason)
@@ -1262,6 +1411,18 @@ class ActionEngine(private val context: Context) {
                 ("ঘুমিয়ে যাও" in lower || "ঘুমিয়ে যাও" in lower || "ঘুমিয়ে পড়ো" in lower || "ঘুমিয়ে পড়ো" in lower ||
                     "স্লিপ মোড" in lower || "sleep mode" in lower || "pause ayra" in lower || "বিশ্রাম নাও" in lower) ->
                     AyraTurnPlan(AyraIntentType.SLEEP_MODE, "ঠিক আছে, আমি এখন স্লিপ মোডে যাচ্ছি। প্রয়োজন হলে Hey AYRA বলো।", "bn")
+
+                ("আগের কাজ" in lower || "অসমাপ্ত কাজ" in lower || "কাজটা চালিয়ে যাও" in lower ||
+                    "কাজটা আবার চালু" in lower || "resume task" in lower || "resume previous" in lower ||
+                    "continue previous task" in lower) ->
+                    AyraTurnPlan(AyraIntentType.RESUME_PREVIOUS_TASK, "সর্বশেষ অসমাপ্ত কাজ পরীক্ষা করছি।", "bn", screenTargetText = input)
+
+                (("সব model" in lower || "সব মডেল" in lower || "কোন model" in lower || "কোন মডেল" in lower ||
+                    "model পরিবর্তন" in lower || "মডেল পরিবর্তন" in lower || "মডেল লিস্ট" in lower ||
+                    "model list" in lower || "switch model" in lower || "change model" in lower) &&
+                    ("দেখাও" in lower || "পরিবর্তন" in lower || "ব্যবহার" in lower || "switch" in lower ||
+                        "change" in lower || "list" in lower || "দাও" in lower || "বলো" in lower)) ->
+                    AyraTurnPlan(AyraIntentType.SWITCH_AI_MODEL, "AI মডেল তালিকা ও তথ্য দেখছি।", "bn", urlOrQuery = input, screenTargetText = input)
 
                 ("কাজ বন্ধ" in lower || "কাজটা বন্ধ" in lower || "অটো স্ক্রল বন্ধ" in lower || "স্ক্রল বন্ধ" in lower || "stop task" in lower || "stop scrolling" in lower) ->
                     AyraTurnPlan(AyraIntentType.STOP_TASK, "চলমান অটোমেশন কাজ বন্ধ করছি।", "bn")
@@ -1566,6 +1727,34 @@ class ActionEngine(private val context: Context) {
                 return ContactResolutionResult.Resolved(exactNameMatches.first())
             }
             return ContactResolutionResult.Ambiguous(matches)
+        }
+
+        fun parseBengaliOrEnglishOrdinal(rawInput: String): Int? {
+            val lower = rawInput.lowercase().trim()
+            val numRegex = Regex("(?:(\\d+)|([০-৯]+))\\s*(?:নম্বর|নং|তম|st|nd|rd|th)?")
+            val wordMap = mapOf(
+                "প্রথম" to 1, "১ম" to 1, "এক নম্বর" to 1, "এক নং" to 1, "first" to 1, "1st" to 1,
+                "দ্বিতীয়" to 2, "দ্বিতীয়" to 2, "২য়" to 2, "দুই নম্বর" to 2, "second" to 2, "2nd" to 2,
+                "তৃতীয়" to 3, "তৃতীয়" to 3, "৩য়" to 3, "তিন নম্বর" to 3, "third" to 3, "3rd" to 3,
+                "চতুর্থ" to 4, "৪র্থ" to 4, "চার নম্বর" to 4, "fourth" to 4, "4th" to 4,
+                "পঞ্চম" to 5, "৫ম" to 5, "পাঁচ নম্বর" to 5, "fifth" to 5, "5th" to 5,
+                "ষষ্ঠ" to 6, "৬ষ্ঠ" to 6, "ছয় নম্বর" to 6, "ছয় নম্বর" to 6, "sixth" to 6, "6th" to 6,
+                "সপ্তম" to 7, "৭ম" to 7, "সাত নম্বর" to 7, "seventh" to 7, "7th" to 7,
+                "অষ্টম" to 8, "৮ম" to 8, "আট নম্বর" to 8, "আট নং" to 8, "eighth" to 8, "8th" to 8,
+                "নবম" to 9, "৯ম" to 9, "নয় নম্বর" to 9, "নয় নম্বর" to 9, "ninth" to 9, "9th" to 9,
+                "দশম" to 10, "১০ম" to 10, "দশ নম্বর" to 10, "tenth" to 10, "10th" to 10
+            )
+            wordMap.forEach { (k, v) ->
+                if (k in lower) return v
+            }
+            val contextual = Regex("(?:(\\d+|[০-৯]+)\\s*(?:নম্বর|নং|তম|st|nd|rd|th)|number\\s*(\\d+))", RegexOption.IGNORE_CASE)
+                .find(lower) ?: return null
+            val rawDigits = (contextual.groupValues[1].ifBlank { contextual.groupValues[2] })
+                .replace('০', '0').replace('১', '1').replace('২', '2')
+                .replace('৩', '3').replace('৪', '4').replace('৫', '5')
+                .replace('৬', '6').replace('৭', '7').replace('৮', '8')
+                .replace('৯', '9')
+            return rawDigits.toIntOrNull()?.takeIf { it in 1..20 }
         }
 
         private fun extractExplicitPhone(contactOrNumber: String, explicitNumber: String, minDigits: Int = 3): String {

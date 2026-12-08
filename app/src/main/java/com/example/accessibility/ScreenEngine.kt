@@ -1,5 +1,6 @@
 package com.example.accessibility
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -214,6 +215,60 @@ object ScreenEngine {
         val service = serviceRef
             ?: return ScreenActionResult.Failed("অ্যান্ড্রয়েড সেটিংসে অ্যাক্সেসিবিলিটি সার্ভিস চালু নেই।")
         return service.automateYouTubeSearch(query)
+    }
+
+    fun clickResultByOrdinal(
+        ordinalIndex: Int,
+        fallbackKeywords: List<String> = emptyList()
+    ): ScreenActionResult {
+        if (!_isUserAssistanceEnabled.value) {
+            return ScreenActionResult.Failed("AYRA AI-তে স্ক্রিন অ্যাসিস্ট্যান্স বন্ধ আছে।")
+        }
+        val service = serviceRef
+            ?: return ScreenActionResult.Failed("অ্যান্ড্রয়েড সেটিংসে অ্যাক্সেসিবিলিটি সার্ভিস চালু নেই।")
+        return service.clickResultByOrdinal(ordinalIndex, fallbackKeywords)
+    }
+
+    fun inspectYouTubePlayerActive(): Boolean {
+        if (!_isUserAssistanceEnabled.value) return false
+        return serviceRef?.inspectYouTubeVideoPlayer() == true
+    }
+
+    fun searchInTikTok(query: String): ScreenActionResult {
+        if (!_isUserAssistanceEnabled.value) {
+            return ScreenActionResult.Failed("AYRA AI-তে স্ক্রিন অ্যাসিস্ট্যান্স বন্ধ আছে।")
+        }
+        val service = serviceRef
+            ?: return ScreenActionResult.Failed("অ্যান্ড্রয়েড সেটিংসে অ্যাক্সেসিবিলিটি সার্ভিস চালু নেই।")
+        return service.automateTikTokSearch(query)
+    }
+
+    suspend fun waitForPackageForeground(
+        expectedPackages: Set<String>,
+        timeoutMs: Long = 2200L,
+        pollIntervalMs: Long = 90L
+    ): Boolean {
+        if (!_isUserAssistanceEnabled.value || serviceRef == null) return false
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(150L)
+        while (System.currentTimeMillis() < deadline) {
+            val fg = currentForegroundPackage().orEmpty()
+            if (fg in expectedPackages) return true
+            delay(pollIntervalMs)
+        }
+        return currentForegroundPackage().orEmpty() in expectedPackages
+    }
+
+    suspend fun waitForCondition(
+        timeoutMs: Long = 2000L,
+        pollIntervalMs: Long = 100L,
+        predicate: () -> Boolean
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(100L)
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return true
+            delay(pollIntervalMs)
+        }
+        return predicate()
     }
 }
 

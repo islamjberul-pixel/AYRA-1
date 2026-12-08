@@ -16,9 +16,14 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -204,6 +209,9 @@ private fun AyraRootApp(
     val isOrbRunning by viewModel.isOrbRunning.collectAsStateWithLifecycle()
     val toastBanner by viewModel.toastBanner.collectAsStateWithLifecycle()
     val systemHealthReport by viewModel.systemHealthReport.collectAsStateWithLifecycle()
+    val restorableCheckpoint by viewModel.restorableCheckpoint.collectAsStateWithLifecycle()
+    val actionTimelineEvents by viewModel.actionTimelineEvents.collectAsStateWithLifecycle()
+    val voiceMessageDraftState by viewModel.voiceMessageDraftState.collectAsStateWithLifecycle()
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -330,6 +338,9 @@ private fun AyraRootApp(
                 memories = memories,
                 permissions = permissions,
                 systemHealthReport = systemHealthReport,
+                restorableCheckpoint = restorableCheckpoint,
+                actionTimelineEvents = actionTimelineEvents,
+                voiceMessageDraftState = voiceMessageDraftState,
                 onRequestMediaProjectionPermission = ::requestMediaProjectionPermission
             )
         }
@@ -342,6 +353,7 @@ private fun AyraRootApp(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainAuthenticatedShell(
     context: Context,
@@ -386,6 +398,9 @@ private fun MainAuthenticatedShell(
     memories: List<com.example.data.local.MemoryEntity>,
     permissions: List<com.example.permissions.PermissionItemState>,
     systemHealthReport: SystemHealthReport?,
+    restorableCheckpoint: com.example.data.local.TaskCheckpointEntity?,
+    actionTimelineEvents: List<com.example.data.local.ActionTimelineEntity>,
+    voiceMessageDraftState: com.example.voice.VoiceMessageDraftState,
     onRequestMediaProjectionPermission: () -> Unit
 ) {
 
@@ -404,6 +419,7 @@ private fun MainAuthenticatedShell(
     val latestAssistantMessage = remember(messages) {
         messages.lastOrNull { it.role == "assistant" }
     }
+    val isImeVisible = WindowInsets.isImeVisible
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 680.dp
@@ -411,9 +427,9 @@ private fun MainAuthenticatedShell(
         Scaffold(
             containerColor = AyraDeepBlack,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            contentWindowInsets = WindowInsets.safeDrawing,
+            contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !(isImeVisible && currentRoute == AyraRoutes.TEXT)) {
                     NavigationBar(containerColor = AyraGraphite) {
                         ayraNavTabs.forEach { tab ->
                             val selected = currentRoute == tab.route
@@ -459,6 +475,7 @@ private fun MainAuthenticatedShell(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 if (useRail) {
                     NavigationRail(containerColor = AyraGraphite) {
@@ -507,11 +524,16 @@ private fun MainAuthenticatedShell(
                             browserSearchUrl = browserSearchUrl,
                             aiDiagnostics = aiDiagnostics,
                             ambientWakeState = ambientWakeState,
+                            restorableCheckpoint = restorableCheckpoint,
                             onStartVoice = viewModel::startVoiceInput,
                             onStopVoice = viewModel::stopVoiceInput,
                             onInterruptSpeaking = viewModel::interruptSpeaking,
                             onEndSession = viewModel::endAssistantSession,
                             onStopActiveTask = { viewModel.stopActiveAutomationTask() },
+                            onPauseSession = viewModel::pauseVoiceSession,
+                            onResumeFromPause = viewModel::resumeFromPause,
+                            onResumeCheckpoint = viewModel::resumeRestoredCheckpoint,
+                            onDismissCheckpoint = viewModel::dismissRestoredCheckpoint,
                             onWakeUp = viewModel::wakeUpFromSleepOrShutdown,
                             onRefreshPermissions = viewModel::refreshPermissions,
                             onConfirmAction = viewModel::confirmPendingAction,
@@ -542,6 +564,9 @@ private fun MainAuthenticatedShell(
                             missingPermissionPrompt = missingPermissionPrompt,
                             pendingAttachment = pendingAttachment,
                             browserSearchUrl = browserSearchUrl,
+                            hasMicPermission = hasMicPermission,
+                            voiceMessageDraftState = voiceMessageDraftState,
+                            actionTimelineEvents = actionTimelineEvents,
                             onSendMessage = viewModel::sendMessage,
                             onClearConversation = viewModel::clearConversationHistory,
                             onLoadMore = viewModel::loadMoreMessages,
@@ -561,7 +586,15 @@ private fun MainAuthenticatedShell(
                             onRequestScreenCapturePermission = { onRequestMediaProjectionPermission() },
                             onRequestOverlayPermission = {
                                 viewModel.openPermissionSettings(PermissionKind.OVERLAY_SETTINGS)
-                            }
+                            },
+                            onStartVoiceMessage = viewModel::startVoiceMessageRecording,
+                            onPauseVoiceMessage = viewModel::pauseVoiceMessageRecording,
+                            onResumeVoiceMessage = viewModel::resumeVoiceMessageRecording,
+                            onStopVoiceMessage = viewModel::stopVoiceMessageRecording,
+                            onToggleVoiceMessagePreview = viewModel::toggleVoiceMessagePreview,
+                            onCancelVoiceMessage = viewModel::cancelVoiceMessageRecording,
+                            onSendVoiceMessage = viewModel::sendVoiceMessageDraft,
+                            onRefreshPermissions = viewModel::refreshPermissions
                         )
                     }
                     composable(AyraRoutes.TASKS) {
@@ -681,6 +714,7 @@ private fun MainAuthenticatedShell(
                             onUpdateAmbientListening = viewModel::updateAmbientListeningEnabled,
                             onUpdateHeyAyraWakeWord = viewModel::updateHeyAyraWakeWordEnabled,
                             onUpdateLowEndMode = viewModel::updateLowEndModeOption,
+                            onUpdateInterruptPolicy = viewModel::updateInterruptPolicy,
                             onEnterSleepMode = viewModel::enterSleepMode,
                             onPerformFullShutdown = viewModel::performGracefulFullShutdown,
                             onContactDeveloperWhatsApp = viewModel::openDeveloperWhatsApp,

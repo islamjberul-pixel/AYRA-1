@@ -1,17 +1,26 @@
 package com.example.session
 
 import com.example.voice.LipSyncFrame
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 enum class AssistantPhase {
     IDLE,
     LISTENING,
+    TRANSCRIBING,
     THINKING,
     SPEAKING,
     EXECUTING,
+    WAITING,
+    PAUSED,
     SUCCESS,
     ERROR,
     SILENT,
@@ -31,6 +40,9 @@ data class AssistantSessionSnapshot(
     val liveFinalTranscript: String = "",
     val isTranscriptFinal: Boolean = false,
     val transcriptHeader: String = "",
+    val activeTaskSectionText: String = "",
+    val isWaitingForUser: Boolean = false,
+    val isPaused: Boolean = false,
     val lipSyncFrame: LipSyncFrame = LipSyncFrame(),
     val errorText: String? = null,
     val hasGreetedInSession: Boolean = false,
@@ -53,6 +65,9 @@ class AssistantSessionStateHolder {
     private val _snapshot = MutableStateFlow(AssistantSessionSnapshot())
     val snapshot: StateFlow<AssistantSessionSnapshot> = _snapshot.asStateFlow()
 
+    private val transcriptClearScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var finalTranscriptHoldJob: Job? = null
+
     fun startSession(): Boolean {
         var wasAlreadyActive = false
         _snapshot.update { current ->
@@ -61,6 +76,7 @@ class AssistantSessionStateHolder {
                 isSessionActive = true,
                 errorText = null,
                 shutdownComplete = false,
+                isPaused = false,
                 phase = if (current.phase == AssistantPhase.SHUTDOWN || current.phase == AssistantPhase.SLEEPING) {
                     AssistantPhase.IDLE
                 } else {
@@ -72,6 +88,7 @@ class AssistantSessionStateHolder {
     }
 
     fun endSession() {
+        finalTranscriptHoldJob?.cancel()
         _snapshot.update { current ->
             AssistantSessionSnapshot(
                 isSessionActive = false,
@@ -85,6 +102,9 @@ class AssistantSessionStateHolder {
                 liveFinalTranscript = "",
                 isTranscriptFinal = false,
                 transcriptHeader = "",
+                activeTaskSectionText = "",
+                isWaitingForUser = false,
+                isPaused = false,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 hasGreetedInSession = false,
@@ -113,6 +133,7 @@ class AssistantSessionStateHolder {
     }
 
     fun clearTranscript() {
+        finalTranscriptHoldJob?.cancel()
         _snapshot.update {
             it.copy(
                 livePartialTranscript = "",
@@ -124,6 +145,7 @@ class AssistantSessionStateHolder {
     }
 
     fun updatePartialTranscript(text: String, rmsDb: Float = 0f) {
+        finalTranscriptHoldJob?.cancel()
         val cleaned = normalizePartialTranscript(text)
         val normalizedRms = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
         _snapshot.update { current ->
@@ -132,6 +154,7 @@ class AssistantSessionStateHolder {
                 phase = AssistantPhase.LISTENING,
                 micRmsNormalized = if (rmsDb != 0f) normalizedRms else current.micRmsNormalized,
                 isMicrophoneLive = true,
+                isPaused = false,
                 statusText = cleaned,
                 liveCaptionText = "",
                 livePartialTranscript = cleaned,
@@ -144,7 +167,8 @@ class AssistantSessionStateHolder {
         }
     }
 
-    fun finalizeTranscript(text: String) {
+    fun finalizeTranscript(text: String, scheduleHoldClear: Boolean = false) {
+        finalTranscriptHoldJob?.cancel()
         val cleaned = normalizePartialTranscript(text)
         _snapshot.update { current ->
             current.copy(
@@ -155,10 +179,25 @@ class AssistantSessionStateHolder {
                 statusText = if (cleaned.isNotBlank()) cleaned else current.statusText
             )
         }
+        if (scheduleHoldClear && cleaned.isNotBlank()) {
+            finalTranscriptHoldJob = transcriptClearScope.launch {
+                delay(TRANSCRIPT_HOLD_DURATION_MS)
+                _snapshot.update { current ->
+                    if (current.isTranscriptFinal && current.liveFinalTranscript == cleaned) {
+                        current.copy(
+                            liveFinalTranscript = "",
+                            isTranscriptFinal = false,
+                            transcriptHeader = ""
+                        )
+                    } else {
+                        current
+                    }
+                }
+            }
+        }
     }
 
     fun setListening(partialText: String = "", rmsDb: Float = 0f) {
-        // Android SpeechRecognizer typically outputs -2 dB to +10 dB; normalize cleanly to [0f, 1f]
         val normalized = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
         val cleanedPartial = normalizePartialTranscript(partialText)
         _snapshot.update { current ->
@@ -179,12 +218,30 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = normalized,
                 speakingEnergy = 0f,
                 isMicrophoneLive = true,
+                isPaused = false,
                 statusText = nextPartial,
                 liveCaptionText = "",
                 livePartialTranscript = nextPartial,
                 liveFinalTranscript = if (enteringListening || nextPartial.isNotBlank()) "" else current.liveFinalTranscript,
                 isTranscriptFinal = if (enteringListening || nextPartial.isNotBlank()) false else current.isTranscriptFinal,
                 transcriptHeader = nextHeader,
+                lipSyncFrame = LipSyncFrame(),
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
+    fun setTranscribing(status: String = "ভয়েস ট্রান্সক্রাইব হচ্ছে...") {
+        _snapshot.update {
+            it.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.TRANSCRIBING,
+                micRmsNormalized = 0f,
+                speakingEnergy = 0f,
+                isMicrophoneLive = false,
+                isPaused = false,
+                statusText = status,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 shutdownComplete = false
@@ -200,6 +257,7 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isPaused = false,
                 statusText = status,
                 liveCaptionText = "",
                 lipSyncFrame = LipSyncFrame(),
@@ -217,7 +275,46 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isPaused = false,
+                isTaskRunning = true,
+                activeTaskSectionText = status,
                 statusText = status,
+                lipSyncFrame = LipSyncFrame(),
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
+    fun setWaiting(prompt: String) {
+        _snapshot.update {
+            it.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.WAITING,
+                micRmsNormalized = 0f,
+                speakingEnergy = 0f,
+                isMicrophoneLive = false,
+                isWaitingForUser = true,
+                activeTaskSectionText = prompt,
+                statusText = prompt,
+                lipSyncFrame = LipSyncFrame(),
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
+    fun setPaused(reason: String = "বিরতিতে আছে") {
+        _snapshot.update {
+            it.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.PAUSED,
+                micRmsNormalized = 0f,
+                speakingEnergy = 0f,
+                isMicrophoneLive = false,
+                isPaused = true,
+                activeTaskSectionText = reason,
+                statusText = reason,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 shutdownComplete = false
@@ -233,6 +330,9 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isWaitingForUser = false,
+                isPaused = false,
+                activeTaskSectionText = status,
                 statusText = status,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
@@ -249,6 +349,7 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = energy.coerceIn(0f, 1f),
                 isMicrophoneLive = false,
+                isPaused = false,
                 statusText = preview.take(80),
                 liveCaptionText = preview,
                 errorText = null,
@@ -293,6 +394,8 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isWaitingForUser = false,
+                activeTaskSectionText = message,
                 statusText = message,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = message
@@ -301,6 +404,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setSilent(status: String = "নীরব মোড — সরাসরি ডেকো") {
+        finalTranscriptHoldJob?.cancel()
         _snapshot.update {
             it.copy(
                 phase = AssistantPhase.SILENT,
@@ -308,6 +412,8 @@ class AssistantSessionStateHolder {
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
                 isSilentMode = true,
+                isPaused = false,
+                isWaitingForUser = false,
                 isVoiceConversationActive = false,
                 statusText = status,
                 liveCaptionText = "",
@@ -323,6 +429,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setSleeping(status: String = "স্লিপ মোড — Hey AYRA বললে সাড়া দেব") {
+        finalTranscriptHoldJob?.cancel()
         _snapshot.update {
             it.copy(
                 isSessionActive = false,
@@ -332,6 +439,8 @@ class AssistantSessionStateHolder {
                 isMicrophoneLive = false,
                 isAmbientListening = false,
                 isTaskRunning = false,
+                isPaused = false,
+                isWaitingForUser = false,
                 isVoiceConversationActive = false,
                 statusText = status,
                 liveCaptionText = "",
@@ -347,6 +456,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setShutdownComplete(status: String = "AYRA AI সম্পূর্ণ বন্ধ হয়েছে") {
+        finalTranscriptHoldJob?.cancel()
         _snapshot.update { current ->
             AssistantSessionSnapshot(
                 isSessionActive = false,
@@ -360,6 +470,9 @@ class AssistantSessionStateHolder {
                 liveFinalTranscript = "",
                 isTranscriptFinal = false,
                 transcriptHeader = "",
+                activeTaskSectionText = "",
+                isWaitingForUser = false,
+                isPaused = false,
                 lipSyncFrame = LipSyncFrame(),
                 errorText = null,
                 hasGreetedInSession = false,
@@ -384,6 +497,15 @@ class AssistantSessionStateHolder {
             it.copy(
                 queuedCommandsCount = count.coerceAtLeast(0),
                 queuedCommandPreview = if (count > 0) preview.trim().take(80) else ""
+            )
+        }
+    }
+
+    fun updateActiveTaskSection(text: String, waitingForUser: Boolean = false) {
+        _snapshot.update {
+            it.copy(
+                activeTaskSectionText = text.trim(),
+                isWaitingForUser = waitingForUser
             )
         }
     }
@@ -432,6 +554,8 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isPaused = false,
+                isWaitingForUser = false,
                 lipSyncFrame = LipSyncFrame(),
                 statusText = when (nextPhase) {
                     AssistantPhase.SILENT -> "নীরব মোড চালু"
@@ -447,13 +571,13 @@ class AssistantSessionStateHolder {
     companion object {
         const val HEADER_LISTENING_PARTIAL = "তুমি বলছো:"
         const val HEADER_FINAL_COMMAND = "তোমার নির্দেশ:"
+        const val TRANSCRIPT_HOLD_DURATION_MS = 1000L
 
         fun normalizePartialTranscript(raw: String): String {
             val collapsed = raw
                 .replace(Regex("\\s+"), " ")
                 .trim()
             if (collapsed.isBlank()) return ""
-            // Collapse immediate stutters emitted by Android SpeechRecognizer partial hypotheses
             val words = collapsed.split(' ')
             val deduped = ArrayList<String>(words.size)
             for (word in words) {

@@ -65,6 +65,12 @@ class FloatingOrbService : Service() {
     private var orbContainer: LinearLayout? = null
     private var orbCanvasView: FloatingOrbCanvasView? = null
     private var transcriptPillView: TextView? = null
+    private var expandedPanelView: LinearLayout? = null
+    private var panelAyraSpeakingView: TextView? = null
+    private var panelUserHearingView: TextView? = null
+    private var panelTaskProgressView: TextView? = null
+    private var panelPauseResumeBtn: TextView? = null
+    private var isPanelExpanded: Boolean = false
     private var closeBadgeView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var edgeSnapAnimator: ValueAnimator? = null
@@ -101,6 +107,18 @@ class FloatingOrbService : Service() {
             }
             ACTION_PAUSE_SESSION -> {
                 app?.assistantCoordinator?.pauseVoiceSession()
+                val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
+                syncForegroundTypeAndNotification(snap)
+                syncOrbVisibility(snap)
+            }
+            ACTION_RESUME_SESSION -> {
+                app?.assistantCoordinator?.resumeFromPause()
+                val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
+                syncForegroundTypeAndNotification(snap)
+                syncOrbVisibility(snap)
+            }
+            ACTION_STOP_TASK -> {
+                app?.assistantCoordinator?.stopActiveAutomationTask()
                 val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
                 syncForegroundTypeAndNotification(snap)
                 syncOrbVisibility(snap)
@@ -269,7 +287,9 @@ class FloatingOrbService : Service() {
 
     private fun buildNotification(snapshot: AssistantSessionSnapshot): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
+            action = MainActivity.ACTION_START_VOICE_SESSION
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_START_LISTENING, true)
         }
         val openPending = PendingIntent.getActivity(
             this,
@@ -297,19 +317,26 @@ class FloatingOrbService : Service() {
             )
         }
 
+        val secondaryAction = when {
+            snapshot.phase == AssistantPhase.PAUSED -> ACTION_RESUME_SESSION
+            snapshot.phase == AssistantPhase.SPEAKING -> ACTION_STOP_READING
+            snapshot.isTaskRunning -> ACTION_STOP_TASK
+            else -> ACTION_PAUSE_SESSION
+        }
         val secondaryIntent = Intent(this, FloatingOrbService::class.java).apply {
-            action = if (snapshot.phase == AssistantPhase.SPEAKING) ACTION_STOP_READING else ACTION_READ_SCREEN
+            action = secondaryAction
         }
         val secondaryPending = PendingIntent.getService(
             this,
-            if (snapshot.phase == AssistantPhase.SPEAKING) 1005 else 1006,
+            1005,
             secondaryIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val secondaryLabel = if (snapshot.phase == AssistantPhase.SPEAKING) {
-            getString(R.string.orb_stop_reading_action)
-        } else {
-            "স্ক্রিন পড়ুন"
+        val secondaryLabel = when (secondaryAction) {
+            ACTION_RESUME_SESSION -> getString(R.string.orb_resume_action)
+            ACTION_STOP_READING -> getString(R.string.orb_stop_reading_action)
+            ACTION_STOP_TASK -> getString(R.string.orb_stop_task_action)
+            else -> getString(R.string.orb_pause_action)
         }
 
         val stopIntent = Intent(this, FloatingOrbService::class.java).apply {
@@ -327,11 +354,15 @@ class FloatingOrbService : Service() {
                 getString(R.string.orb_mode_shutdown)
             snapshot.phase == AssistantPhase.SLEEPING ->
                 getString(R.string.orb_mode_sleeping)
+            snapshot.phase == AssistantPhase.PAUSED ->
+                snapshot.statusText.ifBlank { "বিরতিতে আছে • চালু করতে ট্যাপ করুন" }
             snapshot.phase == AssistantPhase.SILENT || snapshot.isSilentMode ->
                 getString(R.string.orb_mode_silent)
             snapshot.isMicrophoneLive || snapshot.phase == AssistantPhase.LISTENING ->
                 "মাইক্রোফোন সক্রিয় • কথা বলুন"
+            snapshot.phase == AssistantPhase.TRANSCRIBING -> "ভয়েস মেসেজ লেখা হচ্ছে..."
             snapshot.phase == AssistantPhase.THINKING -> "AYRA চিন্তা করছে..."
+            snapshot.phase == AssistantPhase.WAITING -> snapshot.statusText.ifBlank { "অপেক্ষা করছে..." }
             snapshot.phase == AssistantPhase.SPEAKING -> "AYRA কথা বলছে..."
             snapshot.phase == AssistantPhase.EXECUTING -> "কাজ চলছে..."
             snapshot.phase == AssistantPhase.SUCCESS -> "কাজ সম্পন্ন হয়েছে"
@@ -383,7 +414,10 @@ class FloatingOrbService : Service() {
             snapshot.queuedCommandsCount > 0 ->
                 "অপেক্ষমাণ: ${snapshot.queuedCommandsCount}টি • ${snapshot.queuedCommandPreview}"
             snapshot.phase == AssistantPhase.LISTENING -> "কথা বলুন"
+            snapshot.phase == AssistantPhase.TRANSCRIBING -> "ভয়েস লেখা হচ্ছে..."
             snapshot.phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
+            snapshot.phase == AssistantPhase.WAITING -> snapshot.statusText.ifBlank { "অপেক্ষা করছে..." }
+            snapshot.phase == AssistantPhase.PAUSED -> snapshot.statusText.ifBlank { "বিরতিতে আছে" }
             snapshot.phase == AssistantPhase.EXECUTING -> snapshot.statusText.ifBlank { "কাজ চলছে..." }
             snapshot.phase == AssistantPhase.SPEAKING ->
                 snapshot.liveCaptionText.ifBlank { snapshot.statusText }.take(90)
@@ -391,12 +425,35 @@ class FloatingOrbService : Service() {
                 snapshot.errorText?.take(80).orEmpty()
             else -> ""
         }
-        if (displayText.isBlank()) {
+        if (displayText.isBlank() && !isPanelExpanded) {
             pill.visibility = View.GONE
         } else {
-            pill.text = displayText
+            pill.text = if (isPanelExpanded) "AYRA প্যানেল ▲" else "${displayText.ifBlank { "AYRA নিয়ন্ত্রণ" }} ▾"
             pill.visibility = View.VISIBLE
         }
+
+        // Keep 3 expandable panel sections synced: AYRA বলছে / আপনি বলছেন / চলমান কাজ
+        val ayraSays = snapshot.liveCaptionText.ifBlank {
+            if (snapshot.phase == AssistantPhase.SPEAKING) snapshot.statusText else "প্রস্তুত"
+        }
+        val userHearing = snapshot.livePartialTranscript.ifBlank {
+            snapshot.liveFinalTranscript.ifBlank {
+                if (snapshot.phase == AssistantPhase.LISTENING) "শুনছি..." else "—"
+            }
+        }
+        val runningTask = when {
+            snapshot.phase == AssistantPhase.EXECUTING -> snapshot.statusText.ifBlank { "কাজ চলছে..." }
+            snapshot.phase == AssistantPhase.PAUSED -> "বিরতিতে: ${snapshot.statusText}"
+            snapshot.phase == AssistantPhase.TRANSCRIBING -> "ভয়েস মেসেজ ট্রান্সক্রাইব হচ্ছে..."
+            snapshot.phase == AssistantPhase.WAITING -> snapshot.statusText.ifBlank { "অপেক্ষা করছে..." }
+            snapshot.queuedCommandsCount > 0 -> "অপেক্ষমাণ (${snapshot.queuedCommandsCount}): ${snapshot.queuedCommandPreview}"
+            snapshot.isTaskRunning -> snapshot.statusText.ifBlank { "স্বয়ংক্রিয় কাজ সক্রিয়" }
+            else -> "কোনো সক্রিয় টাস্ক নেই"
+        }
+        panelAyraSpeakingView?.text = "AYRA বলছে: $ayraSays"
+        panelUserHearingView?.text = "আপনি বলছেন: $userHearing"
+        panelTaskProgressView?.text = "চলমান কাজ: $runningTask"
+        panelPauseResumeBtn?.text = if (snapshot.phase == AssistantPhase.PAUSED) "▶ চালু" else "⏸ বিরতি"
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -410,6 +467,7 @@ class FloatingOrbService : Service() {
         val density = metrics.density
         val orbSizePx = (66 * density).toInt()
         val edgeMarginPx = (12 * density).toInt()
+        val minTouchPx = (48 * density).toInt()
 
         val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -447,6 +505,100 @@ class FloatingOrbService : Service() {
             setStroke((1.2f * density).toInt(), Color.parseColor("#995CE1FF"))
         }
 
+        val expandedPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 16f * density
+                setColor(Color.parseColor("#F00C1226"))
+                setStroke((1.4f * density).toInt(), Color.parseColor("#AA9378FF"))
+            }
+            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                (236 * density).toInt(),
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (6 * density).toInt()
+            }
+        }
+
+        fun makePanelSectionText(colorHex: String): TextView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor(colorHex))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, (2 * density).toInt(), 0, (4 * density).toInt())
+        }
+
+        val ayraSec = makePanelSectionText("#E0F2FE").apply { text = "AYRA বলছে: প্রস্তুত" }
+        val userSec = makePanelSectionText("#67E8F9").apply { text = "আপনি বলছেন: —" }
+        val taskSec = makePanelSectionText("#C4B5FD").apply { text = "চলমান কাজ: কোনো সক্রিয় টাস্ক নেই" }
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (4 * density).toInt()
+            }
+        }
+
+        fun makeActionChip(label: String, strokeHex: String, onClickAction: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                minWidth = minTouchPx
+                minHeight = minTouchPx
+                setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(Color.parseColor("#CC1E293B"))
+                    setStroke((1f * density).toInt(), Color.parseColor(strokeHex))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    minTouchPx,
+                    1f
+                ).apply {
+                    marginEnd = (4 * density).toInt()
+                }
+                setOnClickListener { onClickAction() }
+            }
+        }
+
+        val pauseResumeBtn = makeActionChip("⏸ বিরতি", "#F59E0B") {
+            val app = application as? AYRAAIApplication ?: return@makeActionChip
+            if (app.sessionStateHolder.snapshot.value.phase == AssistantPhase.PAUSED) {
+                app.assistantCoordinator.resumeFromPause()
+            } else {
+                app.assistantCoordinator.pauseVoiceSession()
+            }
+        }
+        val stopTaskBtn = makeActionChip("⏹ থামান", "#F87171") {
+            val app = application as? AYRAAIApplication ?: return@makeActionChip
+            app.assistantCoordinator.stopActiveAutomationTask()
+            app.assistantCoordinator.interruptSpeaking()
+        }
+        val closePanelBtn = makeActionChip("✕ বন্ধ", "#94A3B8") {
+            (application as? AYRAAIApplication)?.assistantCoordinator?.hideFloatingOrbOnly()
+            detachOrbOverlay()
+            stopSelf()
+        }
+
+        controlsRow.addView(pauseResumeBtn)
+        controlsRow.addView(stopTaskBtn)
+        controlsRow.addView(closePanelBtn)
+        expandedPanel.addView(ayraSec)
+        expandedPanel.addView(userSec)
+        expandedPanel.addView(taskSec)
+        expandedPanel.addView(controlsRow)
+
         val transcriptPill = TextView(this).apply {
             visibility = View.GONE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -455,13 +607,20 @@ class FloatingOrbService : Service() {
             maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
-            setPadding((10 * density).toInt(), (5 * density).toInt(), (10 * density).toInt(), (5 * density).toInt())
+            minHeight = minTouchPx
+            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
             background = transcriptBg
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = (4 * density).toInt()
+            }
+            setOnClickListener {
+                isPanelExpanded = !isPanelExpanded
+                expandedPanel.visibility = if (isPanelExpanded) View.VISIBLE else View.GONE
+                val app = application as? AYRAAIApplication
+                app?.sessionStateHolder?.snapshot?.value?.let { updateFloatingTranscriptPill(it) }
             }
         }
 
@@ -474,9 +633,12 @@ class FloatingOrbService : Service() {
 
         val closePill = TextView(this).apply {
             text = "✕"
-            textSize = 11f
+            textSize = 12f
             setTextColor(Color.WHITE)
-            setPadding((10 * density).toInt(), (2 * density).toInt(), (10 * density).toInt(), (2 * density).toInt())
+            gravity = Gravity.CENTER
+            minWidth = minTouchPx
+            minHeight = minTouchPx
+            setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
             background = closeBg
             contentDescription = "ভাসমান অর্ভ লুকান"
             layoutParams = LinearLayout.LayoutParams(
@@ -494,6 +656,7 @@ class FloatingOrbService : Service() {
 
         container.addView(orbView)
         container.addView(transcriptPill)
+        container.addView(expandedPanel)
         container.addView(closePill)
 
         var initialX = 0
@@ -618,6 +781,11 @@ class FloatingOrbService : Service() {
             orbContainer = container
             orbCanvasView = orbView
             transcriptPillView = transcriptPill
+            expandedPanelView = expandedPanel
+            panelAyraSpeakingView = ayraSec
+            panelUserHearingView = userSec
+            panelTaskProgressView = taskSec
+            panelPauseResumeBtn = pauseResumeBtn
             closeBadgeView = closePill
             layoutParams = params
             orbView.startAnimation()
@@ -637,6 +805,12 @@ class FloatingOrbService : Service() {
         orbContainer = null
         orbCanvasView = null
         transcriptPillView = null
+        expandedPanelView = null
+        panelAyraSpeakingView = null
+        panelUserHearingView = null
+        panelTaskProgressView = null
+        panelPauseResumeBtn = null
+        isPanelExpanded = false
         closeBadgeView = null
     }
 
@@ -720,9 +894,12 @@ class FloatingOrbService : Service() {
             val baseRadius = when (snapshot.phase) {
                 AssistantPhase.IDLE -> maxR * (0.76f + 0.04f * sin(angleRad))
                 AssistantPhase.LISTENING -> maxR * (0.72f + 0.14f * snapshot.micRmsNormalized)
+                AssistantPhase.TRANSCRIBING -> maxR * (0.74f + 0.04f * sin(angleRad * 2f))
                 AssistantPhase.THINKING -> maxR * 0.76f
                 AssistantPhase.SPEAKING -> maxR * (0.74f + 0.15f * snapshot.speakingEnergy)
                 AssistantPhase.EXECUTING -> maxR * 0.75f
+                AssistantPhase.WAITING -> maxR * (0.73f + 0.03f * sin(angleRad))
+                AssistantPhase.PAUSED -> maxR * 0.71f
                 AssistantPhase.SUCCESS -> maxR * (0.78f + 0.04f * sin(angleRad * 2f))
                 AssistantPhase.ERROR -> maxR * (0.75f + 0.05f * sin(angleRad * 3f))
                 AssistantPhase.SILENT -> maxR * 0.72f
@@ -732,9 +909,12 @@ class FloatingOrbService : Service() {
 
             val colors = when (snapshot.phase) {
                 AssistantPhase.LISTENING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#2563EB"), Color.parseColor("#0A0F24"))
+                AssistantPhase.TRANSCRIBING -> intArrayOf(Color.parseColor("#A855F7"), Color.parseColor("#38BDF8"), Color.parseColor("#0A0F24"))
                 AssistantPhase.THINKING -> intArrayOf(Color.parseColor("#C084FC"), Color.parseColor("#7C3AED"), Color.parseColor("#0A0F24"))
                 AssistantPhase.SPEAKING -> intArrayOf(Color.parseColor("#D946EF"), Color.parseColor("#428DFF"), Color.parseColor("#0A0F24"))
                 AssistantPhase.EXECUTING -> intArrayOf(Color.parseColor("#5CE1FF"), Color.parseColor("#9378FF"), Color.parseColor("#0A0F24"))
+                AssistantPhase.WAITING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#6366F1"), Color.parseColor("#0A0F24"))
+                AssistantPhase.PAUSED -> intArrayOf(Color.parseColor("#F59E0B"), Color.parseColor("#B45309"), Color.parseColor("#181004"))
                 AssistantPhase.SUCCESS -> intArrayOf(Color.parseColor("#34D399"), Color.parseColor("#5CE1FF"), Color.parseColor("#0A0F24"))
                 AssistantPhase.ERROR -> intArrayOf(Color.parseColor("#FF7B72"), Color.parseColor("#F85149"), Color.parseColor("#1B0C0C"))
                 AssistantPhase.SILENT -> intArrayOf(Color.parseColor("#64748B"), Color.parseColor("#334155"), Color.parseColor("#0A0F24"))
@@ -755,9 +935,12 @@ class FloatingOrbService : Service() {
 
             ringPaint.color = when (snapshot.phase) {
                 AssistantPhase.LISTENING -> Color.parseColor("#5CE1FF")
+                AssistantPhase.TRANSCRIBING -> Color.parseColor("#A855F7")
                 AssistantPhase.THINKING -> Color.parseColor("#B5A7FF")
                 AssistantPhase.SPEAKING -> Color.parseColor("#5CE1FF")
                 AssistantPhase.EXECUTING -> Color.parseColor("#5CE1FF")
+                AssistantPhase.WAITING -> Color.parseColor("#38BDF8")
+                AssistantPhase.PAUSED -> Color.parseColor("#F59E0B")
                 AssistantPhase.SUCCESS -> Color.parseColor("#34D399")
                 AssistantPhase.ERROR -> Color.parseColor("#FF6B6B")
                 AssistantPhase.SILENT -> Color.parseColor("#64748B")
@@ -843,12 +1026,25 @@ class FloatingOrbService : Service() {
                         canvas.drawCircle(px, py, 3.5f, particlePaint)
                     }
                 }
-                AssistantPhase.EXECUTING -> {
-                    arcPaint.color = Color.parseColor("#5CE1FF")
+                AssistantPhase.EXECUTING, AssistantPhase.TRANSCRIBING, AssistantPhase.WAITING -> {
+                    arcPaint.color = if (snapshot.phase == AssistantPhase.TRANSCRIBING) {
+                        Color.parseColor("#C084FC")
+                    } else {
+                        Color.parseColor("#5CE1FF")
+                    }
                     arcPaint.strokeWidth = 4.5f
                     val r = baseRadius + 5f
                     arcRect.set(cx - r, cy - r, cx + r, cy + r)
                     canvas.drawArc(arcRect, phaseTick * 360f, 140f, false, arcPaint)
+                }
+                AssistantPhase.PAUSED -> {
+                    canvas.drawCircle(cx, cy, baseRadius + 3f, ringPaint)
+                    glyphPaint.color = Color.WHITE
+                    glyphPaint.strokeWidth = (baseRadius * 0.14f).coerceAtLeast(3.2f)
+                    val barHalf = baseRadius * 0.28f
+                    val barOffset = baseRadius * 0.20f
+                    canvas.drawLine(cx - barOffset, cy - barHalf, cx - barOffset, cy + barHalf, glyphPaint)
+                    canvas.drawLine(cx + barOffset, cy - barHalf, cx + barOffset, cy + barHalf, glyphPaint)
                 }
                 AssistantPhase.SUCCESS -> {
                     canvas.drawCircle(cx, cy, baseRadius + 4f, ringPaint)
@@ -874,6 +1070,8 @@ class FloatingOrbService : Service() {
         const val ACTION_HIDE_ORB = "com.example.overlay.ACTION_HIDE_ORB"
         const val ACTION_END_SESSION = "com.example.overlay.ACTION_END_SESSION"
         const val ACTION_PAUSE_SESSION = "com.example.overlay.ACTION_PAUSE_SESSION"
+        const val ACTION_RESUME_SESSION = "com.example.overlay.ACTION_RESUME_SESSION"
+        const val ACTION_STOP_TASK = "com.example.overlay.ACTION_STOP_TASK"
         const val ACTION_STOP_READING = "com.example.overlay.ACTION_STOP_READING"
         const val ACTION_READ_SCREEN = "com.example.overlay.ACTION_READ_SCREEN"
         const val ACTION_TAP_TO_TALK = "com.example.overlay.ACTION_TAP_TO_TALK"

@@ -12,10 +12,13 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 private const val TAG = "GroqClient"
 const val GROQ_API_BASE_URL = "https://api.groq.com/openai/v1"
@@ -32,7 +35,9 @@ data class GroqModelInfo(
     val supportsTextGeneration: Boolean = true,
     val supportsStreaming: Boolean = true,
     val supportsJsonMode: Boolean = true,
-    val supportsVision: Boolean = false
+    val supportsVision: Boolean = false,
+    val supportsToolCalling: Boolean = true,
+    val isFreeTier: Boolean = true
 )
 
 data class GroqConnectionResult(
@@ -357,6 +362,68 @@ class GroqClient(
         }
     }
 
+    suspend fun transcribeAudioWav(
+        audioFile: File,
+        languageHint: String? = null,
+        apiKeyOverride: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("ভয়েস মেসেজ ট্রান্সক্রিপশনের জন্য Groq API Key প্রয়োজন।"))
+        }
+        if (!audioFile.exists() || audioFile.length() <= 44L) {
+            return@withContext Result.failure(IllegalArgumentException("অডিও ফাইল খালি বা পাওয়া যায়নি।"))
+        }
+        val whisperModels = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+        var lastError: Throwable? = null
+        for (whisperModel in whisperModels) {
+            try {
+                val bodyBuilder = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart(
+                        "file",
+                        audioFile.name,
+                        audioFile.asRequestBody("audio/wav".toMediaType())
+                    )
+                    .addFormDataPart("model", whisperModel)
+                    .addFormDataPart("response_format", "verbose_json")
+                    .addFormDataPart("prompt", "বাংলা, Banglish, এবং English মিশ্র কণ্ঠস্বর সঠিকভাবে লিখো।")
+                if (!languageHint.isNullOrBlank()) {
+                    bodyBuilder.addFormDataPart("language", languageHint)
+                }
+                val req = Request.Builder()
+                    .url("$GROQ_API_BASE_URL/audio/transcriptions")
+                    .addHeader("Authorization", "Bearer $apiKey")
+                    .addHeader("Accept", "application/json")
+                    .post(bodyBuilder.build())
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    captureRateLimitHeaders(resp)
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val msg = mapHttpError(resp.code, raw, apiKey, "Groq Whisper ট্রান্সক্রিপশন ব্যর্থ ($whisperModel)")
+                        lastError = IllegalStateException(msg)
+                        if (resp.code == 401 || resp.code == 403) {
+                            return@withContext Result.failure(lastError!!)
+                        }
+                    } else {
+                        val transcript = parseWhisperTranscriptionJson(raw)
+                        if (!transcript.isNullOrBlank()) {
+                            return@withContext Result.success(transcript)
+                        }
+                        lastError = IllegalStateException("অডিও থেকে কোনো স্পষ্ট কথা পাওয়া যায়নি।")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val diagnosed = NetworkResilience.classifyNetworkException(context, e, "api.groq.com")
+                lastError = IllegalStateException("Groq Whisper ত্রুটি: ${SecretRedactor.sanitize(diagnosed, apiKey)}")
+            }
+        }
+        Result.failure(lastError ?: IllegalStateException("ভয়েস মেসেজ ট্রান্সক্রিপশন ব্যর্থ হয়েছে।"))
+    }
+
     private fun mapHttpError(code: Int, rawBody: String, apiKey: String, prefix: String): String {
         val apiMsg = runCatching {
             val root = JSONObject(rawBody)
@@ -445,12 +512,28 @@ class GroqClient(
                                 supportsTextGeneration = true,
                                 supportsStreaming = true,
                                 supportsJsonMode = "compound" !in lower,
-                                supportsVision = "vision" in lower || "scout" in lower || "maverick" in lower
+                                supportsVision = "vision" in lower || "scout" in lower || "maverick" in lower,
+                                supportsToolCalling = isGroqModelToolCapable(id),
+                                isFreeTier = true
                             )
                         )
                     }
                 }.distinctBy { it.id }.sortedByDescending { scoreGroqModel(it.id) }
             }.getOrDefault(emptyList())
+        }
+
+        fun isGroqModelToolCapable(modelId: String): Boolean {
+            val lower = modelId.lowercase().trim()
+            if (lower.isBlank()) return false
+            if (EXCLUDED_KEYWORDS.any { it in lower }) return false
+            return "compound" !in lower
+        }
+
+        fun parseWhisperTranscriptionJson(rawJson: String): String? {
+            return runCatching {
+                val root = JSONObject(rawJson)
+                root.optString("text").trim().takeIf { it.isNotBlank() }
+            }.getOrNull()
         }
 
         fun scoreGroqModel(modelId: String): Int {

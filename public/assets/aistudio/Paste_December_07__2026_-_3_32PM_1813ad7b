@@ -1,0 +1,1453 @@
+AYRA AI — ULTIMATE MASTER UPGRADE
+
+ADVANCED VOICE-FIRST AI ASSISTANT, NOVA-LEVEL+ ANDROID AUTOMATION, MULTI-AI INTELLIGENCE, FULL-DUPLEX VOICE, SMART MEMORY & SELF-RECOVERY
+
+তুমি একজন Senior Android Engineer, AI Systems Architect, Voice Recognition Engineer, Android Automation Engineer এবং Performance Optimization Specialist হিসেবে কাজ করবে।
+
+বর্তমান AYRA AI Android Project-কে একটি অত্যন্ত Advanced, Reliable, Intelligent এবং Natural Voice-First Personal Android Assistant-এ উন্নত করো।
+
+আমার লক্ষ্য হলো AYRA AI যেন Nova AI-এর মতো Advanced হয়, এমনকি সম্ভব হলে Nova AI-এর থেকেও বেশি কার্যকর হয়।
+
+এটি শুধু UI Design Project নয়। প্রকৃত Android Source Code, AI Integration, Voice Engine, Audio Processing, Accessibility, Screen Understanding, Task Execution, Background Service, Memory System এবং Runtime Architecture উন্নত করতে হবে।
+
+সবচেয়ে গুরুত্বপূর্ণ নির্দেশ: বর্তমান Project-এর মধ্যেই কাজ করবে। নতুন Project তৈরি করবে না। শুধু UI পরিবর্তন করে Feature Complete বলবে না। প্রতিটি Feature বাস্তবে কাজ করছে কি না পরীক্ষা করবে।
+
+---
+
+PART 1 — EXISTING PROJECT PRESERVATION
+
+বর্তমান Project-এর সব কার্যকর Feature সংরক্ষণ করবে।
+
+বিশেষভাবে:
+
+- Existing Package Name.
+- Existing Application ID.
+- Existing Namespace.
+- Existing Firebase Project.
+- Firebase Authentication.
+- Firebase Realtime Database.
+- Existing Database Structure.
+- Existing AYRA AI UI.
+- Existing Floating Orb.
+- Existing Voice Session.
+- Existing Cartesia Integration.
+- Existing Female Voice ID.
+- Existing Voice Cloning.
+- Existing Action Engine.
+- Existing Developer Identity.
+- Existing Notification System.
+- Existing Background Service.
+- Existing Tasks.
+- Existing Notes.
+- Existing Reminders.
+- Existing Memory.
+- Existing Permissions.
+- Existing Settings.
+
+বর্তমান Firebase Project ব্যবহার করবে।
+
+Firebase Realtime Database ও Authentication বজায় রাখবে। Cloud Firestore যোগ করবে না। Base44 ব্যবহার করবে না।
+
+Firebase Project পরিবর্তন করবে না।
+
+বর্তমান Cartesia API, TTS Model, Female Voice ID, Voice Cloning Configuration এবং Voice Settings নষ্ট করবে না।
+
+বর্তমান Groq API-র কার্যকর সংযোগ নষ্ট করবে না।
+
+কোনো API Key মুছে ফেলবে না।
+
+কাজ শুরুর আগে বর্তমান Project-এর Source Code Audit করে বুঝবে কোন কোন Feature ইতিমধ্যে কাজ করছে। একই Feature-এর Duplicate Implementation তৈরি করবে না।
+
+PART 2 — EXTREME VOICE INTELLIGENCE
+
+সর্বোচ্চ অগ্রাধিকার
+
+AYRA AI-এর সবচেয়ে গুরুত্বপূর্ণ অংশ হলো Voice Engine।
+
+বর্তমানে AYRA-এর প্রধান সমস্যাগুলো:
+
+- ব্যবহারকারীর কথা সম্পূর্ণ শুনতে পারে না।
+- দীর্ঘ Command দিলে আটকে যায়।
+- কথা বলার মাঝখানে Listening বন্ধ হয়ে যায়।
+- কিছু শব্দ বা বাক্য বাদ পড়ে।
+- কখনো ভুল Command বুঝে।
+- কখনো উত্তর তৈরি করেও বলে না।
+- কখনো TTS মাঝখানে থেমে যায়।
+- ভিডিও চলার সময় ব্যবহারকারীর কথা শুনতে সমস্যা হয়।
+- Floating Orb-এর Voice Recognition নির্ভরযোগ্য নয়।
+- অপ্রয়োজনীয় Listening Sound আসে।
+- Voice Session হঠাৎ বন্ধ হয়ে যায়।
+- একাধিক Command দিলে Task Execution আটকে যায়।
+
+এসব সমস্যা Root Cause Analysis করে সমাধান করতে হবে।
+
+শুধু Timeout বাড়িয়ে বা UI Animation পরিবর্তন করে সমস্যার সমাধান হয়েছে বলে দাবি করবে না।
+
+2.1 Natural Human-Like Voice Understanding
+
+AYRA-কে উন্নত Conversational Speech Understanding দিতে হবে।
+
+নিচের ভাষা ও কথার ধরন বুঝতে হবে:
+
+- বাংলা।
+- কথ্য বাংলা।
+- সিলেটি কথ্য ভাষা।
+- ইংরেজি।
+- বাংলা-ইংরেজি মিশ্র ভাষা।
+- অসম্পূর্ণ বাক্য।
+- ভুল উচ্চারণ।
+- দ্রুত বলা Command।
+- দীর্ঘ বাক্য।
+- স্বাভাবিক কথোপকথন।
+- মাঝপথে পরিবর্তিত নির্দেশ।
+- আগের কথার ওপর নির্ভরশীল Follow-up Command।
+
+উদাহরণ:
+
+User: "AYRA, YouTube ওপেন করো।"
+
+User: "ওপেন করে বাংলা গান সার্চ করো।"
+
+User: "তারপর একটু নিচে স্ক্রল করো।"
+
+User: "আট নম্বর ভিডিওটা চালাও।"
+
+AYRA-কে প্রতিটি নির্দেশ আলাদা প্রশ্ন হিসেবে না দেখে একটি ধারাবাহিক Task হিসেবে বুঝতে হবে।
+
+Context হারানো যাবে না।
+
+2.2 Continuous Voice Recognition
+
+একটি নির্ভরযোগ্য Continuous Voice Session Controller তৈরি করো।
+
+Voice Mode চালু থাকলে AYRA নতুন Command গ্রহণ করার জন্য প্রস্তুত থাকবে।
+
+Speech Recognition-এর জন্য ব্যবহার করো:
+
+- Streaming Speech Recognition.
+- Partial Transcript.
+- Final Transcript.
+- Voice Activity Detection.
+- Endpoint Detection.
+- Silence Detection.
+- Noise Suppression.
+- Acoustic Echo Cancellation.
+- Audio Preprocessing.
+- Duplicate Transcript Detection.
+- Recognition Confidence.
+- Language Detection.
+- Bengali Speech Recognition.
+- Session Recovery.
+
+যতক্ষণ Voice Session চালু থাকবে, অকারণে Microphone বন্ধ করা যাবে না।
+
+Speech Recognition Session শেষ হলে নতুন Session তৈরি করে Listening চালু রাখবে, তবে Android-এর অনুমোদিত Microphone Lifecycle ও Foreground Service Rules মানতে হবে।
+
+দীর্ঘ বাক্যকে ছোট Chunk-এ ভাগ করে প্রসেস করলেও পুরো বাক্যের Context বজায় রাখতে হবে।
+
+একটি বাক্য শেষ হওয়ার আগেই Command Execute করে ভুল করবে না।
+
+2.3 Live Voice Transcript
+
+বর্তমান বিরক্তিকর বড় "শুনছি" Text System পরিবর্তন করো।
+
+Listening শুরু হলে:
+
+- ছোট Listening Status দেখাবে।
+- অপ্রয়োজনীয় বড় Text দেখাবে না।
+- কোনো Beep বা Click Sound যোগ করবে না।
+- ব্যবহারকারীর কথা Live Transcript-এ দেখাবে।
+
+উদাহরণ:
+
+User:
+"Hey AYRA, YouTube ওপেন করে বাংলা গান সার্চ করো।"
+
+Transcript দ্রুত আপডেট হবে।
+
+ব্যবহারকারীর কথা শেষ হলে Transcript সংরক্ষণ করবে।
+
+Transcript সর্বোচ্চ প্রায় ১ সেকেন্ড দৃশ্যমান রেখে Conversation Area-তে সরিয়ে দেবে।
+
+এখানে ১ সেকেন্ড হলো Transcript Display Duration-এর লক্ষ্য; সম্পূর্ণ Speech Recognition শেষ করার কৃত্রিম সময়সীমা নয়।
+
+যতক্ষণ ব্যবহারকারী কথা বলছে ততক্ষণ Transcript আপডেট হতে থাকবে।
+
+একটি শব্দও ইচ্ছাকৃতভাবে বাদ দেওয়া যাবে না।
+
+Recognition অনিশ্চিত হলে সেটি Final Command হিসেবে Execute না করে প্রয়োজনে আবার শুনবে।
+
+PART 3 — FULL-DUPLEX VOICE CONVERSATION
+
+এটি AYRA AI-এর অত্যন্ত গুরুত্বপূর্ণ Feature।
+
+AYRA কথা বলার সময়ও ব্যবহারকারীর কথা গ্রহণ করতে পারবে।
+
+একটি Full-Duplex Audio Architecture তৈরি করো।
+
+দুটি আলাদা Pipeline থাকবে:
+
+1. User Microphone Input.
+2. AYRA TTS Audio Output.
+
+AYRA-এর TTS যেন Microphone-এ ফিরে গিয়ে নিজের কথাকে User Command মনে না করে।
+
+Acoustic Echo Cancellation, Voice Activity Detection এবং Audio Source Separation ব্যবহার করবে যেখানে বাস্তবসম্মত ও সমর্থিত।
+
+Example
+
+AYRA:
+"জি বস, আমি YouTube ওপেন করছি।"
+
+এ সময় User:
+"ওপেন করে বাংলা গান সার্চ করো।"
+
+AYRA ব্যবহারকারীর নতুন কথা গ্রহণ করবে।
+
+নতুন Command-টি আলাদা Transcript হিসেবে সংরক্ষণ করবে।
+
+আগের Command ও নতুন Command-এর সম্পর্ক বুঝবে।
+
+বর্তমান Task অনুযায়ী নতুন নির্দেশ Queue বা Update করবে।
+
+AYRA-এর TTS শুধু নতুন কথা বলার কারণে অকারণে বন্ধ হবে না।
+
+তবে ব্যবহারকারী বললে:
+
+- "AYRA থামো।"
+- "কথা বন্ধ করো।"
+- "Stop Speaking."
+- "চুপ করো।"
+
+তখন চলমান TTS Playback থামাবে।
+
+ব্যবহারকারী চাইলে Interrupt Policy Settings থেকে পরিবর্তন করতে পারবে।
+
+PART 4 — VIDEO PLAYBACK WHILE VOICE LISTENING
+
+বর্তমানে TikTok বা YouTube-এ ভিডিও চললে ভিডিওর শব্দের কারণে AYRA ব্যবহারকারীর কথা ঠিকমতো শুনতে পারে না।
+
+এই সমস্যা সমাধানের জন্য Audio Processing Architecture উন্নত করো।
+
+লক্ষ্য:
+
+- TikTok ভিডিও চলার সময় Voice Command গ্রহণ।
+- YouTube ভিডিও চলার সময় Voice Command গ্রহণ।
+- Facebook ভিডিও চলার সময় Voice Command গ্রহণ।
+- অন্যান্য App-এর Audio চললেও Microphone Input সচল রাখা।
+- Noise Suppression.
+- Acoustic Echo Cancellation.
+- Voice Activity Detection.
+- Background Noise Handling.
+- Voice Isolation যেখানে সমর্থিত।
+
+ব্যবহারকারী বললে ভিডিওর শব্দ থেকে তার কণ্ঠ আলাদা করার চেষ্টা করবে।
+
+Android-এর অনুমোদিত Audio API ব্যবহার করবে।
+
+অন্য App-এর Audio Capture করার জন্য প্রয়োজনীয় অনুমতি ছাড়া গোপনে Audio Capture করবে না।
+
+সব ফোনে শতভাগ Voice Isolation সম্ভব নয়। এমন দাবি করবে না। বাস্তব Hardware ও Android Limitation পরীক্ষা করবে।
+
+PART 5 — CARTESIA VOICE ENGINE REPAIR
+
+বর্তমান Cartesia Integration অপরিবর্তিত রাখতে হবে।
+
+পরিবর্তন করা যাবে না:
+
+- Cartesia API Configuration.
+- Current TTS Model.
+- Current Female Voice ID.
+- Voice Cloning Configuration.
+- Existing Voice Selection.
+- Existing Voice Settings.
+
+শুধু Playback ও Streaming সমস্যা সমাধান করো।
+
+সমাধান করতে হবে:
+
+- Audio Chunk Missing.
+- Broken Playback.
+- Incomplete Sentence.
+- Duplicate Playback.
+- Unnecessary Silence.
+- Delayed TTS.
+- Playback Queue Freeze.
+- Audio Buffer Error.
+- TTS Network Timeout.
+- Audio Session Conflict.
+
+Reliable Audio Chunk Queue তৈরি করো।
+
+Chunk-এর Sequence বজায় রাখবে।
+
+একটি Chunk-এর পরে পরবর্তী Chunk সঠিকভাবে বাজবে।
+
+কোনো Chunk ব্যর্থ হলে প্রয়োজন অনুযায়ী Retry করবে।
+
+Duplicate Chunk বাজাবে না।
+
+ব্যবহারকারী Interrupt করলে Cancellation Token ব্যবহার করবে।
+
+AYRA-এর TTS যেন পুরো উত্তর পড়ে।
+
+PART 6 — REMOVE UNNECESSARY MICROPHONE SOUNDS
+
+বর্তমান Floating Orb এবং Main App-এর Voice Session চালু করলে যে অপ্রয়োজনীয় Click/Beep Sound আসে সেটি বন্ধ করো।
+
+- App-generated Listening Beep বন্ধ।
+- অপ্রয়োজনীয় Audio Effect বন্ধ।
+- Duplicate Microphone Initialization বন্ধ।
+- Repeated Audio Session Start/Stop বন্ধ।
+- Duplicate Voice Session বন্ধ।
+- অপ্রয়োজনীয় Notification Sound বন্ধ।
+
+একই সময়ে একটি Shared Microphone Session Controller ব্যবহার করবে।
+
+Android OS নিজে থেকে কোনো System Sound তৈরি করলে সেটি বন্ধ করার অনুমোদিত উপায় আছে কি না পরীক্ষা করবে।
+
+Global Device Sound বা System Settings জোর করে পরিবর্তন করবে না।
+
+PART 7 — NOVA-LEVEL+ ANDROID ACTION AUTOMATION
+
+AYRA শুধু Chatbot হবে না।
+
+এটিকে Advanced Android Personal Agent হিসেবে তৈরি করো।
+
+AI Brain ব্যবহারকারীর নির্দেশ বুঝবে।
+
+Android Action Engine বাস্তবে কাজ করবে।
+
+দুটি Engine-এর মধ্যে Tool Calling Interface তৈরি করো।
+
+7.1 Supported Phone Actions
+
+- App Launch.
+- App Switching.
+- Home Screen Navigation.
+- Back Navigation.
+- Screen Reading.
+- UI Element Detection.
+- Button Detection.
+- Search Field Detection.
+- Text Input.
+- Scroll.
+- Tap.
+- Long Press.
+- Keyboard Control.
+- Form Filling.
+- Multi-Step Automation.
+- Task Queue.
+- Task Cancellation.
+- Task Status.
+- Task Recovery.
+
+Accessibility Service এবং অন্যান্য অনুমোদিত Android API ব্যবহার করবে।
+
+প্রয়োজনীয় Permission না থাকলে সঠিক Settings Page খুলবে।
+
+কোনো Security Restriction বাইপাস করবে না।
+
+7.2 YouTube Automation
+
+উদাহরণ:
+
+"AYRA, YouTube ওপেন করো। বাংলা গান সার্চ করো। স্ক্রল করে আট নম্বর ভিডিও ওপেন করো।"
+
+AYRA:
+
+1. YouTube Launch করবে।
+2. Search Field শনাক্ত করবে।
+3. বাংলা গান Search করবে।
+4. Search Result Load হওয়া পর্যন্ত অপেক্ষা করবে।
+5. স্ক্রিনে দৃশ্যমান Result শনাক্ত করবে।
+6. আট নম্বর Result শনাক্ত করবে।
+7. সেটি Open করবে।
+8. কাজের ফলাফল যাচাই করবে।
+
+শুধু "কাজ করছি" বলে থেমে থাকবে না।
+
+7.3 YouTube Video Upload Automation
+
+ব্যবহারকারী বললে:
+
+"আমার ভিডিও YouTube-এ Upload করতে হবে।"
+
+AYRA ধাপে ধাপে:
+
+- YouTube খুলবে।
+- Create বা Upload অপশন শনাক্ত করবে।
+- ভিডিও নির্বাচন করতে সাহায্য করবে।
+- Title পূরণ করবে।
+- Description পূরণ করবে।
+- প্রয়োজনীয় Details পূরণ করবে।
+- Visibility Option বুঝবে।
+- Upload-এর আগে ব্যবহারকারীকে গুরুত্বপূর্ণ তথ্য দেখাবে।
+- ব্যবহারকারীর অনুমতি নিয়ে Publish করবে।
+- Upload Status যাচাই করবে।
+
+ভিডিও প্রকাশ করার মতো বাহ্যিকভাবে দৃশ্যমান গুরুত্বপূর্ণ কাজের আগে অনুমতি নিতে হবে।
+
+7.4 TikTok Automation
+
+- TikTok খুলবে।
+- Feed বুঝবে।
+- ভিডিও Play করতে পারবে।
+- Scroll করতে পারবে।
+- ব্যবহারকারীর নির্দেশ অনুযায়ী নির্দিষ্ট ভিডিও খুঁজবে।
+- দৃশ্যমান Button শনাক্ত করবে।
+- ব্যবহারকারীর নির্দেশ অনুযায়ী কাজ করবে।
+
+ভিডিও শেষ হয়েছে কি না নিশ্চিত না হলে অনুমান করে কাজ করবে না।
+
+7.5 WhatsApp Automation
+
+উদাহরণ:
+
+"WhatsApp ওপেন করো, দ্বিতীয় Contact-কে কল দাও।"
+
+AYRA:
+
+1. WhatsApp Open করবে।
+2. Contact List বা উপযুক্ত Contact Search ব্যবহার করবে।
+3. দ্বিতীয় Contact-এর পরিচয় যাচাই করবে।
+4. সঠিক Contact নির্বাচন করবে।
+5. Call Action সম্পন্ন করার চেষ্টা করবে।
+6. Call Started হয়েছে কি না যাচাই করবে।
+
+Contact List-এর ক্রম পরিবর্তিত হলে ভুল ব্যক্তিকে কল করবে না।
+
+একাধিক সম্ভাব্য Contact থাকলে ব্যবহারকারীর কাছে নিশ্চিত করবে।
+
+Message পাঠানো, Call এবং অন্যান্য গুরুত্বপূর্ণ Action-এর ক্ষেত্রে উপযুক্ত অনুমতি ও নিরাপত্তা বজায় রাখবে।
+
+7.6 Action Engine Must Not Fake Success
+
+প্রতিটি Action-এর জন্য:
+
+- Action ID.
+- Task ID.
+- Current State.
+- Previous State.
+- Expected Result.
+- Actual Result.
+- Error.
+- Retry Count.
+
+রাখবে।
+
+Action সফল না হলে সফল হয়েছে বলে জানাবে না।
+
+একই Action ভুল করে একাধিকবার Execute করবে না।
+
+PART 8 — FAST ACTION EXECUTION
+
+বর্তমানে AYRA অনেক সময় বলে "করছি", তারপর ১০–১২ সেকেন্ড পর কাজ করে।
+
+এই Latency কমাতে হবে।
+
+Architecture-এ প্রয়োজনীয় Optimization:
+
+- Pre-Initialized Action Engine.
+- Reusable Network Connections.
+- Fast App Detection.
+- UI Element Caching যেখানে নিরাপদ।
+- Efficient Accessibility Tree Processing.
+- Non-blocking Main Thread.
+- Coroutine Optimization.
+- Parallel Safe Preparation.
+- Action Queue Optimization.
+- Streaming AI Responses.
+- TTS Preprocessing.
+- Smart Timeout.
+- Retry Management.
+
+একটি কাজ সম্পন্ন হওয়ার জন্য যতটুকু সময় সত্যিই প্রয়োজন শুধু ততটুকু অপেক্ষা করবে।
+
+অপ্রয়োজনীয় Fixed Delay ব্যবহার করবে না।
+
+তবে UI Element বাস্তবে Load না হওয়া পর্যন্ত পরবর্তী Action Execute করবে না।
+
+AYRA কাজ শুরু করার আগে অপ্রয়োজনীয় দীর্ঘ কথা বলবে না।
+
+উদাহরণ:
+
+"ঠিক আছে বস, YouTube খুলছি।"
+
+তারপর কাজ শুরু করবে।
+
+কাজের অগ্রগতি প্রয়োজন অনুযায়ী জানাবে।
+
+PART 9 — ADVANCED FLOATING ORB
+
+Floating Orb-কে সম্পূর্ণ উন্নত করো।
+
+Orb শুধু একটি Decorative Button হবে না।
+
+এটি হবে AYRA-এর Floating Voice Interface।
+
+States:
+
+- Idle.
+- Listening.
+- Transcribing.
+- Thinking.
+- Speaking.
+- Executing.
+- Waiting.
+- Success.
+- Error.
+- Paused.
+- Sleeping.
+
+Animation প্রকৃত Voice Session State অনুযায়ী পরিবর্তিত হবে।
+
+Fake Animation ব্যবহার করবে না।
+
+9.1 Automatic Floating Orb Activation
+
+ব্যবহারকারী Main App থেকে অন্য App-এ গেলে প্রয়োজনীয় Permission ও Foreground Service থাকলে Floating Orb দৃশ্যমান থাকবে।
+
+Floating Orb-এ থাকবে:
+
+- Voice Interaction.
+- Live Transcript.
+- Conversation Context.
+- Task Status.
+- Stop Speaking.
+- Stop Task.
+- Resume Task.
+- Close Orb.
+
+Main App ও Floating Orb একই Shared Voice Session ব্যবহার করবে।
+
+দুটি আলাদা Microphone Session চালু করবে না।
+
+9.2 Dual Transcript Interface
+
+Floating Orb-এ AYRA-এর কথা ও ব্যবহারকারীর কথা আলাদা দেখাবে।
+
+Section A: AYRA Speaking.
+
+Section B: User Speaking.
+
+Section C: Current Action.
+
+একটি Transcript অন্য Transcript-এর জায়গা দখল করবে না।
+
+প্রতিটি গুরুত্বপূর্ণ বাক্য Conversation History-তে সংরক্ষিত থাকবে।
+
+দীর্ঘ Command-এ UI আটকে যাবে না।
+
+PART 10 — PERMANENT TAP-TO-TALK NOTIFICATION
+
+Android Notification System উন্নত করো।
+
+AYRA-এর Background Voice Service সক্রিয় থাকলে একটি Persistent Notification থাকবে।
+
+Notification-এ:
+
+AYRA AI
+
+Tap to Talk
+
+Voice Assistant Ready
+
+ব্যবহারকারী Notification-এ Tap করলে:
+
+1. প্রয়োজনীয় Foreground Service যাচাই করবে।
+2. Floating Orb চালু করবে।
+3. Voice Session প্রস্তুত করবে।
+4. অনুমোদিত অবস্থায় Microphone Listening শুরু করবে।
+5. Greeting বলবে।
+6. ব্যবহারকারী সঙ্গে সঙ্গে কথা বলতে পারবে।
+
+আলাদা করে Floating Orb-এর Microphone Button চাপতে হবে না।
+
+Greeting-এর সময় Microphone প্রস্তুত থাকবে।
+
+Notification-এ প্রয়োজন অনুযায়ী:
+
+- Tap to Talk.
+- Pause.
+- Resume.
+- Stop Listening.
+
+Action থাকবে।
+
+Android 11 এবং অন্যান্য Android Version-এর Foreground Service ও Background Start Rules মেনে কাজ করবে।
+
+Background থেকে Microphone চালুর জন্য Android নিষেধ করলে অনুমোদিত User Interaction-এর মাধ্যমে চালু করবে।
+
+Permission ছাড়া গোপনে Microphone চালু করবে না।
+
+PART 11 — ADVANCED MULTI-AI PROVIDER SYSTEM
+
+AYRA AI-তে নিচের সব Provider রাখতে হবে:
+
+1. Gemini.
+2. Groq.
+3. OpenRouter.
+4. AIMLAPI.
+5. OpenAI.
+6. Z.AI (GLM).
+
+প্রতিটির জন্য আলাদা API Configuration Section তৈরি করো।
+
+11.1 API Settings UI
+
+প্রতিটি Provider-এর জন্য:
+
+- Enable / Disable.
+- API Key Input.
+- Show / Hide API Key.
+- Save API Key.
+- Test Connection.
+- Model Discovery.
+- Model Selection.
+- Active Model.
+- Connection Status.
+- Last Error.
+- Usage Information যেখানে API দেয়।
+- Documentation Link.
+- Get API Key Link.
+
+Official Links:
+
+Gemini:
+https://aistudio.google.com/app/apikey
+
+Groq:
+https://console.groq.com/keys
+
+OpenRouter:
+https://openrouter.ai/keys
+
+AIMLAPI:
+https://aimlapi.com/
+
+OpenAI:
+https://platform.openai.com/api-keys
+
+Z.AI:
+https://z.ai/manage-apikey/apikey
+
+প্রতিটি API Key Box-এর ঠিক নিচে সংশ্লিষ্ট Official Link থাকবে।
+
+11.2 Separate Provider Adapters
+
+প্রতিটি Provider-এর জন্য সঠিক:
+
+- Base URL.
+- Authentication.
+- Request Format.
+- Response Parsing.
+- Model Discovery.
+- Streaming Support.
+- Tool Calling.
+- Error Handling.
+
+ব্যবহার করবে।
+
+সব Provider-এর API একই রকম ধরে নেবে না।
+
+Groq-এর Official API Endpoint ব্যবহার করবে:
+
+https://api.groq.com/openai/v1
+
+AIMLAPI-এর Endpoint:
+
+https://api.aimlapi.com/v1
+
+অন্যান্য Provider-এর Endpoint Official Documentation থেকে যাচাই করবে।
+
+11.3 Automatic Model Detection
+
+যেসব Provider Models API সমর্থন করে তাদের Available Model List আনবে।
+
+যেসব Provider Model Discovery API দেয় না, সেখানে Manual Model ID Input থাকবে।
+
+প্রতিটি Model-এর Capability পরীক্ষা করবে:
+
+- Bengali Quality.
+- Conversational Ability.
+- Tool Calling.
+- Function Calling.
+- Streaming.
+- Context Window.
+- Latency.
+- Provider Availability.
+
+কোনো Model Tool Calling সমর্থন না করলে তাকে Phone Automation-এর জন্য উপযুক্ত হিসেবে দেখাবে না।
+
+11.4 Intelligent AI Model Selection
+
+AYRA-কে নিজের সব Provider ও Model চিনতে হবে।
+
+তুমি বলবে:
+
+"Hey AYRA, তোমার Model পরিবর্তন করো।"
+
+AYRA বলবে:
+
+"জি বস, কোন Model ব্যবহার করতে চাও?"
+
+তুমি বললে:
+
+"সব Model দেখাও।"
+
+AYRA জানাবে:
+
+- Connected Provider.
+- Available Models.
+- Current Active Model.
+- Available Free Models.
+- Provider Error.
+- Rate Limit.
+- Usage Status যদি পাওয়া যায়।
+- Tool Calling Support.
+- বাংলা ভাষার পরীক্ষিত মান।
+- কোন Model বেশি উপযুক্ত।
+
+তারপর তুমি যে Model বলবে সেটিতে Switch করবে।
+
+Switch করার পর Connection Test করবে।
+
+সফল হলে নিশ্চিত করবে।
+
+ব্যর্থ হলে আগের কার্যকর Model-এ ফিরে যাবে।
+
+11.5 Automatic Provider Failover
+
+একটি Unified AI Provider Manager তৈরি করো।
+
+উদাহরণ:
+
+Groq Limit শেষ → OpenRouter.
+
+OpenRouter ব্যর্থ → Gemini.
+
+Gemini ব্যর্থ → AIMLAPI.
+
+AIMLAPI ব্যর্থ → OpenAI.
+
+OpenAI ব্যর্থ → Z.AI.
+
+Z.AI ব্যর্থ → অন্য সচল Provider.
+
+এটি কেবল উদাহরণ। বাস্তব Priority Settings থেকে পরিবর্তনযোগ্য হবে।
+
+ব্যর্থতার কারণ অনুযায়ী Provider Switch করবে:
+
+- HTTP 429.
+- Quota Exhausted.
+- HTTP 5xx.
+- Timeout.
+- DNS Error.
+- Network Error.
+- Invalid Key.
+- Unsupported Model.
+- Tool Calling Error.
+
+Provider Recovery হলে আবার ব্যবহারযোগ্য করবে।
+
+কোনো Provider-এর Rate Limit শেষ হলে ব্যবহারকারীকে অযথা বিরক্ত করবে না, যদি অন্য Provider দিয়ে উত্তর দেওয়া যায়।
+
+একই প্রশ্ন দুইবার Execute করবে না।
+
+আগের Conversation Context বজায় রাখবে।
+
+Paid Model-এ নিজে থেকে Switch করবে না।
+
+কোনো Auto Recharge করবে না।
+
+কোনো Payment করবে না।
+
+ব্যবহারকারীর অনুমতি ছাড়া নতুন টাকা খরচ করবে না।
+
+ব্যবহারকারীর দেওয়া Free Credits ব্যবহার করতে পারবে, তবে Billing বা Paid Usage শুরু হওয়ার সম্ভাবনা থাকলে আগে যাচাই করবে।
+
+PART 12 — UNIFIED AI BRAIN AND TOOL CALLING
+
+সব Provider একই Unified AI Engine-এর সঙ্গে যুক্ত থাকবে।
+
+AI Brain:
+
+- User Intent বুঝবে।
+- Context বুঝবে।
+- প্রয়োজন অনুযায়ী Model নির্বাচন করবে।
+- Tool Calling করবে।
+- Action Plan তৈরি করবে।
+- Action Engine-এ নির্দেশ পাঠাবে।
+- Result যাচাই করবে।
+- User-কে উত্তর দেবে।
+
+Provider পরিবর্তন হলেও:
+
+- Conversation History.
+- Task Context.
+- Current App.
+- Pending Task.
+- Memory.
+- User Preferences.
+
+অপরিবর্তিত থাকবে।
+
+একটি Model থেকে অন্য Model-এ যাওয়ার সময় আগের Model-এর Tool Call ইতিমধ্যে Execute হয়েছে কি না যাচাই করবে।
+
+কোনো Action Duplicate করবে না।
+
+PART 13 — ADVANCED SCREEN UNDERSTANDING
+
+AYRA বর্তমান Android Screen বুঝতে পারবে।
+
+Features:
+
+- Screen Text Reading.
+- OCR.
+- Accessibility Tree.
+- UI Element Detection.
+- Button Recognition.
+- Current App Detection.
+- Page Understanding.
+- Error Recognition.
+- Scroll Detection.
+- Input Field Detection.
+- Screen Change Detection.
+
+ব্যবহারকারী বলবে:
+
+"আমার Screen-এ কী লেখা আছে?"
+
+"এই Error কেন হচ্ছে?"
+
+"এখন কোন Button চাপতে হবে?"
+
+"এই পেজে কী করতে হবে?"
+
+AYRA দৃশ্যমান তথ্য বিশ্লেষণ করে উত্তর দেবে।
+
+Screen Capture-এর জন্য প্রয়োজনীয় Android System Consent নেবে।
+
+FLAG_SECURE বাইপাস করবে না।
+
+ব্যক্তিগত তথ্য গোপনে Capture বা Upload করবে না।
+
+PART 14 — ADVANCED MESSAGING SYSTEM
+
+বর্তমান AYRA Messaging Screen উন্নত করো।
+
+14.1 Keyboard-Aware Message Composer
+
+বর্তমানে Keyboard খুললে Message Box আগের জায়গায় থেকে যায়।
+
+এটি ঠিক করো।
+
+WhatsApp ও ChatGPT-এর মতো:
+
+- Keyboard ওপেন হলে Composer কিবোর্ডের ঠিক উপরে থাকবে।
+- Text Input দৃশ্যমান থাকবে।
+- Keyboard Message Box ঢেকে রাখবে না।
+- Chat Area প্রয়োজন অনুযায়ী Scroll করবে।
+- Send Button দৃশ্যমান থাকবে।
+- Keyboard বন্ধ হলে আগের Layout ফিরবে।
+- Draft হারাবে না।
+
+Jetpack Compose হলে "WindowInsets.ime", সঠিক "imePadding()", "BringIntoViewRequester", Scroll State এবং প্রয়োজন অনুযায়ী "adjustResize" ব্যবহার করবে।
+
+Duplicate Insets Padding তৈরি করবে না।
+
+14.2 Voice Message Recording
+
+Messaging Screen-এ Microphone Button যোগ করো।
+
+Features:
+
+- Start Recording.
+- Pause.
+- Resume.
+- Stop.
+- Cancel.
+- Delete.
+- Playback.
+- Preview Before Send.
+- Recording Duration.
+- Waveform.
+- Send Voice Message.
+
+WhatsApp-এর মতো ব্যবহারযোগ্য Voice Messaging Interface তৈরি করবে।
+
+14.3 Voice Message Can Control the Phone
+
+এটি অত্যন্ত গুরুত্বপূর্ণ।
+
+Voice Message শুধু Audio File হিসেবে সংরক্ষিত থাকবে না।
+
+Voice Message Send করার পর AYRA:
+
+1. Audio গ্রহণ করবে।
+2. Speech-to-Text করবে।
+3. সম্পূর্ণ বাক্য বুঝবে।
+4. User Intent বিশ্লেষণ করবে।
+5. প্রয়োজনীয় AI Model ব্যবহার করবে।
+6. Android Action Engine-এ Task পাঠাবে।
+7. প্রকৃত কাজ করবে।
+8. Result জানাবে।
+
+উদাহরণ:
+
+User Voice Message:
+
+"AYRA, YouTube ওপেন করো, বাংলা গান সার্চ করো এবং পঞ্চম ভিডিওটি চালাও।"
+
+AYRA Voice Message শুনে কাজ সম্পন্ন করবে।
+
+Voice Message এবং Live Voice Assistant একই AI Brain, Conversation Memory এবং Action Engine ব্যবহার করবে।
+
+Text Command, Voice Command, Floating Orb এবং Voice Message—সবগুলো একই Task System ব্যবহার করবে।
+
+AYRA প্রয়োজনে Voice Reply দেবে।
+
+PART 15 — ADVANCED CONVERSATION TRANSCRIPT SYSTEM
+
+একটি Unified Conversation Timeline তৈরি করো।
+
+তিনটি আলাদা Section থাকবে:
+
+1. User Transcript.
+2. AYRA Response.
+3. Action Timeline.
+
+উদাহরণ:
+
+User:
+"YouTube ওপেন করো।"
+
+AYRA:
+"ঠিক আছে বস, YouTube খুলছি।"
+
+Action:
+YouTube Launching.
+
+User:
+"বাংলা গান সার্চ করো।"
+
+AYRA:
+"ঠিক আছে বস, বাংলা গান সার্চ করছি।"
+
+Action:
+Search Completed.
+
+প্রতিটি গুরুত্বপূর্ণ Event সংরক্ষণ করবে।
+
+কোনো Transcript হারিয়ে যাবে না।
+
+দীর্ঘ Conversation হলে UI-তে Efficient History Rendering ব্যবহার করবে।
+
+PART 16 — ADVANCED MEMORY SYSTEM
+
+AYRA-তে একটি উন্নত Memory Architecture তৈরি করো।
+
+Memory হবে Persistent এবং Context-Aware.
+
+Memory-এর ধরন:
+
+1. Conversation Memory.
+2. Long-Term User Preferences.
+3. Important Personal Instructions.
+4. Task Memory.
+5. Current Session Context.
+6. Previous App Context.
+7. Recent Search Context.
+8. Task Checkpoint.
+9. Action History.
+10. Provider Preferences.
+
+Voice, Text, Floating Orb এবং Messaging—সব জায়গায় একই Memory ব্যবহার করবে।
+
+ব্যবহারকারী বলবে:
+
+"AYRA, আগের কাজটা কোথায় থেমেছিলে?"
+
+AYRA আগের Task-এর অবস্থা জানাবে।
+
+ব্যবহারকারী বলবে:
+
+"আগের সার্চটা আবার করো।"
+
+AYRA আগের Search Context বুঝবে।
+
+16.1 Persistent Memory Storage
+
+Firebase Realtime Database এবং Local Persistent Storage ব্যবহার করে প্রয়োজন অনুযায়ী Memory সংরক্ষণ করবে।
+
+Offline হলে Local Queue-তে সংরক্ষণ করবে।
+
+Network ফিরে এলে নিরাপদে Sync করবে।
+
+Sensitive Data সংরক্ষণের আগে প্রয়োজনীয় নিরাপত্তা বিবেচনা করবে।
+
+Password, PIN, OTP, API Secret বা অত্যন্ত ব্যক্তিগত তথ্য সাধারণ Conversation Memory-তে সংরক্ষণ করবে না।
+
+ব্যবহারকারী চাইলে Memory দেখতে, পরিবর্তন করতে ও মুছতে পারবে।
+
+PART 17 — CRASH RECOVERY AND MANUAL TASK RESUME
+
+এটি অত্যন্ত গুরুত্বপূর্ণ।
+
+AYRA App Crash, Process Death বা Restart হলেও আগের Task State হারাবে না।
+
+প্রতিটি গুরুত্বপূর্ণ Task-এর Checkpoint সংরক্ষণ করবে।
+
+উদাহরণ:
+
+User:
+"Play Store ওপেন করো, New Game সার্চ করো।"
+
+AYRA Search করল।
+
+হঠাৎ App বন্ধ হয়ে গেল।
+
+পরে AYRA চালু হলে আগের Task Memory Restore করবে।
+
+AYRA জানবে:
+
+- কোন App খোলা ছিল।
+- কী Search করা হয়েছিল।
+- কোন ধাপ শেষ হয়েছিল।
+- কোন ধাপ বাকি ছিল।
+- সর্বশেষ User Command কী ছিল।
+
+তারপর ব্যবহারকারী বললে:
+
+"AYRA, তাড়াতাড়ি সার্চ করো।"
+
+AYRA বুঝবে আগের Play Store Search-এর কথা বলা হচ্ছে।
+
+17.1 ABSOLUTE MANUAL RESUME POLICY
+
+সবচেয়ে গুরুত্বপূর্ণ নিয়ম:
+
+AYRA কোনো অসমাপ্ত Task নিজে থেকে আবার শুরু করবে না।
+
+App Crash-এর পরে:
+
+- Memory Restore করবে।
+- Task Status Restore করবে।
+- Previous Context Restore করবে।
+- User-কে প্রয়োজন হলে জানাবে।
+- কিন্তু কোনো অসমাপ্ত Task Execute করবে না।
+
+শুধু ব্যবহারকারী বললে:
+
+- "আগের কাজটা চালিয়ে যাও।"
+- "Resume করো।"
+- "ওই কাজটা শেষ করো।"
+- "আগের Search চালাও।"
+
+তখন Task Resume করবে।
+
+Resume করার আগে বর্তমান Screen ও বাস্তব Task State যাচাই করবে।
+
+আগে সম্পন্ন হওয়া Action আবার করবে না।
+
+Call, Message, Upload, Payment বা অন্য গুরুত্বপূর্ণ Action-এর ক্ষেত্রে প্রয়োজনীয় Confirmation আবার নেবে।
+
+ব্যবহারকারী চাইলে Task Cancel করতে পারবে।
+
+PART 18 — SELF-MANAGEMENT AND SYSTEM HEALTH
+
+AYRA নিজের Settings ও System Health বুঝতে পারবে।
+
+ব্যবহারকারী বলবে:
+
+"AYRA, তোমার সব Settings দেখাও।"
+
+"তোমার Microphone ঠিক আছে?"
+
+"Voice Recognition কেন কাজ করছে না?"
+
+"কোন AI Model এখন Active?"
+
+"Groq-এর Limit কতটুকু আছে?"
+
+"OpenRouter কাজ করছে?"
+
+"Cartesia ঠিকমতো Connect হয়েছে?"
+
+"আমার Floating Orb চালু করো।"
+
+"Voice Session ঠিক করো।"
+
+AYRA বাস্তব System State পরীক্ষা করবে।
+
+Health Monitoring:
+
+- Microphone.
+- Speech Recognition.
+- Live Transcript.
+- Cartesia.
+- TTS.
+- AI Provider.
+- DNS.
+- Internet.
+- Firebase Authentication.
+- Firebase Realtime Database.
+- Background Service.
+- Notification.
+- Overlay Permission.
+- Accessibility.
+- Screen Capture.
+- Action Engine.
+- Task Queue.
+- Memory.
+- Audio Processing.
+
+যে Error পাওয়া যাবে সেটি নির্দিষ্টভাবে জানাবে।
+
+যে সমস্যা নিজে নিরাপদে সমাধান করা যায় সেটি সমাধানের চেষ্টা করবে।
+
+Permission বা নতুন API Key লাগলে ব্যবহারকারীকে জানাবে।
+
+মিথ্যা Status দেখাবে না।
+
+PART 19 — PHONE CALL SYSTEM
+
+বর্তমান Call Integration উন্নত করো।
+
+Features:
+
+- Contact Search.
+- Contact Name Recognition.
+- Contact Selection.
+- Call Launch.
+- Call Status.
+- Incoming Call Status যেখানে অনুমোদিত।
+- Supported Call Answer Actions.
+- Voice Call Commands.
+
+উদাহরণ:
+
+"AYRA, শাহীনকে কল দাও।"
+
+"AYRA, WhatsApp-এ দ্বিতীয় Contact-কে কল দাও।"
+
+Contact Ambiguous হলে জিজ্ঞাসা করবে।
+
+Android-এর অনুমোদিত Call API ব্যবহার করবে।
+
+সেলুলার কলের অপর প্রান্তে TTS পাঠানো Android-এর সাধারণ Microphone Permission দিয়ে সম্ভব নয়। এটি সম্ভব বলে মিথ্যা দাবি করবে না।
+
+PART 20 — SLEEP, PAUSE AND FULL SHUTDOWN
+
+তিনটি আলাদা State তৈরি করো।
+
+Pause
+
+- বর্তমান কথোপকথন Pause.
+- প্রয়োজন অনুযায়ী Microphone বন্ধ।
+- ব্যবহারকারীর অনুমতি অনুযায়ী Wake Word চালু থাকতে পারে।
+
+Sleep
+
+- Proactive Speech বন্ধ।
+- Background Activity সীমিত।
+- অনুমোদিত Wake Word বা Tap-to-Talk ব্যবস্থা চালু থাকতে পারে।
+
+Full Shutdown
+
+- Microphone বন্ধ।
+- Voice Session বন্ধ।
+- Floating Orb বন্ধ।
+- Screen Capture বন্ধ।
+- Ambient Listening বন্ধ।
+- Wake Word Service বন্ধ।
+- Background Task বন্ধ।
+- Audio Resource Release.
+- Memory ও Task State Save.
+
+Full Shutdown-এর পর Hey AYRA দিয়ে চালু হবে বলে দাবি করবে না।
+
+Android নিজে Force Stop না করে অ্যাপের সব নিজস্ব Service ও Session বন্ধ করবে।
+
+PART 21 — DEVELOPER IDENTITY: SHAHI
+
+বর্তমান Developer Identity System সংরক্ষণ করবে।
+
+Developer-এর নাম বাংলায়:
+
+শাহী
+
+AYRA-কে কেউ জিজ্ঞাসা করলে:
+
+- তোমাকে কে তৈরি করেছে?
+- তোমার Developer কে?
+- শাহী কে?
+- তোমার নির্মাতা সম্পর্কে বলো।
+- AYRA AI-এর Developer কে?
+
+AYRA সুন্দরভাবে উত্তর দেবে।
+
+প্রস্তাবিত পরিচিতি:
+
+"আমার নাম AYRA AI। আমাকে তৈরি ও উন্নয়নের পরিকল্পনা করেছেন আমার Developer শাহী। তিনি বাংলাদেশের একজন AI ও Android App Development enthusiast এবং AYRA AI-কে একটি Advanced Personal Voice Assistant হিসেবে গড়ে তোলার কাজ করছেন। তাঁর লক্ষ্য হলো এমন একটি AI তৈরি করা, যা শুধু কথোপকথন নয়, মানুষের দৈনন্দিন Android কাজেও সহায়তা করতে পারে। AYRA AI-এর Voice System, AI Integration, Automation এবং User Experience উন্নয়নে তিনি কাজ করছেন।"
+
+আরও তথ্য:
+
+Developer Contact:
++8801796103936
+
+শাহীর সম্পর্কে অজানা Degree, Award, Company, Experience বা অর্জন বানিয়ে বলবে না।
+
+AYRA-এর Internal Source Code, API Secret, Backend Configuration বা গোপন Architecture জানতে চাইলে বর্তমান Developer Identity Policy বজায় রাখবে।
+
+PART 22 — PREMIUM UI AND UX
+
+বর্তমান AYRA AI-এর UI অকারণে পরিবর্তন করবে না।
+
+তবে প্রয়োজনীয় Messaging, Voice Transcript, Provider Settings এবং System Health Screen উন্নত করবে।
+
+Design:
+
+- Premium Dark Theme.
+- Futuristic AI Interface.
+- Deep Navy / Purple.
+- Electric Blue / Cyan Accent.
+- Smooth Audio Waveform.
+- Real-Time Orb Animation.
+- Glassmorphism যেখানে উপযুক্ত।
+- Professional Typography.
+- Clean Layout.
+- Minimal Unnecessary Text.
+- Low-End Device Optimization.
+
+Demo বা Cartoon Look তৈরি করবে না।
+
+বাটনের মধ্যে অপ্রয়োজনীয় Emoji ব্যবহার করবে না।
+
+PART 23 — ANDROID PERMISSION AND PRIVACY
+
+প্রয়োজন অনুযায়ী Android Permissions ব্যবহার করবে।
+
+- RECORD_AUDIO.
+- FOREGROUND_SERVICE.
+- FOREGROUND_SERVICE_MICROPHONE.
+- POST_NOTIFICATIONS.
+- SYSTEM_ALERT_WINDOW.
+- BIND_ACCESSIBILITY_SERVICE.
+- READ_CONTACTS.
+- CALL_PHONE.
+- READ_PHONE_STATE.
+- ANSWER_PHONE_CALLS যেখানে প্রয়োজন ও সমর্থিত।
+- Internet.
+- প্রয়োজনীয় Media Permissions.
+
+Android Version অনুযায়ী সঠিক Permission ও Runtime Flow ব্যবহার করবে।
+
+ব্যবহারকারীকে Bengali Language-এ Permission Explanation দেখাবে।
+
+Accessibility বা Screen Capture ব্যবহার করলে স্পষ্টভাবে জানাবে।
+
+গোপনে Microphone চালাবে না।
+
+ব্যবহারকারীর অনুমতি ছাড়া Screen বা Audio Upload করবে না।
+
+PART 24 — LOW-END ANDROID PERFORMANCE
+
+প্রধান Test Device:
+
+Nokia C30, Android 11, 32-bit.
+
+সেজন্য:
+
+- RAM Usage কমাও।
+- CPU Usage কমাও।
+- Battery Usage কমাও।
+- Background Service Optimize করো।
+- Memory Leak বন্ধ করো।
+- Thread Leak বন্ধ করো।
+- Duplicate Coroutine বন্ধ করো।
+- Duplicate Audio Session বন্ধ করো।
+- Network Connection Reuse করো।
+- Efficient UI Rendering.
+- Efficient Accessibility Processing.
+- Efficient Transcript Rendering.
+- Audio Buffer Optimization.
+
+সর্বোচ্চ Animation সবসময় চালু রাখবে না।
+
+Low-End Device Mode তৈরি করো।
+
+PART 25 — AUTOMATIC TESTING AND VERIFICATION
+
+সব Feature-এর প্রকৃত Test করতে হবে।
+
+শুধু Build Successful হলেই Project Complete নয়।
+
+Voice Tests
+
+1. বাংলা Voice Recognition.
+2. সিলেটি Speech.
+3. Bangla-English Mixed Speech.
+4. Long Voice Command.
+5. Fast Speech.
+6. Partial Transcript.
+7. Final Transcript.
+8. Live Transcript.
+9. Continuous Listening.
+10. Speaking-এর সময় নতুন Command.
+11. Stop Speaking.
+12. Background Voice.
+13. Floating Orb Voice.
+14. Video Playback-এর সময় Voice Recognition.
+15. Noise Handling.
+16. Echo Cancellation.
+
+TTS Tests
+
+17. Cartesia Connection.
+18. Female Voice.
+19. Complete Sentence Playback.
+20. Chunk Queue.
+21. No Missing Chunk.
+22. No Duplicate Audio.
+23. Interrupt Handling.
+24. Recovery After Network Error.
+
+Automation Tests
+
+25. YouTube Launch.
+26. YouTube Search.
+27. Video Selection.
+28. TikTok Launch.
+29. WhatsApp Launch.
+30. Contact Detection.
+31. Call Action.
+32. Messaging.
+33. Multi-Step Command.
+34. Task Queue.
+35. Action Verification.
+
+Multi-AI Tests
+
+36. Gemini.
+37. Groq.
+38. OpenRouter.
+39. AIMLAPI.
+40. OpenAI.
+41. Z.AI.
+42. Model Discovery.
+43. Manual Model Selection.
+44. Tool Calling.
+45. Provider Switching.
+46. Rate Limit Handling.
+47. Provider Recovery.
+48. Free Credit Protection.
+49. Paid Usage Protection.
+
+Memory Tests
+
+50. Conversation Memory.
+51. Task Memory.
+52. Crash Recovery.
+53. Manual Resume.
+54. No Automatic Resume.
+55. Duplicate Action Prevention.
+56. Firebase Sync.
+57. Offline Memory.
+
+Messaging Tests
+
+58. Keyboard Layout.
+59. Message Draft.
+60. Voice Recording.
+61. Voice Playback.
+62. Voice Message Transcription.
+63. Voice Message Action Execution.
+64. Voice Reply.
+
+System Tests
+
+65. Tap-to-Talk Notification.
+66. Automatic Floating Orb Activation.
+67. Permission Handling.
+68. Background Service.
+69. Sleep.
+70. Full Shutdown.
+71. System Health.
+72. Low-End Device Performance.
+
+প্রতিটি Test-এর প্রকৃত ফলাফল রিপোর্ট করবে।
+
+PART 26 — FINAL EXECUTION RULES
+
+কাজ শুরু করার আগে:
+
+1. বর্তমান Project Audit করো।
+2. Existing Source Code বুঝে নাও।
+3. Architecture Diagram তৈরি করো।
+4. Duplicate Feature শনাক্ত করো।
+5. Critical Bugs-এর Root Cause খুঁজে বের করো।
+6. Backup বা নিরাপদ Rollback Point রাখো।
+
+তারপর পর্যায়ক্রমে কাজ করো।
+
+Priority:
+
+1. Voice Recognition.
+2. Full-Duplex Audio.
+3. Voice Session Stability.
+4. Cartesia TTS Repair.
+5. Floating Orb.
+6. Android Action Engine.
+7. Fast Task Execution.
+8. Multi-AI Provider System.
+9. Messaging Voice.
+10. Persistent Memory.
+11. Crash Recovery.
+12. Screen Understanding.
+13. System Health.
+14. UI Improvements.
+15. Performance Optimization.
+
+একটি Feature সম্পূর্ণ না করে শুধু UI-তে Complete দেখাবে না।
+
+কোনো Feature অসম্ভব হলে Android Platform Limitation ব্যাখ্যা করবে।
+
+যেখানে External API Key প্রয়োজন সেখানে বাস্তব Key Configuration চাইবে।
+
+API Key কখনো Source Code-এ Hardcode করবে না।
+
+Production-এ Secure Backend Proxy ব্যবহারের প্রয়োজন বিবেচনা করবে। Android Keystore দিয়ে Local Key Storage সুরক্ষিত করতে পারবে, কিন্তু APK-এর মধ্যে থাকা API Secret সম্পূর্ণ গোপন থাকে না।
+
+সব Provider-এর API Key-এর জন্য নিরাপদ Storage ব্যবহার করবে।
+
+কোনো Provider-এর Paid Usage শুরু করবে না।
+
+FINAL GOAL
+
+AYRA AI-কে এমন একটি Advanced Personal Android AI Assistant বানাও, যা:
+
+- মানুষের মতো স্বাভাবিক কথোপকথন বুঝতে পারে।
+- বাংলা ও সিলেটি ভালোভাবে বোঝে।
+- কথা বলার সময়ও ব্যবহারকারীর কথা শুনতে পারে।
+- ভিডিও চলার সময়ও Voice Command গ্রহণ করতে পারে।
+- দীর্ঘ Command বুঝে।
+- কোনো গুরুত্বপূর্ণ Transcript হারায় না।
+- কথা বলতে বলতে ফোনে কাজ করে।
+- YouTube, TikTok, WhatsApp এবং অন্যান্য Android App পরিচালনা করে।
+- Voice Message দিয়েও ফোন পরিচালনা করে।
+- Floating Orb থেকে পূর্ণ কথোপকথন চালায়।
+- Notification থেকে Tap-to-Talk চালু করে।
+- নিজের AI Provider ও Model চিনতে পারে।
+- প্রয়োজন অনুযায়ী AI Model পরিবর্তন করে।
+- একটি Provider ব্যর্থ হলে অন্য Provider ব্যবহার করে।
+- নিজের Settings ও System Health বুঝতে পারে।
+- আগের Conversation ও Task Memory মনে রাখে।
+- Crash হলেও আগের অসমাপ্ত কাজের অবস্থা মনে রাখে।
+- কিন্তু ব্যবহারকারীর অনুমতি ছাড়া অসমাপ্ত Task কখনো Resume করে না।
+- দ্রুত, নির্ভরযোগ্য এবং স্বাভাবিকভাবে কাজ করে।
+
+সবচেয়ে গুরুত্বপূর্ণ: AYRA AI যেন শুধু কাজ করার কথা না বলে। ব্যবহারকারীর নির্দেশ বুঝে বাস্তবে কাজ সম্পন্ন করে, কাজের ফলাফল যাচাই করে এবং স্বাভাবিকভাবে কথোপকথন চালিয়ে যায়।
+
+এটি একটি সম্পূর্ণ Production-Oriented Android AI Assistant Upgrade হিসেবে বাস্তবায়ন করো।

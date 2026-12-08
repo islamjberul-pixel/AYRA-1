@@ -79,6 +79,11 @@ enum class LowEndModeOption(val label: String) {
     STANDARD("পূর্ণ অ্যানিমেশন")
 }
 
+enum class InterruptPolicy(val label: String) {
+    EXPLICIT_STOP_ONLY("শুধু 'থামো/Stop' বললে থামবে (প্রস্তাবিত)"),
+    ANY_SPEECH_INTERRUPTS("যেকোনো কথা বললেই ব্রেক করবে")
+}
+
 enum class LanguagePreference(val label: String, val code: String) {
     BENGALI("বাংলা (স্থায়ী ডিফল্ট)", "bn");
 
@@ -164,7 +169,8 @@ data class AyraSettings(
     val proactiveScreenAwarenessEnabled: Boolean = false,
     val ambientListeningEnabled: Boolean = false,
     val heyAyraWakeWordEnabled: Boolean = false,
-    val lowEndModeOption: LowEndModeOption = LowEndModeOption.AUTO
+    val lowEndModeOption: LowEndModeOption = LowEndModeOption.AUTO,
+    val interruptPolicy: InterruptPolicy = InterruptPolicy.EXPLICIT_STOP_ONLY
 ) {
     val assistantName: String get() = "AYRA AI"
 
@@ -337,6 +343,7 @@ class SettingsRepository(private val context: Context) {
         val AMBIENT_LISTENING = booleanPreferencesKey("ambient_listening_enabled")
         val HEY_AYRA_WAKE = booleanPreferencesKey("hey_ayra_wake_word_enabled")
         val LOW_END_MODE = stringPreferencesKey("low_end_mode_option")
+        val INTERRUPT_POLICY = stringPreferencesKey("interrupt_policy")
     }
 
     val settingsFlow: Flow<AyraSettings> = context.ayraDataStore.data.map { prefs ->
@@ -380,6 +387,9 @@ class SettingsRepository(private val context: Context) {
         val style = runCatching { ResponseStyle.valueOf(styleName) }.getOrDefault(ResponseStyle.BALANCED)
         val lowEndName = prefs[Keys.LOW_END_MODE] ?: LowEndModeOption.AUTO.name
         val lowEndOpt = runCatching { LowEndModeOption.valueOf(lowEndName) }.getOrDefault(LowEndModeOption.AUTO)
+        val interruptName = prefs[Keys.INTERRUPT_POLICY] ?: InterruptPolicy.EXPLICIT_STOP_ONLY.name
+        val interruptPolicy = runCatching { InterruptPolicy.valueOf(interruptName) }
+            .getOrDefault(InterruptPolicy.EXPLICIT_STOP_ONLY)
         val savedName = prefs[Keys.USER_NAME].orEmpty().trim()
         val onboardingDone = prefs[Keys.ONBOARDING_DONE] ?: savedName.isNotBlank()
 
@@ -451,7 +461,8 @@ class SettingsRepository(private val context: Context) {
             proactiveScreenAwarenessEnabled = prefs[Keys.PROACTIVE_SCREEN] ?: false,
             ambientListeningEnabled = prefs[Keys.AMBIENT_LISTENING] ?: false,
             heyAyraWakeWordEnabled = prefs[Keys.HEY_AYRA_WAKE] ?: false,
-            lowEndModeOption = lowEndOpt
+            lowEndModeOption = lowEndOpt,
+            interruptPolicy = interruptPolicy
         )
     }
 
@@ -879,6 +890,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setLowEndModeOption(option: LowEndModeOption) {
         context.ayraDataStore.edit { it[Keys.LOW_END_MODE] = option.name }
+    }
+
+    suspend fun setInterruptPolicy(policy: InterruptPolicy) {
+        context.ayraDataStore.edit { it[Keys.INTERRUPT_POLICY] = policy.name }
     }
 
     suspend fun applyRemoteSettingsPatch(
