@@ -764,6 +764,9 @@ class FirebaseManager(private val context: Context) {
                 "selectedModel" to settings.geminiModelId,
                 "geminiModelId" to settings.geminiModelId,
                 "groqModelId" to settings.groqModelId,
+                "openRouterModelId" to settings.openRouterModelId,
+                "openRouterSecondaryModelId" to settings.openRouterSecondaryModelId,
+                "openRouterBackupModelId" to settings.openRouterBackupModelId,
                 "optionalModelId" to settings.optionalModelId,
                 "optionalProviderName" to settings.optionalProviderName,
                 "primaryAiProvider" to settings.primaryAiProvider.name,
@@ -771,6 +774,9 @@ class FirebaseManager(private val context: Context) {
                 "responseStyle" to settings.responseStyle.name,
                 "languagePreference" to settings.languagePreference.code,
                 "autoSpeakResponses" to settings.autoSpeakResponses,
+                "ttsProviderType" to settings.ttsProviderType.name,
+                "interruptPolicy" to settings.interruptPolicy.name,
+                "lowEndModeOption" to settings.lowEndModeOption.name,
                 "userPreferredName" to settings.userPreferredName,
                 "updatedAt" to System.currentTimeMillis()
             )

@@ -1018,7 +1018,13 @@ class SettingsRepository(private val context: Context) {
         geminiModelId: String?,
         groqModelId: String?,
         optionalModelId: String?,
-        optionalProviderName: String?
+        optionalProviderName: String?,
+        openRouterModelId: String? = null,
+        openRouterSecondaryModelId: String? = null,
+        openRouterBackupModelId: String? = null,
+        ttsProviderName: String? = null,
+        interruptPolicyName: String? = null,
+        lowEndModeName: String? = null
     ) {
         context.ayraDataStore.edit { prefs ->
             if (!userPreferredName.isNullOrBlank()) {
@@ -1058,6 +1064,30 @@ class SettingsRepository(private val context: Context) {
             }
             if (!optionalProviderName.isNullOrBlank() && prefs[Keys.OPTIONAL_PROVIDER_NAME].isNullOrBlank()) {
                 prefs[Keys.OPTIONAL_PROVIDER_NAME] = optionalProviderName.trim()
+            }
+            if (!openRouterModelId.isNullOrBlank() && prefs[Keys.OPENROUTER_MODEL_ID].isNullOrBlank()) {
+                prefs[Keys.OPENROUTER_MODEL_ID] = openRouterModelId.trim()
+            }
+            if (!openRouterSecondaryModelId.isNullOrBlank() && prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID].isNullOrBlank()) {
+                prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID] = openRouterSecondaryModelId.trim()
+            }
+            if (!openRouterBackupModelId.isNullOrBlank() && prefs[Keys.OPENROUTER_BACKUP_MODEL_ID].isNullOrBlank()) {
+                prefs[Keys.OPENROUTER_BACKUP_MODEL_ID] = openRouterBackupModelId.trim()
+            }
+            if (!ttsProviderName.isNullOrBlank()) {
+                runCatching { TtsProviderType.valueOf(ttsProviderName) }.onSuccess {
+                    prefs[Keys.TTS_PROVIDER_TYPE] = it.name
+                }
+            }
+            if (!interruptPolicyName.isNullOrBlank()) {
+                runCatching { InterruptPolicy.valueOf(interruptPolicyName) }.onSuccess {
+                    prefs[Keys.INTERRUPT_POLICY] = it.name
+                }
+            }
+            if (!lowEndModeName.isNullOrBlank()) {
+                runCatching { LowEndModeOption.valueOf(lowEndModeName) }.onSuccess {
+                    prefs[Keys.LOW_END_MODE] = it.name
+                }
             }
         }
     }

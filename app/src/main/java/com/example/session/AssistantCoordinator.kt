@@ -1340,7 +1340,13 @@ class AssistantCoordinator(
             geminiModelId = (map["geminiModelId"] ?: map["selectedModel"]) as? String,
             groqModelId = (map["groqModelId"] ?: map["grokModelId"]) as? String,
             optionalModelId = map["optionalModelId"] as? String,
-            optionalProviderName = map["optionalProviderName"] as? String
+            optionalProviderName = map["optionalProviderName"] as? String,
+            openRouterModelId = map["openRouterModelId"] as? String,
+            openRouterSecondaryModelId = map["openRouterSecondaryModelId"] as? String,
+            openRouterBackupModelId = map["openRouterBackupModelId"] as? String,
+            ttsProviderName = map["ttsProviderType"] as? String,
+            interruptPolicyName = map["interruptPolicy"] as? String,
+            lowEndModeName = map["lowEndModeOption"] as? String
         )
     }
 

@@ -726,4 +726,46 @@ class MasterUpgradeTenXVerificationTest {
         assertTrue(summary.contains("2.0 KB"))
         assertTrue(summary.contains("image/jpeg"))
     }
+
+    // GROUP Q: REAL GOOGLE-SERVICES.JSON FIREBASE RTDB & AUTH CONFIG + REMOTE SETTINGS PATCH
+    @Test
+    fun `group Q - google-services initializes earn-money-e8092 RTDB app and merges non-secret OpenRouter settings`() = runTest {
+        val app = com.google.firebase.FirebaseApp.getApps(context).firstOrNull()
+            ?: com.google.firebase.FirebaseApp.initializeApp(context)
+        assertNotNull("FirebaseApp must initialize from app/google-services.json", app)
+        assertEquals("earn-money-e8092", app!!.options.projectId)
+
+        firebaseManager.refreshLocalModeStatus(cloudSyncEnabled = true)
+        val status = firebaseManager.status.value
+        assertTrue(status.isFirebaseAppInitialized)
+        assertEquals("earn-money-e8092", status.firebaseProjectId)
+        assertEquals("https://earn-money-e8092-default-rtdb.firebaseio.com", status.configuredDatabaseUrl)
+
+        val settingsRepo = SettingsRepository(context)
+        settingsRepo.applyRemoteSettingsPatch(
+            userPreferredName = "শাহী",
+            responseStyleName = "CONCISE",
+            autoSpeak = true,
+            primaryProviderName = "OPENROUTER",
+            fallbackProviderName = "NONE",
+            geminiModelId = null,
+            groqModelId = null,
+            optionalModelId = null,
+            optionalProviderName = null,
+            openRouterModelId = "qwen/qwen-2.5-72b-instruct:free",
+            openRouterSecondaryModelId = "meta-llama/llama-3.3-70b-instruct:free",
+            openRouterBackupModelId = "google/gemini-2.0-flash-exp:free",
+            ttsProviderName = "CARTESIA",
+            interruptPolicyName = "EXPLICIT_STOP_ONLY",
+            lowEndModeName = "FORCE_LOW"
+        )
+        val merged = settingsRepo.settingsFlow.first()
+        assertEquals("শাহী", merged.userPreferredName)
+        assertEquals("qwen/qwen-2.5-72b-instruct:free", merged.openRouterModelId)
+        assertEquals("meta-llama/llama-3.3-70b-instruct:free", merged.openRouterSecondaryModelId)
+        assertEquals("google/gemini-2.0-flash-exp:free", merged.openRouterBackupModelId)
+        assertEquals(TtsProviderType.CARTESIA, merged.ttsProviderType)
+        assertEquals(InterruptPolicy.EXPLICIT_STOP_ONLY, merged.interruptPolicy)
+        assertEquals(LowEndModeOption.FORCE_LOW, merged.lowEndModeOption)
+    }
 }
