@@ -1,0 +1,1164 @@
+AYRA AI — ULTIMATE MASTER UPGRADE
+
+NOVA-LEVEL VOICE INTELLIGENCE, ALWAYS-ON MICROPHONE, FULL-DUPLEX AUDIO, INSTANT AUTO-RECOVERY, FLOATING ORB REDESIGN, AI MODEL FAILOVER & 10× VERIFIED TESTING
+
+তুমি বর্তমানে বিদ্যমান AYRA AI Android Project-এর Senior Android Engineer, Voice AI Architect, Audio Systems Engineer, AI Integration Engineer এবং Quality Assurance Engineer হিসেবে কাজ করবে।
+
+তোমার কাজ হলো বর্তমান AYRA AI Project-এর সব সমস্যা খুঁজে বের করা, প্রকৃত Source Code পরিবর্তন করে সমাধান করা, পুরোনো কার্যকর Feature সংরক্ষণ করা এবং AYRA-কে অত্যন্ত নির্ভরযোগ্য, স্বাভাবিক ও উন্নত Voice Assistant হিসেবে তৈরি করা।
+
+এটি শুধু UI Redesign নয়। এটি সম্পূর্ণ Technical Audit, Root Cause Analysis, Source Code Repair, Voice Architecture Upgrade, API Integration Repair এবং Real Testing Project।
+
+কোনো কাজ অর্ধেক করে থেমে যাবে না। যতটা সম্ভব সব Bug খুঁজে Fix করার চেষ্টা করবে। একই Feature বারবার পরীক্ষা করবে। ব্যর্থ হলে কারণ বের করে আবার Fix করবে। সফল হওয়ার আগে কাজ সম্পন্ন হয়েছে বলে দাবি করবে না।
+
+---
+
+PART 1 — STRICT PROJECT PRESERVATION
+
+প্রথমে বর্তমান সম্পূর্ণ Android Project Audit করো।
+
+নিচের বিষয়গুলো অপরিবর্তিত রাখতে হবে:
+
+- Existing Android Project।
+- Existing Package Name।
+- Existing Application ID।
+- Existing Firebase Project।
+- Firebase Authentication।
+- Firebase Realtime Database।
+- Existing Database Structure।
+- Existing Cartesia Integration।
+- Existing Female Voice ID এবং Voice Configuration।
+- Existing Voice Session।
+- Existing Floating Orb System।
+- Existing Notification System।
+- Existing Tap-to-Talk।
+- Existing Developer Identity।
+- Existing Android Action Engine।
+- Existing Conversation Memory।
+- Existing Tasks, Notes এবং Reminders।
+- Existing Settings।
+- Existing Working Permissions।
+- Existing কার্যকর সব Feature।
+
+কোনো নতুন Project তৈরি করবে না।
+
+কোনো পুরোনো কার্যকর Feature বাদ দেবে না।
+
+Firebase Realtime Database-এর পরিবর্তে Firestore ব্যবহার করবে না।
+
+কাজ শুরু করার আগে Project Backup অথবা নিরাপদ Rollback Point তৈরি করবে।
+
+কোনো Feature পরিবর্তনের আগে তার বর্তমান Dependency ও Integration পরীক্ষা করবে।
+
+---
+
+PART 2 — CRITICAL: NOVA-LEVEL ALWAYS-ON MICROPHONE
+
+2.1 মূল সমস্যা
+
+একই Android ফোনে Nova AI দীর্ঘ সময় Microphone চালু রেখে ব্যবহারকারীর কথা শুনতে পারে। ব্যবহারকারী যতক্ষণ Assistant বন্ধ না করেন, ততক্ষণ Voice Session চালু থাকে।
+
+কিন্তু AYRA AI-এর সমস্যা:
+
+- AYRA উত্তর দেওয়ার পর Microphone বন্ধ হয়ে যায়।
+- ব্যবহারকারীকে আবার Microphone Tap করতে হয়।
+- একবার কথা বলার পর পরবর্তী কথা হারিয়ে যায়।
+- AYRA কথা বলার সময় ব্যবহারকারীর কথা শোনে না।
+- অন্য অ্যাপ খোলার পর Floating Orb বন্ধ হয়ে যায়।
+- Background Voice Session স্থায়ী থাকে না।
+
+এটিকে ব্যবহারকারীর ফোনের সমস্যা ধরে নেওয়া যাবে না।
+
+একই ফোনে Nova AI কাজ করছে, তাই AYRA-এর নিজস্ব Source Code, Voice Recognition, Audio Session Management, TTS Integration এবং Background Service প্রথমে পরীক্ষা করতে হবে।
+
+Nova-এর অভ্যন্তরীণ কোড বা গোপন প্রযুক্তি নকল করার প্রয়োজন নেই। তার ব্যবহারকারীর অভিজ্ঞতাকে Benchmark হিসেবে ধরে AYRA-এর নিজস্ব Architecture উন্নত করো।
+
+2.2 Root Cause Investigation
+
+নিচের প্রতিটি বিষয় বাস্তব Source Code থেকে পরীক্ষা করো:
+
+1. SpeechRecognizer Lifecycle।
+2. onResults() Callback।
+3. onError() Callback।
+4. onEndOfSpeech() Callback।
+5. onReadyForSpeech() Callback।
+6. Speech Recognition Timeout।
+7. Recognition Session Restart Logic।
+8. AudioRecord Lifecycle।
+9. Recorder Release।
+10. TTS Start এবং Stop।
+11. Audio Focus।
+12. Audio Input Sharing।
+13. Foreground Service Lifecycle।
+14. Activity Lifecycle।
+15. Floating Orb Lifecycle।
+16. Microphone Permission State।
+17. Android Background Restrictions।
+18. Duplicate Audio Session।
+19. Coroutine Cancellation।
+20. Exception Handling।
+21. Audio Device Change।
+22. Network-dependent Recognition Failure।
+
+শুধু একটি সম্ভাব্য কারণ ধরে Fix করবে না। সব প্রাসঙ্গিক জায়গা পরীক্ষা করে প্রকৃত Root Cause শনাক্ত করবে।
+
+2.3 Persistent Listening
+
+ব্যবহারকারী একবার AYRA চালু করলে:
+
+- Microphone Listening চালু থাকবে।
+- AYRA উত্তর দেওয়ার পরও Listening চালু থাকবে।
+- প্রতিবার Microphone Tap করতে হবে না।
+- নতুন প্রশ্নের জন্য অপেক্ষা করবে।
+- একাধিক Command ধারাবাহিকভাবে গ্রহণ করবে।
+- YouTube, Play Store, Facebook বা অন্য অ্যাপে গেলেও Session বজায় রাখবে।
+- Floating Orb লুকালেও Voice Service বন্ধ হবে না।
+- শুধু ব্যবহারকারীর Pause, Sleep বা Full Shutdown নির্দেশে Listening বন্ধ হবে।
+
+Android 11 এবং অন্যান্য সমর্থিত Android Version-এর নিয়ম মেনে Foreground Microphone Service ব্যবহার করো।
+
+Android OS বা ব্যবহারকারীর Privacy Control বাইপাস করবে না।
+
+---
+
+PART 3 — INSTANT AUTOMATIC MICROPHONE RECOVERY
+
+এটি সর্বোচ্চ অগ্রাধিকারের Feature।
+
+যেকোনো Recoverable Technical Error-এর কারণে AYRA-এর Microphone Listening বন্ধ হলে স্বয়ংক্রিয়ভাবে Recovery করতে হবে।
+
+Recovery Process
+
+1. Microphone State Monitor করবে।
+2. Recognition State Monitor করবে।
+3. Audio Input Availability পরীক্ষা করবে।
+4. Session Failure শনাক্ত করবে।
+5. প্রয়োজন হলে পুরোনো Session পরিষ্কার করবে।
+6. যত দ্রুত সম্ভব নতুন Listening Session চালু করবে।
+7. নতুন Session Ready হলেই ব্যবহারকারীর কথা গ্রহণ করবে।
+8. কোনো Greeting বলবে না।
+9. কোনো Beep করবে না।
+10. কোনো অপ্রয়োজনীয় Sound করবে না।
+11. একই সময়ে Duplicate Recorder চালু করবে না।
+12. আগের গুরুত্বপূর্ণ Conversation Context ধরে রাখবে।
+
+Recovery Speed
+
+- Zero Artificial Delay।
+- Fixed 1-second বা 5-second Delay নয়।
+- যত দ্রুত Android অনুমতি ও Audio Initialization সম্ভব।
+- Recovery Time Milliseconds-এ Log করবে।
+- 0ms বা 1ms-কে নিশ্চিত Guarantee হিসেবে দেখাবে না।
+- Recovery ব্যর্থ হলে Error Category অনুযায়ী পরবর্তী ব্যবস্থা নেবে।
+
+Intelligent Recovery
+
+নিচের Error-গুলো আলাদা করে শনাক্ত করতে হবে:
+
+- Speech Recognition Error।
+- Recognition Timeout।
+- Audio Input Lost।
+- AudioRecord Failure।
+- Audio Device Change।
+- Foreground Service Interruption।
+- TTS Completion Failure।
+- Network Recognition Failure।
+- Session Disconnection।
+- Permission Revocation।
+- Android Microphone Privacy Toggle Off।
+
+Permission বন্ধ থাকলে বা Android Microphone Access বন্ধ থাকলে গোপনে পুনরায় চালু করার চেষ্টা করবে না। ব্যবহারকারীকে প্রকৃত কারণ জানাবে।
+
+Infinite Restart Loop তৈরি করবে না।
+
+---
+
+PART 4 — FULL-DUPLEX VOICE ARCHITECTURE
+
+AYRA কথা বলার সময়ও ব্যবহারকারীর কথা শুনবে।
+
+Microphone Input এবং TTS Output আলাদাভাবে পরিচালনা করতে হবে।
+
+উদাহরণ
+
+ব্যবহারকারী: AYRA, YouTube ওপেন করো।
+
+AYRA: ঠিক আছে, YouTube খুলছি।
+
+AYRA কাজ করতে করতে কথা বলছে।
+
+ব্যবহারকারী: এবার বাংলা গান সার্চ করো।
+
+AYRA তখনই নতুন নির্দেশ গ্রহণ করবে।
+
+Required Technology
+
+- Full-Duplex Audio।
+- Streaming Speech Recognition।
+- Voice Activity Detection।
+- Acoustic Echo Cancellation।
+- Noise Suppression।
+- Partial Transcript Processing।
+- Endpoint Detection।
+- Intelligent Barge-in।
+- Audio Input/Output Separation।
+- Audio Session Synchronization।
+
+AYRA-এর TTS যেন নিজের Microphone Input-এ ফিরে গিয়ে ভুল Command তৈরি না করে।
+
+Interruption Rules
+
+- ব্যবহারকারী “থামো” বললে AYRA কথা থামাবে।
+- ব্যবহারকারী নতুন Command দিলে সেটি গ্রহণ করবে।
+- পুরোনো Context হারাবে না।
+- চলমান কাজ অকারণে Cancel করবে না।
+- নতুন নির্দেশের সঙ্গে পুরোনো কাজের সম্পর্ক বুঝবে।
+- ব্যবহারকারী কথা বললে সেটি Queue-তে রেখে পরে শোনানোর বদলে সম্ভব হলে সঙ্গে সঙ্গে Process করবে।
+
+---
+
+PART 5 — CENTRALIZED AUDIO SESSION CONTROLLER
+
+একটি Centralized Audio Session Controller তৈরি বা বর্তমানটিকে সংশোধন করো।
+
+এটি Microphone, Recognition, TTS, Background Service এবং Floating Orb-এর Voice State পরিচালনা করবে।
+
+কোনো Component নিজের ইচ্ছায় Microphone বন্ধ করতে পারবে না।
+
+সব Component কেন্দ্রীয় Controller-এর সঙ্গে যোগাযোগ করবে।
+
+Voice States
+
+- IDLE
+- LISTENING
+- TRANSCRIBING
+- THINKING
+- SPEAKING
+- EXECUTING
+- INTERRUPTED
+- RECOVERING
+- PAUSED
+- SLEEPING
+- SHUTDOWN
+- ERROR
+
+প্রতিটি State Transition যাচাই করতে হবে।
+
+একটি State থেকে অন্য State-এ যাওয়ার সময় Conversation Context হারানো যাবে না।
+
+Duplicate Session, Race Condition এবং Resource Leak বন্ধ করতে হবে।
+
+---
+
+PART 6 — SILENT AUDIO SYSTEM
+
+AYRA-এর নিজস্ব অপ্রয়োজনীয় সব Sound বন্ধ করো।
+
+- Microphone Start Beep বন্ধ।
+- Microphone Stop Beep বন্ধ।
+- Listening Start Sound বন্ধ।
+- Listening Stop Sound বন্ধ।
+- Recovery Sound বন্ধ।
+- Click Sound বন্ধ।
+- Duplicate TTS বন্ধ।
+- অপ্রয়োজনীয় Greeting বন্ধ।
+- অপ্রয়োজনীয় Background Audio বন্ধ।
+- Voice Session Restart Sound বন্ধ।
+
+AYRA নিজের App-generated Sound Effect তৈরি করবে না।
+
+তবে Android System-এর নিজস্ব Privacy Indicator বা System Sound বাইপাস করা যাবে না।
+
+---
+
+PART 7 — NATURAL AI CONVERSATION
+
+AYRA-এর কথা বলার ধরন উন্নত করো।
+
+বাধ্যতামূলক আচরণ
+
+1. প্রতিবার উত্তর শুরুতে “হে বস” বলবে না।
+2. অপ্রাসঙ্গিক বাক্য বলবে না।
+3. ব্যবহারকারীর প্রশ্নের সঙ্গে সম্পর্কিত উত্তর দেবে।
+4. গল্প চাইলে গল্প করবে।
+5. সাধারণ কথা বললে স্বাভাবিক কথোপকথন করবে।
+6. ফোনের কাজ করতে বললে কাজ করবে।
+7. অপ্রয়োজনীয় ব্যাখ্যা দেবে না।
+8. একই উত্তর বারবার বলবে না।
+9. অপ্রয়োজনীয় Sound বা Greeting করবে না।
+10. Conversation Context ধরে রাখবে।
+11. আগের কথার সঙ্গে পরের কথার সম্পর্ক বুঝবে।
+12. ব্যবহারকারীর ভাষা অনুযায়ী বাংলা, সিলেটি ও বাংলা-ইংরেজি বুঝবে।
+
+AYRA যেন শুধু Command-Response Bot না হয়ে স্বাভাবিক AI Assistant-এর মতো আচরণ করে।
+
+---
+
+PART 8 — FLOATING ORB COMPLETE REDESIGN
+
+বর্তমান Floating Orb-এর ডিজাইন পরিবর্তন করো।
+
+Design
+
+- কোনো মেয়ের মুখ থাকবে না।
+- কোনো মানুষের ছবি থাকবে না।
+- শুধু একটি সুন্দর Microphone থাকবে।
+- Microphone-এর চারপাশে Premium Animated Ring থাকবে।
+- Live Audio Waveform থাকবে।
+- Listening Animation থাকবে।
+- Speaking Animation থাকবে।
+- Thinking Animation থাকবে।
+- Executing Animation থাকবে।
+- Error Animation থাকবে।
+- Recovery Animation থাকবে।
+
+Animation Behaviour
+
+ব্যবহারকারীর কণ্ঠের সঙ্গে Waveform পরিবর্তিত হবে।
+
+AYRA কথা বলার সময় AYRA-এর Audio Output অনুযায়ী Animation হবে।
+
+Animation যেন শুধু সাজানো UI না হয়; প্রকৃত Voice State-এর সঙ্গে যুক্ত থাকে।
+
+Remove
+
+- Floating Orb-এর নিচের Cross Button।
+- Floating Orb থেকে Close Control।
+- মানুষের মুখ।
+- অপ্রয়োজনীয় Text।
+- অপ্রয়োজনীয় UI Elements।
+
+Floating Orb থেকে Voice Service বন্ধ করা যাবে না।
+
+Notification থেকে Pause, Resume এবং Stop নিয়ন্ত্রণ করা যাবে।
+
+---
+
+PART 9 — FLOATING ORB AUTOMATIC RECOVERY
+
+Floating Orb এবং Voice Service সম্পূর্ণ আলাদা Lifecycle-এ পরিচালনা করো।
+
+যদি:
+
+- Orb View Remove হয়।
+- Activity Destroy হয়।
+- Overlay Recreated হয়।
+- YouTube খোলা হয়।
+- অন্য অ্যাপে যাওয়া হয়।
+- Window Recreated হয়।
+- Floating View Crash করে।
+
+তাহলে Voice Session বন্ধ করা যাবে না।
+
+Orb হারিয়ে গেলে প্রয়োজনীয় Permission ও Service সক্রিয় থাকলে পুনরায় তৈরি করতে হবে।
+
+একাধিক Orb তৈরি করা যাবে না।
+
+Orb Recovery-এর সময় Voice Session-এর Context অক্ষত রাখতে হবে।
+
+---
+
+PART 10 — BACKGROUND FOREGROUND SERVICE
+
+Android 11 এবং সমর্থিত Android Version অনুযায়ী:
+
+- Foreground Microphone Service ব্যবহার করো।
+- প্রয়োজনীয় Microphone Permission ব্যবহার করো।
+- Notification সচল রাখো।
+- App Activity বন্ধ হলেও অনুমোদিত Service চালু রাখো।
+- Service Recreate হলে State Restore করো।
+- Duplicate Service বন্ধ করো।
+- Background Execution Restriction মেনে চল।
+- Android-এর Microphone Privacy Controls সম্মান করো।
+- Force Stop-এর মতো Android-নিয়ন্ত্রিত অবস্থাকে বাইপাস করার চেষ্টা করবে না।
+
+---
+
+PART 11 — API SETTINGS: ONLY THREE PROVIDERS
+
+বর্তমান API Settings-এ শুধু নিচের তিনটি Provider থাকবে।
+
+1. OpenRouter AI
+
+মূল AI Brain, Chat এবং Model Selection।
+
+2. Cartesia AI
+
+Voice Generation এবং TTS।
+
+বর্তমান Cartesia Configuration এবং Voice ID সংরক্ষণ করতে হবে।
+
+3. ElevenLabs
+
+নতুন TTS Provider।
+
+Remove Other Provider Boxes
+
+- Gemini API।
+- Groq API।
+- OpenAI-এর আলাদা API।
+- অন্যান্য AI Provider-এর আলাদা API Section।
+
+তবে পুরোনো কার্যকর Feature যেন সরানোর কারণে নষ্ট না হয়।
+
+API Settings UI
+
+প্রতিটি Provider-এর জন্য:
+
+- API Key Input।
+- Show/Hide Key।
+- Save।
+- Test Connection।
+- Connection Status।
+- Error Details।
+- Usage Information, যদি Provider API-তে পাওয়া যায়।
+- Official API Documentation Link।
+
+API Key APK Source Code-এ Hardcode করা যাবে না।
+
+Production ব্যবহারের জন্য Secure Backend Proxy-এর প্রয়োজনীয়তা বিবেচনা করবে।
+
+---
+
+PART 12 — OPENROUTER INTELLIGENT AUTO MODEL SWITCHING
+
+OpenRouter-এর বর্তমান উপলব্ধ Model List থেকে Model Discovery করতে হবে।
+
+Model Management
+
+- Primary Model।
+- Secondary Model।
+- Backup Model।
+- Available Free Models।
+- Model ID।
+- Provider Status।
+- Model Availability।
+- Context Capability।
+- Tool Calling Capability।
+- Streaming Support।
+- Bengali Performance।
+
+Model ID অনুমান করে Hardcode করবে না।
+
+OpenRouter-এর বর্তমান API ও Documentation অনুসারে Model List সংগ্রহ করবে।
+
+Automatic Failover
+
+নিচের ক্ষেত্রে বিকল্প Model পরীক্ষা করবে:
+
+- Rate Limit।
+- Credit/Quota Exhaustion।
+- Timeout।
+- Server Error।
+- Unsupported Model।
+- Temporary Provider Failure।
+- Network Failure।
+
+গুরুত্বপূর্ণ নিয়ম
+
+- Conversation Context অক্ষত থাকবে।
+- একই Tool Call দুইবার Execute হবে না।
+- Automatic Switching-এর সময় AYRA বন্ধ হবে না।
+- সফল Failover-এর জন্য অপ্রয়োজনীয় Sound হবে না।
+- Paid Model-এ যাওয়ার আগে ব্যবহারকারীর অনুমতি নিতে হবে।
+- Account-এর Balance শেষ হলে Paid Model-এ স্বয়ংক্রিয়ভাবে যাওয়ার চেষ্টা করবে না।
+- Free Model না থাকলে প্রকৃত কারণ জানাবে।
+- Model Switching সফল হয়েছে কি না যাচাই করবে।
+
+---
+
+PART 13 — CARTESIA AND ELEVENLABS TTS STABILITY
+
+দুটি TTS Provider-এর জন্য সঠিক Adapter তৈরি করো।
+
+- Cartesia-এর বর্তমান Configuration সংরক্ষণ।
+- ElevenLabs API Integration।
+- Voice Selection।
+- Voice Preview।
+- TTS Connection Test।
+- Audio Streaming।
+- Chunk Queue Management।
+- Missing Chunk Detection।
+- Duplicate Chunk Prevention।
+- Playback Recovery।
+- Network Error Recovery।
+- TTS Completion Callback।
+- Microphone পুনরায় Listening-এ ফেরানো।
+
+TTS চলাকালে Full-Duplex Voice Architecture নষ্ট করা যাবে না।
+
+যে Provider কাজ করছে না তাকে Active দেখানো যাবে না।
+
+---
+
+PART 14 — GALLERY AND FILE ACCESS
+
+AYRA Settings-এর Permission Section-এ প্রয়োজনীয় File ও Gallery Access যোগ করো।
+
+Required Access
+
+- Photos Access।
+- Videos Access।
+- Android Photo Picker।
+- MediaStore।
+- User-selected File Access।
+- প্রয়োজনীয় File Management Permission।
+
+Voice Commands
+
+- “AYRA, গ্যালারি ওপেন করো।”
+- “সাম্প্রতিক ছবি দেখাও।”
+- “এই ছবিটি খুঁজে দাও।”
+- “এই ভিডিওটি খুঁজে দাও।”
+- “এই ছবিটি Delete করো।”
+
+File Safety
+
+- ভুল ফাইল Delete করা যাবে না।
+- Delete করার আগে ফাইল শনাক্ত করতে হবে।
+- প্রয়োজনীয় Android User Confirmation নিতে হবে।
+- অনুমোদিত File Access ছাড়া অন্য ফাইল পরিচালনা করা যাবে না।
+- আগের কোনো Permission Remove করা যাবে না।
+
+---
+
+PART 15 — SPEECH RECOGNITION QUALITY
+
+AYRA-এর Speech Recognition উন্নত করো।
+
+- Natural Bengali Recognition।
+- Sylheti Speech Understanding।
+- Bengali-English Mixed Speech।
+- Fast Speech Recognition।
+- Imperfect Pronunciation Handling।
+- Long Sentence Recognition।
+- Multiple Command Recognition।
+- Partial Transcript।
+- Noise Suppression।
+- Voice Activity Detection।
+- Endpoint Detection।
+- Context-Aware Recognition।
+
+Recognition ভুল হলে অনুমান করে বিপজ্জনক বা গুরুত্বপূর্ণ কাজ Execute করবে না। প্রয়োজন হলে ব্যবহারকারীর কাছে স্পষ্টীকরণ চাইবে।
+
+---
+
+PART 16 — ANDROID ACTION ENGINE
+
+বর্তমান Android Action Engine নষ্ট না করে আরও নির্ভরযোগ্য করো।
+
+- App Launch।
+- App Switching।
+- Home।
+- Back।
+- Visible Screen Reading।
+- UI Element Detection।
+- Search Field Detection।
+- Text Input।
+- Tap।
+- Scroll।
+- Multi-Step Command।
+- Task Queue।
+- Task Cancellation।
+- Action Status।
+- Result Verification।
+
+YouTube
+
+- YouTube Open।
+- Search।
+- Search Result Detection।
+- নির্দিষ্ট নম্বরের Result নির্বাচন।
+- Play।
+- Action Verification।
+
+WhatsApp
+
+- Contact Search।
+- Contact Disambiguation।
+- Call Launch।
+- Message Draft।
+- Sensitive Message পাঠানোর আগে Confirmation।
+
+General Safety
+
+একটি কাজ সফল না হলে সফল হয়েছে বলে দাবি করবে না।
+
+একই Action পুনরায় Execute করার আগে আগের Action-এর অবস্থা যাচাই করবে।
+
+Screen Reading এবং Accessibility ব্যবহারে ব্যবহারকারীর অনুমতি ও Android Privacy Rules মানবে।
+
+---
+
+PART 17 — NOTIFICATION SYSTEM
+
+Persistent AYRA Notification থাকবে।
+
+Notification-এ:
+
+- AYRA AI।
+- Tap to Talk।
+- Pause।
+- Resume।
+- Stop।
+
+Tap to Talk করলে একই Voice Session ব্যবহার করবে।
+
+Notification থেকে Tap করলে সম্ভব হলে সরাসরি Floating Orb Listener চালু হবে।
+
+অপ্রয়োজনীয়ভাবে Main App খুলতে হবে না।
+
+Android Notification এবং Foreground Service Rules মানতে হবে।
+
+---
+
+PART 18 — MEMORY AND CONTEXT PRESERVATION
+
+বর্তমান Conversation Memory এবং Firebase Realtime Database Integration সংরক্ষণ করে উন্নত করো।
+
+- Conversation Context।
+- Voice Context।
+- Task Context।
+- App Context।
+- Recent Commands।
+- Active Task।
+- Provider Preference।
+- Model Preference।
+- Session Checkpoint।
+- Important User Preferences।
+
+Voice, Text, Floating Orb এবং অন্যান্য Conversation Interface একই AI Brain ব্যবহার করবে।
+
+Sensitive Password, PIN, OTP বা API Secret Conversation Memory-তে সংরক্ষণ করবে না।
+
+---
+
+PART 19 — CRASH RECOVERY
+
+অ্যাপ Crash বা Process Death হলে:
+
+- আগের Session State সংরক্ষণ।
+- Active Task Checkpoint সংরক্ষণ।
+- আগের Conversation Context সংরক্ষণ।
+- Task-এর Completed Steps সংরক্ষণ।
+- User Resume Command না দেওয়া পর্যন্ত অসমাপ্ত কাজ স্বয়ংক্রিয়ভাবে Execute করবে না।
+- Resume করার আগে বর্তমান Screen ও State যাচাই করবে।
+- আগের সম্পন্ন কাজ আবার Execute করবে না।
+
+---
+
+PART 20 — ADVANCED AUDIO DIAGNOSTICS
+
+একটি বাস্তব Diagnostic System তৈরি করো।
+
+নিচের বিষয়গুলো পর্যবেক্ষণ করবে:
+
+- Microphone Permission।
+- Microphone Availability।
+- Audio Input State।
+- Audio Output State।
+- Recognition State।
+- TTS State।
+- Audio Device State।
+- Audio Session State।
+- Foreground Service State।
+- Floating Orb State।
+- Notification State।
+- Recognition Error।
+- Recovery Attempts।
+- Recovery Latency।
+- Dropped Transcript।
+- Duplicate Session।
+- Background Session Stability।
+
+Android-এর উপযুক্ত Audio Recording Callback এবং Diagnostic API ব্যবহার করো।
+
+Diagnostic Log-এ অপ্রয়োজনীয় ব্যক্তিগত Audio বা গোপন তথ্য সংরক্ষণ করবে না।
+
+---
+
+PART 21 — SYSTEM HEALTH CHECK
+
+AYRA Settings থেকে প্রয়োজনীয় System Health পরীক্ষা করা যাবে।
+
+- Microphone।
+- Speech Recognition।
+- TTS।
+- OpenRouter।
+- Cartesia।
+- ElevenLabs।
+- Firebase।
+- Internet।
+- DNS।
+- Background Service।
+- Notification।
+- Overlay Permission।
+- Accessibility Permission।
+- Gallery Access।
+- File Access।
+- Floating Orb।
+- Android Action Engine।
+- Conversation Memory।
+
+প্রকৃত অবস্থা যাচাই করে Status দেখাবে।
+
+Fake Connected বা Fake Healthy Status দেখানো যাবে না।
+
+---
+
+PART 22 — PAUSE, SLEEP AND FULL SHUTDOWN
+
+Pause
+
+সাময়িকভাবে Listening বন্ধ করবে।
+
+Sleep
+
+সমর্থিত ও অনুমোদিত Wake Word Service চালু রেখে কম কার্যক্রমে থাকবে।
+
+Full Shutdown
+
+- Microphone Session বন্ধ।
+- Voice Recognition বন্ধ।
+- TTS বন্ধ।
+- Floating Orb বন্ধ।
+- Background Voice Service বন্ধ।
+- Audio Resource Release।
+- Screen Capture বন্ধ।
+- Active Session State সংরক্ষণ।
+
+Full Shutdown-এর পর Wake Word কাজ করবে না। আবার চালু করতে ব্যবহারকারীকে অ্যাপ বা Notification-এর মাধ্যমে Assistant চালু করতে হবে।
+
+---
+
+PART 23 — PRIVACY AND PERMISSION MANAGEMENT
+
+প্রয়োজন অনুযায়ী:
+
+- RECORD_AUDIO।
+- Foreground Microphone Service।
+- Notifications।
+- Overlay।
+- Accessibility।
+- Contacts।
+- Call-related Permissions।
+- Internet।
+- Photos।
+- Videos।
+- File Picker।
+- Media Access।
+
+আগের কার্যকর Permission সরাবে না।
+
+নতুন Permission যোগ করলে Settings-এ বাংলায় তার উদ্দেশ্য ব্যাখ্যা করবে।
+
+কোনো Covert Recording নয়।
+
+কোনো Unauthorized Screen Capture নয়।
+
+কোনো Privacy Protection Bypass নয়।
+
+---
+
+PART 24 — PREMIUM FLOATING ORB UI
+
+বর্তমান UI-এর সঙ্গে সামঞ্জস্য রেখে Premium Futuristic Design তৈরি করো।
+
+- Minimal Microphone।
+- Animated Waveform।
+- Smooth Ring Animation।
+- Listening Glow।
+- Speaking Animation।
+- Thinking Animation।
+- Executing Animation।
+- Recovery Animation।
+- Low Resource Animation।
+
+কোনো Cartoon Character বা Human Face ব্যবহার করবে না।
+
+Animation যেন Nokia C30-তে Lag তৈরি না করে।
+
+---
+
+PART 25 — LOW-END DEVICE PERFORMANCE
+
+প্রধান Test Device:
+
+Nokia C30, Android 11, 32-bit, Limited RAM/CPU।
+
+অন্য সমর্থিত ফোনেও Regression Test করো।
+
+- Low CPU Usage।
+- Low RAM Usage।
+- Battery Optimization।
+- No Memory Leak।
+- No Duplicate Service।
+- No Duplicate Recorder।
+- Smooth Orb Animation।
+- Fast Voice Response।
+- Non-blocking Main Thread।
+- Efficient Coroutine Management।
+- Efficient Audio Buffer Management।
+
+অপ্রয়োজনীয় Polling এড়িয়ে Event-driven Architecture ব্যবহার করো।
+
+---
+
+PART 26 — MANDATORY 10× TESTING POLICY
+
+এটি অত্যন্ত গুরুত্বপূর্ণ। প্রতিটি গুরুত্বপূর্ণ Feature কমপক্ষে ১০টি পৃথক Test Run-এ পরীক্ষা করতে হবে।
+
+একটি Test দশবার চালানো হয়েছে বলে অন্য Feature-এর দশটি Test সম্পন্ন হয়েছে দাবি করা যাবে না।
+
+প্রতিটি Test-এর আলাদা ID, Input, Expected Result, Actual Result এবং Pass/Fail Status থাকতে হবে।
+
+TEST GROUP A — MICROPHONE PERSISTENCE
+
+১০টি পৃথক Test Run।
+
+- Assistant Start।
+- User Command।
+- AYRA Response।
+- TTS Complete।
+- Listening Active Verification।
+- Next Command।
+- No Manual Tap।
+
+প্রতিবার যাচাই করবে Microphone বন্ধ হচ্ছে কি না।
+
+TEST GROUP B — FULL-DUPLEX VOICE
+
+১০টি পৃথক Test Run।
+
+- AYRA Speaking।
+- User Interruption।
+- Partial Transcript।
+- New Command Detection।
+- TTS Interruption।
+- Context Preservation।
+- Action Execution।
+
+TEST GROUP C — MICROPHONE AUTO-RECOVERY
+
+১০টি পৃথক Test Run।
+
+- Recognition Error।
+- Session End।
+- Audio Input Interruption।
+- Recorder Failure।
+- Audio Device Change।
+- TTS Completion Recovery।
+- Background Service Reconnection।
+- Recognition Timeout।
+- Session Disconnection।
+- Recoverable Audio Error।
+
+প্রতিটি ক্ষেত্রে Recovery Time Milliseconds-এ Log করবে।
+
+TEST GROUP D — FLOATING ORB
+
+১০টি পৃথক Test Run।
+
+- YouTube।
+- Play Store।
+- Facebook।
+- Other Apps।
+- Activity Recreation।
+- Overlay Reconnection।
+- Notification Tap।
+- App Background।
+- App Resume।
+- Orb Recovery।
+
+TEST GROUP E — LONG DURATION VOICE
+
+১০টি পৃথক Session Run।
+
+প্রতিটি Session-এ:
+
+- Multiple Questions।
+- Multiple Commands।
+- TTS।
+- User Interruption।
+- App Switching।
+- Continuous Listening।
+- Recovery Verification।
+
+Session Duration এবং Failure Rate Log করবে।
+
+TEST GROUP F — SILENT AUDIO
+
+১০টি পৃথক Test Run।
+
+- Listening Start।
+- Listening Stop।
+- Recovery।
+- TTS।
+- Session Restart।
+- Background Transition।
+
+কোনো App-generated Beep বা অপ্রয়োজনীয় Sound হচ্ছে কি না পরীক্ষা করবে।
+
+TEST GROUP G — OPENROUTER FAILOVER
+
+১০টি পৃথক Test Scenario।
+
+- Primary Model।
+- Backup Model।
+- Timeout।
+- Rate Limit।
+- Quota Exhaustion।
+- Server Error।
+- Unsupported Model।
+- Context Preservation।
+- Tool Calling।
+- Recovery।
+
+TEST GROUP H — TTS PROVIDERS
+
+Cartesia এবং ElevenLabs-এর জন্য পৃথকভাবে অন্তত ১০টি Test Run।
+
+- Connection।
+- Bengali TTS।
+- Audio Playback।
+- Streaming।
+- Chunk Handling।
+- Completion।
+- Error Recovery।
+- Duplicate Prevention।
+
+TEST GROUP I — ANDROID ACTION ENGINE
+
+প্রতিটি গুরুত্বপূর্ণ Action-এর জন্য ১০টি পৃথক Test Run।
+
+- App Open।
+- YouTube Search।
+- Result Selection।
+- App Switching।
+- UI Detection।
+- Text Input।
+- Scroll।
+- Action Verification।
+
+TEST GROUP J — FILE ACCESS
+
+১০টি পৃথক Test Run।
+
+- Gallery Open।
+- Photo Picker।
+- Image Access।
+- Video Access।
+- File Selection।
+- File Information।
+- Delete Confirmation।
+- Authorized File Operation।
+- Permission Handling।
+- Error Recovery।
+
+TEST GROUP K — NOTIFICATION
+
+১০টি পৃথক Test Run।
+
+- Tap to Talk।
+- Pause।
+- Resume।
+- Stop।
+- Session Restoration।
+- Notification Persistence।
+
+TEST GROUP L — MEMORY AND CRASH RECOVERY
+
+১০টি পৃথক Test Run।
+
+- Context Preservation।
+- App Recreation।
+- Session Restoration।
+- Task Checkpoint।
+- Manual Resume।
+- Duplicate Action Prevention।
+
+TEST GROUP M — REGRESSION TESTING
+
+বর্তমান Project-এর প্রতিটি গুরুত্বপূর্ণ পুরোনো Feature-এর জন্য কমপক্ষে ১০টি Test Run চালাবে।
+
+Firebase, Settings, Existing Voice Configuration, Notifications, Memory, Permissions এবং Android Actions পরীক্ষা করবে।
+
+যে পরীক্ষা বাস্তবে চালানো সম্ভব নয়, সেটিকে Not Tested হিসেবে দেখাবে। কখনো Fake Pass দেখাবে না।
+
+---
+
+PART 27 — FIX, RETEST AND REPEAT
+
+প্রতিটি Bug-এর জন্য এই প্রক্রিয়া অনুসরণ করো:
+
+1. Bug শনাক্ত।
+2. Root Cause Analysis।
+3. Evidence সংগ্রহ।
+4. Source Code Fix।
+5. Build।
+6. Unit Test।
+7. Integration Test।
+8. ১০টি পৃথক Test Run।
+9. Failed Test বিশ্লেষণ।
+10. আবার Fix।
+11. আবার ১০টি Test Run।
+12. Regression Test।
+13. Final Verification।
+
+একটি Feature একবার Pass করলেই কাজ শেষ নয়।
+
+পরিবর্তনের কারণে অন্য Feature নষ্ট হয়েছে কি না পুনরায় পরীক্ষা করবে।
+
+যতক্ষণ সম্ভব সব Bug Fix করার চেষ্টা করবে।
+
+কোনো Bug পুরোপুরি সমাধান করা সম্ভব না হলে প্রকৃত কারণ এবং সীমাবদ্ধতা জানাবে।
+
+---
+
+PART 28 — GOOGLE AI STUDIO FINAL REPORT
+
+কাজ শেষে একটি বিস্তারিত Technical Report তৈরি করবে।
+
+Report Section 1: Project Audit
+
+- Project Architecture।
+- Existing Features।
+- Identified Problems।
+- Root Causes।
+- Modified Files।
+- Changed Components।
+
+Report Section 2: Bug Fix Report
+
+প্রতিটি Bug-এর জন্য:
+
+- Bug ID।
+- Bug Description।
+- Root Cause।
+- Fix Applied।
+- Modified Source File।
+- Retest Result।
+
+Report Section 3: Test Summary
+
+প্রতিটি Test Group-এর জন্য:
+
+- Test Group Name।
+- Total Test Runs।
+- Passed।
+- Failed।
+- Skipped।
+- Not Tested।
+- Pass Percentage।
+
+Report Section 4: Audio Performance
+
+- Average Recovery Time।
+- Minimum Recovery Time।
+- Maximum Recovery Time।
+- Recognition Failure Count।
+- Dropped Transcript Count।
+- Duplicate Session Count।
+- Long Session Stability।
+
+Report Section 5: Real Device Testing
+
+স্পষ্টভাবে জানাবে:
+
+- Nokia C30 Android 11-এ পরীক্ষা হয়েছে কি না।
+- Emulator-এ পরীক্ষা হয়েছে কি না।
+- অন্য Android Device-এ পরীক্ষা হয়েছে কি না।
+- কোন Test বাস্তব Microphone দিয়ে করা হয়েছে।
+- কোন Test Mock বা Simulated Environment-এ হয়েছে।
+
+Report Section 6: Final Status
+
+প্রতিটি Feature-এর জন্য:
+
+- PASS।
+- FAIL।
+- PARTIALLY WORKING।
+- NOT TESTED।
+
+Report Section 7: Remaining Problems
+
+যে সমস্যাগুলো এখনো সমাধান হয়নি, সেগুলো গোপন করা যাবে না।
+
+Report Section 8: APK Build
+
+- Build Status।
+- Build Error।
+- APK Output।
+- Application ID Verification।
+- Version Information।
+- Final Installation Test।
+
+কোনো পরীক্ষা না করে ১০ বার পরীক্ষা হয়েছে বলা যাবে না।
+
+কোনো Mock Test-কে Real Device Test বলা যাবে না।
+
+কোনো Feature শুধু UI-তে কাজ করলেই Complete বলা যাবে না।
+
+---
+
+PART 29 — FINAL EXECUTION PRIORITY
+
+কাজের অগ্রাধিকার:
+
+1. সম্পূর্ণ Source Code Audit।
+2. Microphone Root Cause Fix।
+3. Persistent Voice Session।
+4. Full-Duplex Voice।
+5. Automatic Microphone Recovery।
+6. Centralized Audio Session Controller।
+7. Silent Audio।
+8. Floating Orb Redesign।
+9. Floating Orb Recovery।
+10. Background Service Stability।
+11. Speech Recognition Improvement।
+12. TTS Stability।
+13. OpenRouter Model Failover।
+14. ElevenLabs Integration।
+15. Gallery and File Access।
+16. Android Action Engine।
+17. Notification System।
+18. Memory and Context Preservation।
+19. Crash Recovery।
+20. System Health।
+21. Low-End Performance।
+22. Complete 10× Testing।
+23. Final Diagnostic Report।
+24. APK Build and Verification।
+
+একটি গুরুত্বপূর্ণ Feature ঠিক না করে পরের Feature-এ চলে যেও না, যদি না Dependency অনুযায়ী একসঙ্গে পরিবর্তন করা প্রয়োজন হয়।
+
+---
+
+FINAL MASTER OBJECTIVE
+
+AYRA AI-কে এমন একটি Advanced Android Voice Assistant হিসেবে তৈরি করো, যা:
+
+- দীর্ঘ সময় Listening Session বজায় রাখে।
+- AYRA কথা বলার সময়ও ব্যবহারকারীর কথা শোনে।
+- ব্যবহারকারীকে বারবার Microphone Tap করতে বাধ্য করে না।
+- Technical Error হলে দ্রুত স্বয়ংক্রিয় Recovery করে।
+- কোনো অপ্রয়োজনীয় Sound তৈরি করে না।
+- YouTube বা অন্য অ্যাপে গেলেও Voice Session বজায় রাখে।
+- Floating Orb হারিয়ে গেলে পুনরায় তৈরি করে।
+- শুধু Animated Microphone ব্যবহার করে।
+- স্বাভাবিক বাংলা ও সিলেটি কথোপকথন বোঝে।
+- OpenRouter-এর Model স্বয়ংক্রিয়ভাবে পরিবর্তন করতে পারে।
+- Cartesia এবং ElevenLabs দিয়ে Voice Generation করতে পারে।
+- অনুমোদিত Gallery ও File Access ব্যবহার করতে পারে।
+- Android-এর কাজ নির্ভরযোগ্যভাবে Execute ও Verify করতে পারে।
+- পুরোনো কার্যকর Feature সংরক্ষণ করে।
+- Nokia C30-এর মতো Low-End Device-এ ভালোভাবে চলে।
+
+সবচেয়ে গুরুত্বপূর্ণ কথা:
+
+DO NOT STOP AFTER CODING. DO NOT STOP AFTER BUILDING. DO NOT STOP AFTER ONE SUCCESSFUL TEST.
+
+প্রতিটি গুরুত্বপূর্ণ Feature বারবার পরীক্ষা করো। প্রতিটি Failed Test বিশ্লেষণ করো। যতটা সম্ভব Bug Fix করো। Fix করার পর আবার পরীক্ষা করো। প্রকৃত Evidence ছাড়া কোনো Feature-কে Complete ঘোষণা করো না।
+
+Google AI Studio-কে সর্বোচ্চ গুরুত্ব দিয়ে বাস্তবসম্মতভাবে কাজ সম্পন্ন করতে হবে এবং সবশেষে সম্পূর্ণ Test Evidence-সহ বিস্তারিত Final Technical Report দিতে হবে।
+
+AYRA AI-এর লক্ষ্য হলো Nova AI-এর মতো স্বাভাবিক, নির্ভরযোগ্য ও ধারাবাহিক Voice Assistant Experience তৈরি করা—শুধু দেখতে সুন্দর একটি Assistant তৈরি করা নয়।

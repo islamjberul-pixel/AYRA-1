@@ -84,6 +84,11 @@ enum class InterruptPolicy(val label: String) {
     ANY_SPEECH_INTERRUPTS("যেকোনো কথা বললেই ব্রেক করবে")
 }
 
+enum class TtsProviderType(val label: String) {
+    CARTESIA("Cartesia AI"),
+    ELEVENLABS("ElevenLabs")
+}
+
 enum class LanguagePreference(val label: String, val code: String) {
     BENGALI("বাংলা (স্থায়ী ডিফল্ট)", "bn");
 
@@ -117,7 +122,11 @@ data class AyraSettings(
     val groqConnectedMeta: Boolean = false,
     val openRouterEnabled: Boolean = false,
     val openRouterModelId: String = "",
+    val openRouterSecondaryModelId: String = "",
+    val openRouterBackupModelId: String = "",
     val openRouterAvailableModels: List<String> = emptyList(),
+    val openRouterFreeModels: List<String> = emptyList(),
+    val openRouterPaidSwitchApproved: Boolean = false,
     val openRouterConnectedMeta: Boolean = false,
     val aimlApiEnabled: Boolean = false,
     val aimlApiModelId: String = "",
@@ -154,6 +163,12 @@ data class AyraSettings(
     val userPreferredName: String = "",
     val onboardingCompleted: Boolean = false,
     val preferredVoiceName: String = "",
+    val ttsProviderType: TtsProviderType = TtsProviderType.CARTESIA,
+    val elevenLabsEnabled: Boolean = false,
+    val elevenLabsVoiceId: String = "",
+    val elevenLabsVoiceName: String = "",
+    val elevenLabsModelId: String = "eleven_multilingual_v2",
+    val elevenLabsConnectedMeta: Boolean = false,
     val cartesiaDefaultVoiceId: String = "",
     val cartesiaDefaultVoiceName: String = "",
     val cartesiaTtsModelId: String = "",
@@ -283,7 +298,11 @@ class SettingsRepository(private val context: Context) {
 
         val OPENROUTER_ENABLED = booleanPreferencesKey("openrouter_enabled")
         val OPENROUTER_MODEL_ID = stringPreferencesKey("openrouter_model_id")
+        val OPENROUTER_SECONDARY_MODEL_ID = stringPreferencesKey("openrouter_secondary_model_id")
+        val OPENROUTER_BACKUP_MODEL_ID = stringPreferencesKey("openrouter_backup_model_id")
         val OPENROUTER_MODELS_JSON = stringPreferencesKey("openrouter_models_json")
+        val OPENROUTER_FREE_MODELS_JSON = stringPreferencesKey("openrouter_free_models_json")
+        val OPENROUTER_PAID_SWITCH_APPROVED = booleanPreferencesKey("openrouter_paid_switch_approved")
         val OPENROUTER_CONNECTED = booleanPreferencesKey("openrouter_connected_meta")
 
         val AIMLAPI_ENABLED = booleanPreferencesKey("aimlapi_enabled")
@@ -325,6 +344,12 @@ class SettingsRepository(private val context: Context) {
         val USER_NAME = stringPreferencesKey("user_preferred_name")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_completed")
         val PREFERRED_VOICE = stringPreferencesKey("preferred_voice_name")
+        val TTS_PROVIDER_TYPE = stringPreferencesKey("tts_provider_type")
+        val ELEVENLABS_ENABLED = booleanPreferencesKey("elevenlabs_enabled")
+        val ELEVENLABS_VOICE_ID = stringPreferencesKey("elevenlabs_voice_id")
+        val ELEVENLABS_VOICE_NAME = stringPreferencesKey("elevenlabs_voice_name")
+        val ELEVENLABS_MODEL_ID = stringPreferencesKey("elevenlabs_model_id")
+        val ELEVENLABS_CONNECTED = booleanPreferencesKey("elevenlabs_connected_meta")
 
         val CARTESIA_DEFAULT_VOICE_ID = stringPreferencesKey("cartesia_default_voice_id")
         val CARTESIA_DEFAULT_VOICE_NAME = stringPreferencesKey("cartesia_default_voice_name")
@@ -409,7 +434,11 @@ class SettingsRepository(private val context: Context) {
             groqConnectedMeta = prefs[Keys.GROQ_CONNECTED] ?: false,
             openRouterEnabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
             openRouterModelId = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+            openRouterSecondaryModelId = prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID].orEmpty().trim(),
+            openRouterBackupModelId = prefs[Keys.OPENROUTER_BACKUP_MODEL_ID].orEmpty().trim(),
             openRouterAvailableModels = decodeStringList(prefs[Keys.OPENROUTER_MODELS_JSON]),
+            openRouterFreeModels = decodeStringList(prefs[Keys.OPENROUTER_FREE_MODELS_JSON]),
+            openRouterPaidSwitchApproved = prefs[Keys.OPENROUTER_PAID_SWITCH_APPROVED] ?: false,
             openRouterConnectedMeta = prefs[Keys.OPENROUTER_CONNECTED] ?: false,
             aimlApiEnabled = prefs[Keys.AIMLAPI_ENABLED] ?: false,
             aimlApiModelId = prefs[Keys.AIMLAPI_MODEL_ID].orEmpty().trim(),
@@ -446,6 +475,14 @@ class SettingsRepository(private val context: Context) {
             userPreferredName = savedName,
             onboardingCompleted = onboardingDone,
             preferredVoiceName = prefs[Keys.PREFERRED_VOICE].orEmpty(),
+            ttsProviderType = runCatching {
+                TtsProviderType.valueOf(prefs[Keys.TTS_PROVIDER_TYPE] ?: TtsProviderType.CARTESIA.name)
+            }.getOrDefault(TtsProviderType.CARTESIA),
+            elevenLabsEnabled = prefs[Keys.ELEVENLABS_ENABLED] ?: false,
+            elevenLabsVoiceId = prefs[Keys.ELEVENLABS_VOICE_ID].orEmpty().trim(),
+            elevenLabsVoiceName = prefs[Keys.ELEVENLABS_VOICE_NAME].orEmpty().trim(),
+            elevenLabsModelId = prefs[Keys.ELEVENLABS_MODEL_ID].orEmpty().trim().ifBlank { "eleven_multilingual_v2" },
+            elevenLabsConnectedMeta = prefs[Keys.ELEVENLABS_CONNECTED] ?: false,
             cartesiaDefaultVoiceId = prefs[Keys.CARTESIA_DEFAULT_VOICE_ID].orEmpty(),
             cartesiaDefaultVoiceName = prefs[Keys.CARTESIA_DEFAULT_VOICE_NAME].orEmpty(),
             cartesiaTtsModelId = prefs[Keys.CARTESIA_TTS_MODEL_ID].orEmpty(),
@@ -766,6 +803,82 @@ class SettingsRepository(private val context: Context) {
             it[Keys.CARTESIA_MODELS_JSON] = "[]"
             it[Keys.CARTESIA_CONNECTED] = false
             it[Keys.IS_CUSTOM_VOICE_ACTIVE] = false
+        }
+    }
+
+    suspend fun saveOpenRouterDiscoveryMetadata(
+        selectedModelId: String,
+        secondaryModelId: String,
+        backupModelId: String,
+        availableModels: List<String>,
+        freeModels: List<String>,
+        connected: Boolean
+    ) {
+        context.ayraDataStore.edit {
+            it[Keys.OPENROUTER_ENABLED] = connected
+            it[Keys.OPENROUTER_MODEL_ID] = selectedModelId.trim()
+            it[Keys.OPENROUTER_SECONDARY_MODEL_ID] = secondaryModelId.trim()
+            it[Keys.OPENROUTER_BACKUP_MODEL_ID] = backupModelId.trim()
+            it[Keys.OPENROUTER_MODELS_JSON] = encodeStringList(availableModels)
+            it[Keys.OPENROUTER_FREE_MODELS_JSON] = encodeStringList(freeModels)
+            it[Keys.OPENROUTER_CONNECTED] = connected
+        }
+    }
+
+    suspend fun setOpenRouterModelSlots(
+        primaryModelId: String,
+        secondaryModelId: String,
+        backupModelId: String
+    ) {
+        context.ayraDataStore.edit {
+            if (primaryModelId.isNotBlank()) it[Keys.OPENROUTER_MODEL_ID] = primaryModelId.trim()
+            it[Keys.OPENROUTER_SECONDARY_MODEL_ID] = secondaryModelId.trim()
+            it[Keys.OPENROUTER_BACKUP_MODEL_ID] = backupModelId.trim()
+        }
+    }
+
+    suspend fun setOpenRouterPaidSwitchApproved(approved: Boolean) {
+        context.ayraDataStore.edit { it[Keys.OPENROUTER_PAID_SWITCH_APPROVED] = approved }
+    }
+
+    suspend fun setTtsProviderType(provider: TtsProviderType) {
+        context.ayraDataStore.edit { it[Keys.TTS_PROVIDER_TYPE] = provider.name }
+    }
+
+    suspend fun saveElevenLabsConnectionMetadata(
+        voiceId: String,
+        voiceName: String,
+        modelId: String,
+        connected: Boolean
+    ) {
+        context.ayraDataStore.edit {
+            it[Keys.ELEVENLABS_ENABLED] = connected
+            it[Keys.ELEVENLABS_VOICE_ID] = voiceId.trim()
+            it[Keys.ELEVENLABS_VOICE_NAME] = voiceName.trim()
+            it[Keys.ELEVENLABS_MODEL_ID] = modelId.trim().ifBlank { "eleven_multilingual_v2" }
+            it[Keys.ELEVENLABS_CONNECTED] = connected
+        }
+    }
+
+    suspend fun clearElevenLabsConnectionMetadata() {
+        context.ayraDataStore.edit {
+            it[Keys.ELEVENLABS_ENABLED] = false
+            it[Keys.ELEVENLABS_VOICE_ID] = ""
+            it[Keys.ELEVENLABS_VOICE_NAME] = ""
+            it[Keys.ELEVENLABS_CONNECTED] = false
+        }
+    }
+
+    suspend fun setElevenLabsVoice(voiceId: String, voiceName: String) {
+        context.ayraDataStore.edit {
+            it[Keys.ELEVENLABS_VOICE_ID] = voiceId.trim()
+            it[Keys.ELEVENLABS_VOICE_NAME] = voiceName.trim()
+        }
+    }
+
+    suspend fun setElevenLabsModelId(modelId: String) {
+        context.ayraDataStore.edit {
+            it[Keys.ELEVENLABS_MODEL_ID] = modelId.trim().ifBlank { "eleven_multilingual_v2" }
         }
     }
 

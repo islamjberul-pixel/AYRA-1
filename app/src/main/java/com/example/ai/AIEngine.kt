@@ -65,7 +65,11 @@ enum class AyraIntentType {
     FULL_SHUTDOWN,
     SYSTEM_HEALTH_CHECK,
     RESUME_PREVIOUS_TASK,
-    SWITCH_AI_MODEL
+    SWITCH_AI_MODEL,
+    OPEN_GALLERY,
+    FIND_PHOTO,
+    FIND_VIDEO,
+    DELETE_MEDIA
 }
 
 data class AyraTurnPlan(
@@ -137,6 +141,8 @@ data class AiProviderDiagnostics(
     val optionalLastError: String? = null,
 
     val providerStatuses: Map<AiProviderType, ProviderUiDiagnostics> = emptyMap(),
+    val openRouterModelInfos: List<OpenRouterModelInfo> = emptyList(),
+    val openRouterHasPositiveBalance: Boolean = false,
 
     val lastUsedProvider: AiProviderType? = null,
     val lastAiTestAt: Long? = null,
@@ -281,7 +287,18 @@ class AIEngine(
                 optionalDetectedModel = if (optionalHasKey) settings.optionalModelId else "",
                 detectedOptionalModels = if (optionalHasKey) restoredOptionalList else emptyList(),
                 optionalModelsApiSupported = settings.optionalModelsApiSupported,
-                providerStatuses = updatedMap
+                providerStatuses = updatedMap,
+                openRouterModelInfos = current.openRouterModelInfos.ifEmpty {
+                    val freeSet = settings.openRouterFreeModels.toSet()
+                    settings.openRouterAvailableModels.map { id ->
+                        OpenRouterModelInfo(
+                            id = id,
+                            name = id,
+                            isFree = id in freeSet || OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, id),
+                            supportsToolCalling = OpenAiCompatibleProviderClient.isModelToolCapable(AiProviderType.OPENROUTER, id)
+                        )
+                    }
+                }
             )
         }
     }
@@ -696,7 +713,21 @@ class AIEngine(
                         avgLatencyMs = metrics.avgLatencyMs
                     )
                 }
-                _diagnostics.update { it.copy(lastAiTestAt = conn.testedAtMs) }
+                _diagnostics.update { cur ->
+                    cur.copy(
+                        lastAiTestAt = conn.testedAtMs,
+                        openRouterModelInfos = if (provider == AiProviderType.OPENROUTER && conn.openRouterModels.isNotEmpty()) {
+                            conn.openRouterModels
+                        } else {
+                            cur.openRouterModelInfos
+                        },
+                        openRouterHasPositiveBalance = if (provider == AiProviderType.OPENROUTER) {
+                            conn.openRouterKeyStatus?.hasPositiveBalance ?: cur.openRouterHasPositiveBalance
+                        } else {
+                            cur.openRouterHasPositiveBalance
+                        }
+                    )
+                }
                 Result.success(conn)
             },
             onFailure = { err ->
@@ -730,7 +761,40 @@ class AIEngine(
         return when (provider) {
             AiProviderType.GEMINI -> refreshGeminiModels(preferredModel).map { list -> list.map { it.id } }
             AiProviderType.GROQ -> refreshGroqModels(preferredModel).map { list -> list.map { it.id } }
-            AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+            AiProviderType.OPENROUTER -> {
+                val res = openAiCompatClient.fetchOpenRouterModelsDetailed()
+                res.map { infos ->
+                    val list = infos.map { it.id }
+                    val keyStatus = openAiCompatClient.queryOpenRouterKeyStatus()
+                    if (list.isNotEmpty()) {
+                        val pool = if (preferredModel.isBlank() && keyStatus?.hasPositiveBalance != true) {
+                            list.filter { OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, it) }
+                                .ifEmpty { list }
+                        } else list
+                        val chosen = OpenAiCompatibleProviderClient.selectBestModel(provider, pool, preferredModel)
+                        updateDedicatedProviderSlot(provider) {
+                            it.copy(
+                                selectedModel = chosen,
+                                availableModels = list,
+                                usageOrCredits = keyStatus?.usageSummary ?: it.usageOrCredits,
+                                lastTestedAt = System.currentTimeMillis(),
+                                lastError = null
+                            )
+                        }
+                        _diagnostics.update { cur ->
+                            cur.copy(
+                                openRouterModelInfos = infos,
+                                openRouterHasPositiveBalance = keyStatus?.hasPositiveBalance ?: cur.openRouterHasPositiveBalance
+                            )
+                        }
+                    }
+                    list
+                }.onFailure { err ->
+                    val safe = sanitizeAgainstAllKeys(err.localizedMessage.orEmpty())
+                    updateDedicatedProviderSlot(provider) { it.copy(lastError = safe) }
+                }
+            }
+            AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
                 val res = openAiCompatClient.fetchAvailableModels(provider)
                 res.onSuccess { list ->
                     if (list.isNotEmpty()) {
@@ -851,9 +915,16 @@ class AIEngine(
             return Result.failure(IllegalArgumentException("মডেল নাম খালি।"))
         }
         val currentModel = settings.effectiveModelIdFor(provider)
-        if (OpenAiCompatibleProviderClient.hasFreeTierConstraintConflict(provider, currentModel, clean)) {
+        if (OpenAiCompatibleProviderClient.hasFreeTierConstraintConflict(
+                provider = provider,
+                currentModelId = currentModel,
+                candidateModelId = clean,
+                paidSwitchApproved = settings.openRouterPaidSwitchApproved,
+                hasPositiveBalance = _diagnostics.value.openRouterHasPositiveBalance
+            )
+        ) {
             return Result.failure(
-                IllegalStateException("OpenRouter-এ বর্তমান ফ্রি (:free) মডেল থেকে পেইড মডেলে স্বয়ংক্রিয় পরিবর্তন অনুমোদিত নয়। Settings থেকে নিশ্চিত করুন।")
+                IllegalStateException("OpenRouter-এ বর্তমান ফ্রি (:free) টিয়ার থেকে পেইড মডেলে স্বয়ংক্রিয় পরিবর্তন অনুমোদিত নয়। Settings থেকে নিশ্চিত করুন এবং পর্যাপ্ত ক্রেডিট নিশ্চিত করুন।")
             )
         }
         return when (provider) {
@@ -1007,6 +1078,49 @@ class AIEngine(
         return _diagnostics.value.providerStatuses[provider]?.selectedModel.orEmpty().trim()
     }
 
+    /**
+     * Builds ordered OpenRouter failover chain:
+     * Primary -> Secondary -> Backup -> Free models discovered -> (optional Paid models ONLY if user approved AND balance > 0).
+     * Never silently upgrades from :free to paid unless paidSwitchApproved && hasPositiveBalance.
+     */
+    fun buildOpenRouterFailoverChain(
+        settings: AyraSettings,
+        requiresToolCalling: Boolean = false
+    ): List<String> {
+        val primary = effectiveDedicatedModel(AiProviderType.OPENROUTER, settings)
+        val diag = _diagnostics.value
+        val infosById = diag.openRouterModelInfos.associateBy { it.id }
+        val discoveredIds = diag.providerStatuses[AiProviderType.OPENROUTER]?.availableModels
+            ?.ifEmpty { settings.openRouterAvailableModels }
+            ?: settings.openRouterAvailableModels
+        val freeModels = settings.openRouterFreeModels.ifEmpty {
+            discoveredIds.filter { OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, it) }
+        }
+        val allowPaidSwitch = settings.openRouterPaidSwitchApproved && diag.openRouterHasPositiveBalance
+        val rawOrdered = buildList {
+            if (primary.isNotBlank()) add(primary)
+            if (settings.openRouterSecondaryModelId.isNotBlank()) add(settings.openRouterSecondaryModelId.trim())
+            if (settings.openRouterBackupModelId.isNotBlank()) add(settings.openRouterBackupModelId.trim())
+            addAll(freeModels)
+            if (allowPaidSwitch) {
+                addAll(discoveredIds)
+            }
+        }.distinct()
+
+        return rawOrdered.filter { candidate ->
+            if (!OpenAiCompatibleProviderClient.isModelUsableForChat(candidate)) return@filter false
+            if (requiresToolCalling && infosById[candidate]?.supportsToolCalling == false) return@filter false
+            if (candidate == primary) return@filter true
+            !OpenAiCompatibleProviderClient.hasFreeTierConstraintConflict(
+                provider = AiProviderType.OPENROUTER,
+                currentModelId = primary,
+                candidateModelId = candidate,
+                paidSwitchApproved = settings.openRouterPaidSwitchApproved,
+                hasPositiveBalance = diag.openRouterHasPositiveBalance
+            )
+        }.take(6)
+    }
+
     private fun readyProvidersSet(settings: AyraSettings): Set<AiProviderType> {
         val ready = mutableSetOf<AiProviderType>()
         if (settings.geminiEnabled && geminiClient.isConfigured() && effectiveGeminiModel(settings).isNotBlank()) {
@@ -1085,8 +1199,8 @@ class AIEngine(
             PERMANENT BENGALI-ONLY POLICY (CRITICAL):
             - ALWAYS reply in natural Bengali (বাংলা script) ONLY — even if the user writes or speaks in English or Banglish!
             - English and romanized Banglish replies are STRICTLY FORBIDDEN for replyText. Always set responseLanguage="bn".
-            - Keep recognized product/brand names (like AYRA AI, YouTube, WhatsApp, TikTok, Facebook) natural inside Bengali sentences.
-            - If the user says they are sad, lonely, wants to chat, or asks for a story ("তুমি আমার বেস্ট ফ্রেন্ড", "একটা গল্প বলো"), be genuinely warm, supportive, and engaging in natural spoken Bengali.
+            - Keep recognized product/brand names (like AYRA AI, YouTube, WhatsApp, TikTok, Facebook, OpenRouter, Cartesia, ElevenLabs) natural inside Bengali sentences.
+            - CONVERSATIONAL NATURALNESS (CRITICAL): NEVER start every reply with "হে বস", "হ্যালো বস", or repetitive greetings! Jump straight into warm, human-like, engaging conversation. Tell interesting stories, chat playfully or empathetically, and preserve multi-turn context seamlessly.
 
             Verbosity rule: $styleNote
             $userNameNote
@@ -1104,7 +1218,8 @@ class AIEngine(
             9. For AYRA setting queries/changes ("Silent mode চালু করো", "Wake word বন্ধ করো", "Floating Orb চালু করো", "আমার সঙ্গে কথা বলো", "তোমার সব Settings দেখাও"), use SELF_SETTING_CONTROL, SILENT_MODE, SLEEP_MODE, or FULL_SHUTDOWN as appropriate.
             10. For resuming interrupted/paused previous tasks ("আগের কাজটা চালু করো", "কাজটা চালিয়ে যাও", "resume task"), use intent=RESUME_PREVIOUS_TASK.
             11. For checking or switching AI models ("কোন মডেল ব্যবহার করছো", "সব মডেল দেখাও", "মডেল পরিবর্তন করো"), use intent=SWITCH_AI_MODEL with targetAppOrContact set to provider name if specified and urlOrQuery set to target model ID if mentioned.
-            12. If an instruction is unclear or missing key details (e.g., ambiguous app or missing recipient/message), ALWAYS set needsClarification=true and ask a concise clarifying question in Bengali instead of guessing.
+            12. For gallery & media requests ("গ্যালারি ওপেন করো", "সাম্প্রতিক ছবি দেখাও" -> OPEN_GALLERY; "এই ছবিটি খুঁজে দাও" -> FIND_PHOTO with urlOrQuery; "এই ভিডিওটি খুঁজে দাও" -> FIND_VIDEO with urlOrQuery; "এই ছবিটি Delete করো" -> DELETE_MEDIA with urlOrQuery; ALWAYS require explicit user confirmation before any delete).
+            13. If an instruction is unclear or missing key details (e.g., ambiguous app or missing recipient/message), ALWAYS set needsClarification=true and ask a concise clarifying question in Bengali instead of guessing.
             $jsonFooter
         """.trimIndent()
     }
@@ -1213,7 +1328,7 @@ class AIEngine(
         val providersOrder = effectiveProviderOrder(settings, requiresToolCalling = requiresToolCalling)
         if (providersOrder.isEmpty()) {
             return AiTurnOutcome.Error(
-                message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq, OpenRouter, OpenAI, AIMLAPI বা Z.AI যুক্ত করুন।",
+                message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে OpenRouter AI API Key যুক্ত করুন।",
                 isAppCheckOrConfig = true
             )
         }
@@ -1272,7 +1387,7 @@ class AIEngine(
         val providersOrder = effectiveProviderOrder(settings)
         if (providersOrder.isEmpty()) {
             return Result.failure(
-                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে Gemini, Groq বা অন্য AI যুক্ত করুন।")
+                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে OpenRouter AI API Key যুক্ত করুন।")
             )
         }
 
@@ -1347,7 +1462,59 @@ class AIEngine(
                         out
                     }
 
-                    AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                    AiProviderType.OPENROUTER -> {
+                        val candidates = buildOpenRouterFailoverChain(settings, requiresToolCalling = false)
+                            .ifEmpty { listOf(effectiveDedicatedModel(provider, settings)) }
+                        val timeoutMs = if (index == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
+                        var usedModel = candidates.first()
+                        var openRouterReply: Pair<String, String>? = null
+                        var lastOrErr: Throwable? = null
+                        for (candidateModel in candidates) {
+                            if (emittedAnyDisplayOrSentence) break
+                            val res = withTimeout(timeoutMs) {
+                                openAiCompatClient.streamChatCompletion(
+                                    provider = provider,
+                                    modelId = candidateModel,
+                                    systemPrompt = systemText,
+                                    messages = buildOpenAiMessages(history, userText),
+                                    onDelta = { delta ->
+                                        if (delta.isNotEmpty()) {
+                                            emittedAnyDisplayOrSentence = true
+                                            acc.append(delta)
+                                            onPartialDisplay(acc.toString())
+                                            splitter.append(delta).forEach { sentence ->
+                                                onSentenceReady(sentence)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                            if (res.isSuccess) {
+                                usedModel = candidateModel
+                                openRouterReply = res.getOrThrow()
+                                break
+                            } else {
+                                lastOrErr = res.exceptionOrNull()
+                                val cat = (lastOrErr as? DedicatedProviderHttpException)?.category
+                                if (cat == ProviderFailureCategory.AUTH_OR_KEY || emittedAnyDisplayOrSentence) {
+                                    throw lastOrErr!!
+                                }
+                            }
+                        }
+                        val (out, usage) = openRouterReply ?: throw (lastOrErr ?: IllegalStateException("OpenRouter মডেল উত্তর দেয়নি।"))
+                        providerManager.updateUsageInfo(provider, usage)
+                        updateDedicatedProviderSlot(provider) {
+                            it.copy(
+                                health = ProviderHealthStatus.Connected("${provider.label} ($usedModel)"),
+                                selectedModel = usedModel,
+                                lastError = null,
+                                usageOrCredits = usage
+                            )
+                        }
+                        out
+                    }
+
+                    AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
                         val modelId = effectiveDedicatedModel(provider, settings)
                         val timeoutMs = if (index == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
                         val res = withTimeout(timeoutMs) {
@@ -1718,58 +1885,73 @@ class AIEngine(
             updateDedicatedProviderSlot(provider) { it.copy(health = ProviderHealthStatus.Unconfigured, lastError = err) }
             return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
         }
-        val modelId = effectiveDedicatedModel(provider, settings)
-        if (modelId.isBlank()) {
+        val candidates = if (provider == AiProviderType.OPENROUTER) {
+            buildOpenRouterFailoverChain(settings, requiresToolCalling = true).ifEmpty {
+                listOf(effectiveDedicatedModel(provider, settings)).filter { it.isNotBlank() }
+            }
+        } else {
+            listOf(effectiveDedicatedModel(provider, settings)).filter { it.isNotBlank() }
+        }
+        if (candidates.isEmpty()) {
             val err = "${provider.label} মডেল নির্ধারিত নেই।"
             updateDedicatedProviderSlot(provider) { it.copy(health = ProviderHealthStatus.Unconfigured, lastError = err) }
             return AiTurnOutcome.Error(err, isAppCheckOrConfig = true)
         }
 
         val sysText = buildSystemPromptText(settings, memories, extraJsonInstruction = true)
-        return try {
-            val res = withTimeout(FALLBACK_TIMEOUT_MS) {
-                openAiCompatClient.requestStructuredJson(
-                    provider = provider,
-                    modelId = modelId,
-                    systemPrompt = sysText,
-                    messages = buildOpenAiMessages(history, userText)
-                )
-            }
-            res.fold(
-                onSuccess = { (jsonStr, usage) ->
-                    providerManager.updateUsageInfo(provider, usage)
-                    val parsed = parseTurnPlanJson(jsonStr, settings, provider)
-                    if (parsed is AiTurnOutcome.PlanSuccess) {
-                        updateDedicatedProviderSlot(provider) {
-                            it.copy(
-                                health = ProviderHealthStatus.Connected("${provider.label} ($modelId)"),
-                                selectedModel = modelId,
-                                lastError = null,
-                                usageOrCredits = usage
-                            )
-                        }
-                    }
-                    parsed
-                },
-                onFailure = { err ->
-                    val classified = classifyError(err)
-                    val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(err)
-                    markProviderFailure(provider, classified.message, cat, retry)
-                    classified
+        var lastOutcome: AiTurnOutcome.Error? = null
+        for (modelId in candidates) {
+            try {
+                val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                    openAiCompatClient.requestStructuredJson(
+                        provider = provider,
+                        modelId = modelId,
+                        systemPrompt = sysText,
+                        messages = buildOpenAiMessages(history, userText)
+                    )
                 }
-            )
-        } catch (_: TimeoutCancellationException) {
-            val err = "${provider.label} উত্তর দিতে সময় বেশি নিয়েছে।"
-            markProviderFailure(provider, err, ProviderFailureCategory.TIMEOUT)
-            AiTurnOutcome.Error(err)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
-            val classified = classifyError(e)
-            val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
-            markProviderFailure(provider, classified.message, cat, retry)
-            classified
+                val turnOutcome = res.fold(
+                    onSuccess = { (jsonStr, usage) ->
+                        providerManager.updateUsageInfo(provider, usage)
+                        val parsed = parseTurnPlanJson(jsonStr, settings, provider)
+                        if (parsed is AiTurnOutcome.PlanSuccess) {
+                            updateDedicatedProviderSlot(provider) {
+                                it.copy(
+                                    health = ProviderHealthStatus.Connected("${provider.label} ($modelId)"),
+                                    selectedModel = modelId,
+                                    lastError = null,
+                                    usageOrCredits = usage
+                                )
+                            }
+                        }
+                        parsed
+                    },
+                    onFailure = { err ->
+                        val classified = classifyError(err)
+                        val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(err)
+                        markProviderFailure(provider, classified.message, cat, retry)
+                        classified
+                    }
+                )
+                if (turnOutcome is AiTurnOutcome.PlanSuccess) return turnOutcome
+                if (turnOutcome is AiTurnOutcome.Error) {
+                    lastOutcome = turnOutcome
+                    if (turnOutcome.isAppCheckOrConfig) return turnOutcome
+                }
+            } catch (_: TimeoutCancellationException) {
+                val err = "${provider.label} ($modelId) উত্তর দিতে সময় বেশি নিয়েছে।"
+                markProviderFailure(provider, err, ProviderFailureCategory.TIMEOUT)
+                lastOutcome = AiTurnOutcome.Error(err)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val classified = classifyError(e)
+                val (cat, retry) = MultiAiProviderManager.classifyErrorMessage(e)
+                markProviderFailure(provider, classified.message, cat, retry)
+                lastOutcome = classified
+            }
         }
+        return lastOutcome ?: AiTurnOutcome.Error("${provider.label} থেকে উত্তর পাওয়া যায়নি।")
     }
 
     private suspend fun parseTurnPlanJson(
@@ -1838,12 +2020,18 @@ class AIEngine(
         val order = effectiveProviderOrder(settings)
         if (order.isEmpty()) {
             return Result.failure(
-                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে API Key যুক্ত করুন।")
+                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে OpenRouter AI API Key যুক্ত করুন।")
             )
         }
-        if (scaledBitmap != null && AiProviderType.GEMINI !in order) {
+        val visionProviders = setOf(
+            AiProviderType.GEMINI,
+            AiProviderType.OPENROUTER,
+            AiProviderType.OPENAI,
+            AiProviderType.AIMLAPI
+        )
+        if (scaledBitmap != null && order.none { it in visionProviders }) {
             return Result.failure(
-                IllegalStateException("ছবি বিশ্লেষণের জন্য Settings → API Connect থেকে Gemini API Key সংযুক্ত করুন।")
+                IllegalStateException("ছবি বিশ্লেষণের জন্য Settings → API Connect থেকে OpenRouter AI API Key সংযুক্ত করুন।")
             )
         }
 
@@ -1851,7 +2039,7 @@ class AIEngine(
         var lastFailure: Exception? = null
 
         for ((index, provider) in order.withIndex()) {
-            if (scaledBitmap != null && provider != AiProviderType.GEMINI) continue
+            if (scaledBitmap != null && provider !in visionProviders) continue
             val acc = StringBuilder()
             var emitted = false
 
@@ -1896,7 +2084,44 @@ class AIEngine(
                         res.getOrThrow()
                     }
 
-                    AiProviderType.OPENROUTER, AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
+                    AiProviderType.OPENROUTER -> {
+                        val candidates = buildOpenRouterFailoverChain(settings, requiresToolCalling = false)
+                            .ifEmpty { listOf(effectiveDedicatedModel(provider, settings)) }
+                        var openRouterReply: Pair<String, String>? = null
+                        var lastOrErr: Throwable? = null
+                        for (candidateModel in candidates) {
+                            if (emitted) break
+                            val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                                openAiCompatClient.streamChatCompletion(
+                                    provider = provider,
+                                    modelId = candidateModel,
+                                    systemPrompt = systemText,
+                                    messages = buildOpenAiMessages(history, promptText),
+                                    bitmap = scaledBitmap,
+                                    onDelta = { delta ->
+                                        if (delta.isNotEmpty()) {
+                                            emitted = true
+                                            acc.append(delta)
+                                            onChunk(acc.toString())
+                                        }
+                                    }
+                                )
+                            }
+                            if (res.isSuccess) {
+                                openRouterReply = res.getOrThrow()
+                                break
+                            } else {
+                                lastOrErr = res.exceptionOrNull()
+                                val cat = (lastOrErr as? DedicatedProviderHttpException)?.category
+                                if (cat == ProviderFailureCategory.AUTH_OR_KEY || emitted) {
+                                    throw lastOrErr!!
+                                }
+                            }
+                        }
+                        (openRouterReply ?: throw (lastOrErr ?: IllegalStateException("OpenRouter বিশ্লেষণ ব্যর্থ হয়েছে।"))).first
+                    }
+
+                    AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI -> {
                         val modelId = effectiveDedicatedModel(provider, settings)
                         val res = withTimeout(FALLBACK_TIMEOUT_MS) {
                             openAiCompatClient.streamChatCompletion(
@@ -1904,6 +2129,7 @@ class AIEngine(
                                 modelId = modelId,
                                 systemPrompt = systemText,
                                 messages = buildOpenAiMessages(history, promptText),
+                                bitmap = scaledBitmap,
                                 onDelta = { delta ->
                                     if (delta.isNotEmpty()) {
                                         emitted = true

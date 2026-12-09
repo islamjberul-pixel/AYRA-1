@@ -599,6 +599,11 @@ fun DedicatedProviderApiCard(
 
             // Available Model Chips
             if (resolved.availableModels.isNotEmpty()) {
+                val orInfoMap = if (provider == AiProviderType.OPENROUTER) {
+                    aiDiagnostics.openRouterModelInfos.associateBy { it.id }
+                } else {
+                    emptyMap()
+                }
                 Text(
                     text = "নির্বাচিত ও উপলব্ধ মডেল (${resolved.availableModels.size}টি):",
                     style = MaterialTheme.typography.labelMedium
@@ -608,10 +613,17 @@ fun DedicatedProviderApiCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     resolved.availableModels.take(8).forEachIndexed { idx, modelId ->
-                        val toolCapable = OpenAiCompatibleProviderClient.isModelToolCapable(provider, modelId)
-                        val isFree = OpenAiCompatibleProviderClient.isFreeTierModel(provider, modelId)
+                        val info = orInfoMap[modelId]
+                        val toolCapable = info?.supportsToolCalling
+                            ?: OpenAiCompatibleProviderClient.isModelToolCapable(provider, modelId)
+                        val isFree = info?.isFree
+                            ?: OpenAiCompatibleProviderClient.isFreeTierModel(provider, modelId)
+                        val ctxBadge = info?.contextLength?.takeIf { it >= 1000L }?.let { "${it / 1000L}K" }
+                        val bnBadge = if (info != null && info.bengaliScore >= 75) "বাংলা✓" else null
                         val badgeSuffix = buildString {
-                            if (isFree) append(" • :free")
+                            append(if (isFree) " • :free" else if (provider == AiProviderType.OPENROUTER) " • Paid" else "")
+                            if (ctxBadge != null) append(" • $ctxBadge")
+                            if (bnBadge != null) append(" • $bnBadge")
                             append(if (toolCapable) " • Tools✓" else " • Chat")
                         }
                         FilterChip(

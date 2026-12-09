@@ -1,5 +1,6 @@
 package com.example.session
 
+import com.example.voice.AudioSessionDiagnostics
 import com.example.voice.LipSyncFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,8 @@ enum class AssistantPhase {
     EXECUTING,
     WAITING,
     PAUSED,
+    INTERRUPTED,
+    RECOVERING,
     SUCCESS,
     ERROR,
     SILENT,
@@ -52,7 +55,7 @@ data class AssistantSessionSnapshot(
     val isProactiveWatching: Boolean = false,
     val isTaskRunning: Boolean = false,
     val isVoiceConversationActive: Boolean = false,
-    val activeProviderLabel: String = "Gemini",
+    val activeProviderLabel: String = "OpenRouter AI",
     val latestSystemHealthSummary: String = "",
     val floatingOrbAutoActivatedReason: String? = null,
     val queuedCommandsCount: Int = 0,
@@ -68,9 +71,16 @@ class AssistantSessionStateHolder {
     private val transcriptClearScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var finalTranscriptHoldJob: Job? = null
 
+    private inline fun updateSnapshot(crossinline transform: (AssistantSessionSnapshot) -> AssistantSessionSnapshot) {
+        _snapshot.update { current ->
+            transform(current)
+        }
+        AudioSessionDiagnostics.recordSessionPhase(_snapshot.value.phase.name)
+    }
+
     fun startSession(): Boolean {
         var wasAlreadyActive = false
-        _snapshot.update { current ->
+        updateSnapshot { current ->
             wasAlreadyActive = current.isSessionActive
             current.copy(
                 isSessionActive = true,
@@ -89,7 +99,7 @@ class AssistantSessionStateHolder {
 
     fun endSession() {
         finalTranscriptHoldJob?.cancel()
-        _snapshot.update { current ->
+        updateSnapshot { current ->
             AssistantSessionSnapshot(
                 isSessionActive = false,
                 phase = if (current.isSilentMode) AssistantPhase.SILENT else AssistantPhase.IDLE,
@@ -148,7 +158,7 @@ class AssistantSessionStateHolder {
         finalTranscriptHoldJob?.cancel()
         val cleaned = normalizePartialTranscript(text)
         val normalizedRms = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
-        _snapshot.update { current ->
+        updateSnapshot { current ->
             current.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.LISTENING,
@@ -200,7 +210,7 @@ class AssistantSessionStateHolder {
     fun setListening(partialText: String = "", rmsDb: Float = 0f) {
         val normalized = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
         val cleanedPartial = normalizePartialTranscript(partialText)
-        _snapshot.update { current ->
+        updateSnapshot { current ->
             val enteringListening = current.phase != AssistantPhase.LISTENING
             val nextPartial = when {
                 cleanedPartial.isNotBlank() -> cleanedPartial
@@ -233,7 +243,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setTranscribing(status: String = "ভয়েস ট্রান্সক্রাইব হচ্ছে...") {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.TRANSCRIBING,
@@ -250,7 +260,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setThinking(status: String = "চিন্তা করছি...") {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.THINKING,
@@ -268,7 +278,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setExecuting(status: String = "কাজ চলছে...") {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.EXECUTING,
@@ -287,7 +297,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setWaiting(prompt: String) {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.WAITING,
@@ -305,7 +315,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setPaused(reason: String = "বিরতিতে আছে") {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.PAUSED,
@@ -322,8 +332,44 @@ class AssistantSessionStateHolder {
         }
     }
 
+    fun setInterrupted(reason: String = "কথা বলা থামানো হয়েছে") {
+        updateSnapshot {
+            it.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.INTERRUPTED,
+                micRmsNormalized = 0f,
+                speakingEnergy = 0f,
+                isMicrophoneLive = false,
+                isPaused = false,
+                activeTaskSectionText = reason,
+                statusText = reason,
+                lipSyncFrame = LipSyncFrame(),
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
+    fun setRecovering(reason: String = "পুনরায় যুক্ত হচ্ছে...") {
+        updateSnapshot {
+            it.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.RECOVERING,
+                micRmsNormalized = 0f,
+                speakingEnergy = 0f,
+                isMicrophoneLive = false,
+                isPaused = false,
+                activeTaskSectionText = reason,
+                statusText = reason,
+                lipSyncFrame = LipSyncFrame(),
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
     fun setSuccess(status: String = "সম্পন্ন হয়েছে") {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.SUCCESS,
@@ -342,7 +388,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setSpeaking(preview: String, energy: Float = 0.6f) {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.SPEAKING,
@@ -387,7 +433,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setError(message: String) {
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.ERROR,
@@ -405,7 +451,7 @@ class AssistantSessionStateHolder {
 
     fun setSilent(status: String = "নীরব মোড — সরাসরি ডেকো") {
         finalTranscriptHoldJob?.cancel()
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 phase = AssistantPhase.SILENT,
                 micRmsNormalized = 0f,
@@ -430,7 +476,7 @@ class AssistantSessionStateHolder {
 
     fun setSleeping(status: String = "স্লিপ মোড — Hey AYRA বললে সাড়া দেব") {
         finalTranscriptHoldJob?.cancel()
-        _snapshot.update {
+        updateSnapshot {
             it.copy(
                 isSessionActive = false,
                 phase = AssistantPhase.SLEEPING,
@@ -457,7 +503,7 @@ class AssistantSessionStateHolder {
 
     fun setShutdownComplete(status: String = "AYRA AI সম্পূর্ণ বন্ধ হয়েছে") {
         finalTranscriptHoldJob?.cancel()
-        _snapshot.update { current ->
+        updateSnapshot { current ->
             AssistantSessionSnapshot(
                 isSessionActive = false,
                 phase = AssistantPhase.SHUTDOWN,
@@ -541,7 +587,7 @@ class AssistantSessionStateHolder {
     }
 
     fun setIdle(keepSessionActive: Boolean = true) {
-        _snapshot.update { current ->
+        updateSnapshot { current ->
             val nextPhase = when {
                 current.shutdownComplete -> AssistantPhase.SHUTDOWN
                 current.phase == AssistantPhase.SLEEPING -> AssistantPhase.SLEEPING

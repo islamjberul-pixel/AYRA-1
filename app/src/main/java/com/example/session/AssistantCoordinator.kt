@@ -71,11 +71,20 @@ import com.example.screen.ScreenUnderstandingOutcome
 import com.example.security.ApiKeyStore
 import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
+import android.os.Build
+import android.provider.MediaStore
+import com.example.data.repository.TtsProviderType
 import com.example.voice.AmbientWakeAudioEngine
 import com.example.voice.AmbientWakeState
+import com.example.voice.AudioDiagnosticSnapshot
+import com.example.voice.AudioErrorCategory
+import com.example.voice.AudioSessionDiagnostics
 import com.example.voice.CartesiaStatus
 import com.example.voice.CartesiaVoiceInfo
 import com.example.voice.DetectedLanguage
+import com.example.voice.ElevenLabsStatus
+import com.example.voice.ElevenLabsSubscriptionInfo
+import com.example.voice.ElevenLabsVoiceInfo
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceCloneClipState
 import com.example.voice.VoiceEngine
@@ -94,8 +103,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,12 +130,46 @@ sealed interface VoiceCloneUiState {
     data class Error(val message: String) : VoiceCloneUiState
 }
 
+data class FileMetadataInfo(
+    val displayName: String,
+    val sizeBytes: Long = -1L,
+    val mimeType: String = ""
+) {
+    fun formattedSummaryBn(): String = buildString {
+        append(displayName)
+        if (sizeBytes > 0L) {
+            append(" (${formatFileSize(sizeBytes)})")
+        }
+        if (mimeType.isNotBlank()) {
+            append(" • $mimeType")
+        }
+    }
+
+    companion object {
+        fun formatFileSize(bytes: Long): String {
+            if (bytes < 1024L) return "${bytes} B"
+            val kb = bytes / 1024.0
+            if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+            val mb = kb / 1024.0
+            return String.format(java.util.Locale.US, "%.1f MB", mb)
+        }
+    }
+}
+
 data class PendingAttachment(
     val uri: Uri,
     val displayName: String,
     val isImage: Boolean,
-    val textSnippet: String? = null
+    val textSnippet: String? = null,
+    val sizeBytes: Long = -1L,
+    val mimeType: String = ""
 )
+
+sealed interface PendingMediaRequest {
+    data class PickPhoto(val query: String) : PendingMediaRequest
+    data class PickVideo(val query: String) : PendingMediaRequest
+    data class RequestSystemDelete(val uri: Uri, val displayName: String, val isVideo: Boolean) : PendingMediaRequest
+}
 
 data class MissingPermissionPrompt(
     val permission: String,
@@ -183,6 +228,10 @@ class AssistantCoordinator(
     val availableVoices: StateFlow<List<VoiceOption>> = voiceEngine.availableVoices
     val cartesiaStatus: StateFlow<CartesiaStatus> = voiceEngine.cartesiaStatus
     val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = voiceEngine.cartesiaFemaleVoices
+    val elevenLabsStatus: StateFlow<ElevenLabsStatus> = voiceEngine.elevenLabsStatus
+    val elevenLabsVoices: StateFlow<List<ElevenLabsVoiceInfo>> = voiceEngine.elevenLabsVoices
+    val elevenLabsSubscription: StateFlow<ElevenLabsSubscriptionInfo> = voiceEngine.elevenLabsSubscription
+    val audioDiagnostics: StateFlow<AudioDiagnosticSnapshot> = AudioSessionDiagnostics.snapshot
     val voiceCloneClipState: StateFlow<VoiceCloneClipState> = voiceEngine.voiceCloneClipState
     val nativeFemaleStatus: StateFlow<NativeFemaleTtsStatus> = voiceEngine.nativeFemaleStatus
     val isScreenCaptureActive: StateFlow<Boolean> = ScreenCaptureManager.isCaptureActive
@@ -217,6 +266,9 @@ class AssistantCoordinator(
     private val _cartesiaKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA))
     val cartesiaKeyMasked: StateFlow<String> = _cartesiaKeyMasked.asStateFlow()
 
+    private val _elevenLabsKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.ELEVENLABS))
+    val elevenLabsKeyMasked: StateFlow<String> = _elevenLabsKeyMasked.asStateFlow()
+
     private val _callCapabilities = MutableStateFlow(callControlManager.probeCapabilities())
     val callCapabilities: StateFlow<CallControlCapabilities> = _callCapabilities.asStateFlow()
 
@@ -243,6 +295,9 @@ class AssistantCoordinator(
 
     private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
     val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
+
+    private val _pendingMediaRequest = MutableStateFlow<PendingMediaRequest?>(null)
+    val pendingMediaRequest: StateFlow<PendingMediaRequest?> = _pendingMediaRequest.asStateFlow()
 
     private val _permissionItems = MutableStateFlow<List<PermissionItemState>>(emptyList())
     val permissionItems: StateFlow<List<PermissionItemState>> = _permissionItems.asStateFlow()
@@ -282,6 +337,8 @@ class AssistantCoordinator(
     private var lastProactiveOfferAtMs: Long = 0L
     private var lastNotifDedupeKey: String = ""
     private var lastUserInteractionAtMs: Long = System.currentTimeMillis()
+    private var lastSelectedMediaUri: Uri? = null
+    private var lastSelectedMediaIsVideo: Boolean = false
     private val emptyScreenTracker = ScreenUnderstandingEngine.EmptyScreenAwarenessTracker()
 
     fun initializeOnce() {
@@ -296,9 +353,50 @@ class AssistantCoordinator(
             val errState = voiceEngine.state.value
             if (errState is VoiceUiState.Error) {
                 systemHealthMonitor?.recordError("SpeechRecognizer", errState.message)
-                // Prevent trapping the user in an infinite mic error chime loop
-                voiceConversationLoopActive = false
-                sessionState.setVoiceConversationActive(false)
+                val cat = voiceEngine.lastRecognitionErrorCategory
+                val snapNow = sessionState.snapshot.value
+                val blockedForever = cat in setOf(
+                    AudioErrorCategory.PERMISSION_DENIED,
+                    AudioErrorCategory.OS_PRIVACY_BLOCKED,
+                    AudioErrorCategory.FATAL
+                ) || snapNow.shutdownComplete ||
+                    snapNow.phase in setOf(AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) ||
+                    settings.value.silentModeEnabled ||
+                    _isThinking.value ||
+                    voiceEngine.isCurrentlySpeaking
+
+                if (blockedForever || !voiceConversationLoopActive) {
+                    voiceConversationLoopActive = false
+                    sessionState.setVoiceConversationActive(false)
+                } else {
+                    consecutiveVoiceLoopErrors++
+                    if (consecutiveVoiceLoopErrors >= 8) {
+                        // Circuit breaker to protect battery & OS binder when recognizer continuously fails
+                        voiceConversationLoopActive = false
+                        sessionState.setVoiceConversationActive(false)
+                    } else {
+                        voiceEngine.markRecoveryCycleStarted()
+                        sessionState.setRecovering("মাইক্রোফোন পুনরায় চালু হচ্ছে...")
+                        scope.launch {
+                            if (cat == AudioErrorCategory.AUDIO_HARDWARE) {
+                                delay(25L)
+                            }
+                            val latest = sessionState.snapshot.value
+                            if (voiceConversationLoopActive &&
+                                !settings.value.silentModeEnabled &&
+                                !latest.shutdownComplete &&
+                                latest.phase !in setOf(AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) &&
+                                !_isThinking.value &&
+                                !voiceEngine.isCurrentlySpeaking &&
+                                !voiceEngine.isCurrentlyListening
+                            ) {
+                                startVoiceListeningLoopTurn(forceRestart = true)
+                            }
+                        }
+                    }
+                }
+            } else {
+                consecutiveVoiceLoopErrors = 0
             }
         }
         refreshPermissions()
@@ -343,7 +441,7 @@ class AssistantCoordinator(
             if (initialSettings.silentModeEnabled) {
                 sessionState.setSilent()
             }
-            // API-first rule: NEVER trigger Cartesia API calls on startup unless user already saved a key
+            // API-first rule: NEVER trigger Cartesia/ElevenLabs API calls on startup unless user already saved a key
             if (apiKeyStore.hasKey(ApiProviderKey.CARTESIA)) {
                 voiceEngine.connectCartesia(
                     preferredVoiceId = initialSettings.cartesiaDefaultVoiceId,
@@ -354,6 +452,19 @@ class AssistantCoordinator(
                         voiceName = det.selectedVoice.name,
                         ttsModelId = det.selectedTtsModelId,
                         availableTtsModels = det.availableTtsModels,
+                        connected = true
+                    )
+                }
+            }
+            if (apiKeyStore.hasKey(ApiProviderKey.ELEVENLABS)) {
+                voiceEngine.connectElevenLabs(
+                    preferredVoiceId = initialSettings.elevenLabsVoiceId,
+                    preferredModelId = initialSettings.elevenLabsModelId
+                ).onSuccess { det ->
+                    settingsRepo.saveElevenLabsConnectionMetadata(
+                        voiceId = det.selectedVoice.voiceId,
+                        voiceName = det.selectedVoice.name,
+                        modelId = initialSettings.elevenLabsModelId,
                         connected = true
                     )
                 }
@@ -369,10 +480,22 @@ class AssistantCoordinator(
                     sessionState.updateOperationalFlags(
                         isSilentMode = st.silentModeEnabled,
                         isProactiveWatching = st.proactiveScreenAwarenessEnabled && !st.silentModeEnabled && !inShutdown,
-                        activeProviderLabel = diag.lastUsedProvider?.label ?: "API সংযুক্ত নয়"
+                        activeProviderLabel = diag.lastUsedProvider?.label ?: "OpenRouter AI (অপেক্ষমাণ)"
                     )
                     if (!inShutdown) {
                         syncAmbientAndWakeWordMonitor(st)
+                    }
+                }
+        }
+
+        // Keep full-duplex barge-in monitor synchronized with speaking & voice loop phase transitions
+        scope.launch {
+            sessionState.snapshot
+                .map { Triple(it.phase, it.isVoiceConversationActive, it.shutdownComplete) }
+                .distinctUntilChanged()
+                .collect { (_, _, shutdownComplete) ->
+                    if (!shutdownComplete) {
+                        syncAmbientAndWakeWordMonitor(settings.value)
                     }
                 }
         }
@@ -456,11 +579,14 @@ class AssistantCoordinator(
         val snap = sessionState.snapshot.value
         val inShutdown = snap.phase == AssistantPhase.SHUTDOWN || snap.shutdownComplete
         val inSleep = snap.phase == AssistantPhase.SLEEPING
+        val inPaused = snap.phase == AssistantPhase.PAUSED
 
-        val wantAmbient = st.ambientListeningEnabled && !st.silentModeEnabled && !inShutdown && !inSleep
+        val wantAmbient = st.ambientListeningEnabled && !st.silentModeEnabled && !inShutdown && !inSleep && !inPaused
         val wantWake = st.heyAyraWakeWordEnabled && !inShutdown
+        val wantFullDuplexBargeIn = (voiceConversationLoopActive || voiceEngine.isCurrentlySpeaking || snap.phase == AssistantPhase.SPEAKING) &&
+            !st.silentModeEnabled && !inShutdown && !inSleep && !inPaused
 
-        if ((!wantAmbient && !wantWake) || !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
+        if ((!wantAmbient && !wantWake && !wantFullDuplexBargeIn) || !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
             ambientWakeAudioEngine.stopMonitoring()
             sessionState.updateOperationalFlags(
                 isAmbientListening = false,
@@ -474,12 +600,11 @@ class AssistantCoordinator(
         }
 
         val started = ambientWakeAudioEngine.startMonitoring(
-            ambientMode = wantAmbient,
+            ambientMode = wantAmbient || wantFullDuplexBargeIn,
             wakeWordMode = wantWake,
             isSpeakingOrBusy = {
                 val cur = sessionState.snapshot.value
-                cur.phase == AssistantPhase.SPEAKING ||
-                    cur.phase == AssistantPhase.LISTENING ||
+                cur.phase == AssistantPhase.LISTENING ||
                     cur.phase == AssistantPhase.THINKING ||
                     _isThinking.value
             },
@@ -506,21 +631,30 @@ class AssistantCoordinator(
         if (cur.phase == AssistantPhase.LISTENING || voiceEngine.isCurrentlyListening) return
         if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) return
 
+        val isSpeakingNow = voiceEngine.isCurrentlySpeaking || cur.phase == AssistantPhase.SPEAKING
+        val shouldStopSpeakingFirst = isSpeakingNow && st.interruptPolicy == InterruptPolicy.ANY_SPEECH_INTERRUPTS
+
         voiceEngine.startListening(
             preferredLocaleTag = "bn-BD",
             forceRestart = false,
-            interruptSpeaking = false
+            interruptSpeaking = shouldStopSpeakingFirst
         ) { recognizedText, _ ->
             val clean = recognizedText.trim()
             if (clean.isBlank()) return@startListening
             val snapshotNow = sessionState.snapshot.value
-            if (voiceEngine.isCurrentlySpeaking &&
-                VoiceEngine.shouldInterruptSpeaking(clean, st.interruptPolicy)
-            ) {
-                sendMessage(clean, fromVoiceTurn = true)
+            val stillSpeaking = voiceEngine.isCurrentlySpeaking || snapshotNow.phase == AssistantPhase.SPEAKING
+            if (stillSpeaking) {
+                if (VoiceEngine.shouldInterruptSpeaking(clean, st.interruptPolicy) ||
+                    VoiceEngine.isExplicitInterruptPhrase(clean)
+                ) {
+                    voiceEngine.stopSpeaking()
+                    sendMessage(clean, fromVoiceTurn = true)
+                }
             } else if (VoiceEngine.isExplicitInterruptPhrase(clean)) {
                 sendMessage(clean, fromVoiceTurn = true)
-            } else if (snapshotNow.phase == AssistantPhase.SLEEPING || (!st.ambientListeningEnabled && st.heyAyraWakeWordEnabled)) {
+            } else if (snapshotNow.phase == AssistantPhase.SLEEPING ||
+                (!st.ambientListeningEnabled && !voiceConversationLoopActive && st.heyAyraWakeWordEnabled)
+            ) {
                 if (AmbientWakeAudioEngine.isHeyAyraWakePhrase(clean)) {
                     val remainder = AmbientWakeAudioEngine.stripWakePhrasePrefix(clean)
                     wakeUpFromSleepOrShutdown()
@@ -725,6 +859,7 @@ class AssistantCoordinator(
             forceRestart = forceRestart,
             interruptSpeaking = false
         ) { recognizedText, _ ->
+            consecutiveVoiceLoopErrors = 0
             sendMessage(recognizedText, fromVoiceTurn = true)
         }
     }
@@ -920,7 +1055,7 @@ class AssistantCoordinator(
                 )
             } else {
                 Result.failure(
-                    IllegalStateException("ভয়েস মেসেজ ট্রান্সক্রাইব করতে Settings → AI Providers থেকে Groq অথবা Gemini API Key যুক্ত করুন।")
+                    IllegalStateException("অফলাইন ভয়েস মেসেজ ট্রান্সক্রিপশন উপলব্ধ নয় — অনুগ্রহ করে সরাসরি লাইভ মাইক্রোফোন ব্যবহার করো।")
                 )
             }
 
@@ -1006,7 +1141,8 @@ class AssistantCoordinator(
             ttsModelId = settings.value.cartesiaTtsModelId,
             isCustomVoiceActive = isCustom,
             speechSpeed = settings.value.voiceSpeed,
-            allowRepeat = true
+            allowRepeat = true,
+            preferredTtsProvider = TtsProviderType.CARTESIA
         )
     }
 
@@ -1209,16 +1345,83 @@ class AssistantCoordinator(
     }
 
     fun attachImageUri(uri: Uri) {
+        val meta = resolveFileMetadata(uri)
+        lastSelectedMediaUri = uri
+        lastSelectedMediaIsVideo = false
         _pendingAttachment.value = PendingAttachment(
             uri = uri,
-            displayName = resolveDisplayName(uri),
-            isImage = true
+            displayName = meta.displayName,
+            isImage = true,
+            sizeBytes = meta.sizeBytes,
+            mimeType = meta.mimeType
         )
+    }
+
+    fun clearPendingMediaRequest() {
+        _pendingMediaRequest.value = null
+    }
+
+    fun onPickedMediaFromGallery(uri: Uri, isVideo: Boolean, pickIntentQuery: String = "") {
+        val meta = resolveFileMetadata(uri)
+        lastSelectedMediaUri = uri
+        lastSelectedMediaIsVideo = isVideo
+        val name = meta.displayName
+        val detailLabel = meta.formattedSummaryBn()
+        if (!isVideo && pickIntentQuery != "delete_target") {
+            _pendingAttachment.value = PendingAttachment(
+                uri = uri,
+                displayName = name,
+                isImage = true,
+                sizeBytes = meta.sizeBytes,
+                mimeType = meta.mimeType
+            )
+            scope.launch {
+                saveAndSpeakAssistantReply(
+                    "ছবি নির্বাচন করা হয়েছে: $detailLabel। এখন ছবিটি সম্পর্কে জানতে চাও বা 'এই ছবিটি Delete করো' বলো।",
+                    "bn",
+                    actionSummary = "ছবি নির্বাচিত"
+                )
+            }
+        } else if (pickIntentQuery == "delete_target") {
+            scope.launch {
+                val prep = actionEngine.prepareMediaDelete(uri, name, isVideo)
+                handleActionOutcome(prep)
+            }
+        } else {
+            scope.launch {
+                saveAndSpeakAssistantReply(
+                    "ভিডিও নির্বাচন করা হয়েছে: $detailLabel। ডিলিট করতে চাইলে বলো 'এই ভিডিওটি Delete করো'।",
+                    "bn",
+                    actionSummary = "ভিডিও নির্বাচিত"
+                )
+            }
+        }
+    }
+
+    fun onSystemMediaDeleteCompleted(deleted: Boolean, displayName: String) {
+        scope.launch {
+            if (deleted) {
+                lastSelectedMediaUri = null
+                saveAndSpeakAssistantReply(
+                    "\"$displayName\" স্থায়ীভাবে মুছে ফেলা হয়েছে।",
+                    "bn",
+                    actionSummary = "মিডিয়া ডিলিট",
+                    showSuccessPulse = true
+                )
+            } else {
+                saveAndSpeakAssistantReply(
+                    "\"$displayName\" ডিলিট করা বাতিল রাখা হয়েছে।",
+                    "bn",
+                    actionSummary = "ডিলিট বাতিল"
+                )
+            }
+        }
     }
 
     fun attachDocumentUri(uri: Uri) {
         scope.launch {
-            val name = resolveDisplayName(uri)
+            val meta = resolveFileMetadata(uri)
+            val name = meta.displayName
             val text = withContext(Dispatchers.IO) {
                 runCatching {
                     appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
@@ -1229,13 +1432,15 @@ class AssistantCoordinator(
                 }.getOrNull().orEmpty()
             }
             if (text.isBlank()) {
-                _toastBanner.value = "\"$name\" ফাইল থেকে পাঠযোগ্য লেখা পাওয়া যায়নি। .txt, .md বা .json ফাইল ব্যবহার করো।"
+                _toastBanner.value = "\"${meta.formattedSummaryBn()}\" ফাইল থেকে পাঠযোগ্য লেখা পাওয়া যায়নি। .txt, .md বা .json ফাইল ব্যবহার করো।"
             } else {
                 _pendingAttachment.value = PendingAttachment(
                     uri = uri,
                     displayName = name,
                     isImage = false,
-                    textSnippet = text
+                    textSnippet = text,
+                    sizeBytes = meta.sizeBytes,
+                    mimeType = meta.mimeType
                 )
             }
         }
@@ -1268,31 +1473,38 @@ class AssistantCoordinator(
         val attachment = _pendingAttachment.value
         if (text.isBlank() && attachment == null) return
 
-        // Smart interruption gated by user InterruptPolicy
+        // Smart Full-Duplex Barge-In gated by user InterruptPolicy (preserves conversation context & unrelated background tasks)
         if (attachment == null && voiceEngine.isCurrentlySpeaking &&
             VoiceEngine.shouldInterruptSpeaking(text, settings.value.interruptPolicy)
         ) {
+            sessionState.setInterrupted("বাধা দেওয়া হয়েছে — নতুন কথা শুনছি")
             voiceEngine.stopSpeaking()
             clearCommandQueue()
             if (VoiceEngine.isExplicitInterruptPhrase(text)) {
                 _toastBanner.value = "কথা বলা থামানো হয়েছে"
                 if (!_isThinking.value) {
                     sessionState.setIdle()
+                    if (fromVoiceTurn || voiceConversationLoopActive) {
+                        startVoiceListeningLoopTurn(forceRestart = true)
+                    }
                 }
                 return
             }
+            // Fall through immediately to process the interrupting user turn with preserved context!
         } else if (attachment == null && VoiceEngine.isExplicitInterruptPhrase(text)) {
+            sessionState.setInterrupted("কথা বলা থামানো হয়েছে")
             voiceEngine.stopSpeaking()
             clearCommandQueue()
             _toastBanner.value = "কথা বলা থামানো হয়েছে"
             if (!_isThinking.value) {
                 sessionState.setIdle()
+                if (fromVoiceTurn || voiceConversationLoopActive) {
+                    startVoiceListeningLoopTurn(forceRestart = true)
+                }
             }
             return
-        }
-
-        // Talk-While-Working: queue commands instead of dropping them or cutting off ongoing speech!
-        if (_isThinking.value || voiceEngine.isCurrentlySpeaking) {
+        } else if (_isThinking.value || voiceEngine.isCurrentlySpeaking) {
+            // Queue commands when user didn't interrupt (e.g., Queue policy)
             val isDup = commandQueue.lastOrNull()?.text?.equals(text, ignoreCase = true) == true
             if (!isDup && commandQueue.size < 5) {
                 if (attachment != null) {
@@ -1509,6 +1721,9 @@ class AssistantCoordinator(
                 ttsModelId = currentSettings.cartesiaTtsModelId,
                 isCustomVoiceActive = currentSettings.isCustomVoiceActive,
                 speechSpeed = currentSettings.voiceSpeed,
+                preferredTtsProvider = currentSettings.ttsProviderType,
+                preferredElevenLabsVoiceId = currentSettings.elevenLabsVoiceId,
+                elevenLabsModelId = currentSettings.elevenLabsModelId,
                 onCartesiaDefaultResolved = { chosen ->
                     scope.launch {
                         settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
@@ -2270,6 +2485,56 @@ class AssistantCoordinator(
                     )
                 }
             }
+
+            AyraIntentType.OPEN_GALLERY -> {
+                maybeAutoActivateFloatingOrb("গ্যালারি খোলা হচ্ছে")
+                when (val outcome = actionEngine.openGallery()) {
+                    is ActionOutcome.Executed -> {
+                        actionSummary = outcome.message
+                        finalReply = outcome.message
+                        showSuccess = true
+                    }
+                    is ActionOutcome.Failed -> {
+                        actionSummary = outcome.reason
+                        finalReply = outcome.reason
+                        sessionState.setError(outcome.reason)
+                    }
+                    else -> Unit
+                }
+            }
+
+            AyraIntentType.FIND_PHOTO -> {
+                val query = plan.urlOrQuery.ifBlank { plan.screenTargetText }
+                _pendingMediaRequest.value = PendingMediaRequest.PickPhoto(query)
+                actionSummary = "ছবি বাছাই (Photo Picker)"
+                finalReply = "Play-নিরাপদ Android Photo Picker খুলে দিচ্ছি — অনুগ্রহ করে তোমার পছন্দের ছবিটি বেছে নাও।"
+                showSuccess = true
+            }
+
+            AyraIntentType.FIND_VIDEO -> {
+                val query = plan.urlOrQuery.ifBlank { plan.screenTargetText }
+                _pendingMediaRequest.value = PendingMediaRequest.PickVideo(query)
+                actionSummary = "ভিডিও বাছাই (Photo Picker)"
+                finalReply = "Android Photo Picker খুলে দিচ্ছি — অনুগ্রহ করে ভিডিওটি বেছে নাও।"
+                showSuccess = true
+            }
+
+            AyraIntentType.DELETE_MEDIA -> {
+                val uri = lastSelectedMediaUri
+                if (uri != null) {
+                    val outcome = actionEngine.prepareMediaDelete(
+                        mediaUri = uri,
+                        displayName = resolveDisplayName(uri),
+                        isVideo = lastSelectedMediaIsVideo
+                    )
+                    handleActionOutcome(outcome)
+                    return
+                } else {
+                    _pendingMediaRequest.value = PendingMediaRequest.PickPhoto("delete_target")
+                    actionSummary = "ডিলিটের জন্য ছবি বাছাই"
+                    finalReply = "নিরাপত্তার জন্য প্রথমে Android Photo Picker থেকে যে ছবি বা ফাইল ডিলিট করতে চাও সেটি নির্বাচন করো, তারপর তোমার অনুমতি নিশ্চিত হলেই কেবল ডিলিট করা হবে।"
+                }
+            }
         }
 
         saveAndSpeakAssistantReply(finalReply, "bn", actionSummary = actionSummary, showSuccessPulse = showSuccess)
@@ -2573,13 +2838,29 @@ class AssistantCoordinator(
         val pending = _pendingConfirmation.value ?: return
         _pendingConfirmation.value = null
         scope.launch {
+            if (pending is PendingSensitiveAction.MediaDelete &&
+                pending.mediaUri != null &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+            ) {
+                // On Android 11+, Photo Picker / MediaStore URIs use system delete confirmation IntentSender
+                _pendingMediaRequest.value = PendingMediaRequest.RequestSystemDelete(
+                    uri = pending.mediaUri,
+                    displayName = pending.displayName,
+                    isVideo = pending.isVideo
+                )
+                return@launch
+            }
             sessionState.setExecuting("কাজ চলছে...")
             val outcome = withContext(Dispatchers.IO) {
                 actionEngine.executeConfirmedAction(pending)
             }
             when (outcome) {
-                is ActionOutcome.Executed ->
+                is ActionOutcome.Executed -> {
+                    if (pending is PendingSensitiveAction.MediaDelete) {
+                        lastSelectedMediaUri = null
+                    }
                     saveAndSpeakAssistantReply(outcome.message, "bn", actionSummary = outcome.message, showSuccessPulse = true)
+                }
                 is ActionOutcome.Failed -> {
                     sessionState.setError(outcome.reason)
                     saveAndSpeakAssistantReply(outcome.reason, "bn", actionSummary = outcome.reason, isError = true)
@@ -2659,7 +2940,7 @@ class AssistantCoordinator(
     private fun maybeResumeVoiceLoopAfterReply(isError: Boolean) {
         if (isError) {
             consecutiveVoiceLoopErrors++
-            if (consecutiveVoiceLoopErrors >= 2) {
+            if (consecutiveVoiceLoopErrors >= 8) {
                 voiceConversationLoopActive = false
                 sessionState.setVoiceConversationActive(false)
                 return
@@ -2672,7 +2953,7 @@ class AssistantCoordinator(
         val snap = sessionState.snapshot.value
         if (st.silentModeEnabled ||
             snap.shutdownComplete ||
-            snap.phase in setOf(AssistantPhase.SILENT, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) ||
+            snap.phase in setOf(AssistantPhase.SILENT, AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) ||
             _isThinking.value ||
             _missingPermissionPrompt.value != null ||
             !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO) ||
@@ -2680,19 +2961,8 @@ class AssistantCoordinator(
         ) {
             return
         }
-        scope.launch {
-            delay(220L)
-            val latest = sessionState.snapshot.value
-            if (voiceConversationLoopActive &&
-                !settings.value.silentModeEnabled &&
-                !latest.shutdownComplete &&
-                latest.phase !in setOf(AssistantPhase.SILENT, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) &&
-                !_isThinking.value &&
-                !voiceEngine.isCurrentlyListening
-            ) {
-                startVoiceListeningLoopTurn(forceRestart = false)
-            }
-        }
+        // Zero-delay post-TTS microphone restart for always-on natural flow
+        startVoiceListeningLoopTurn(forceRestart = false)
     }
 
     private suspend fun speakAckIfEnabled(ack: String) {
@@ -2708,6 +2978,9 @@ class AssistantCoordinator(
             isCustomVoiceActive = st.isCustomVoiceActive,
             speechSpeed = st.voiceSpeed,
             allowRepeat = true,
+            preferredTtsProvider = st.ttsProviderType,
+            preferredElevenLabsVoiceId = st.elevenLabsVoiceId,
+            elevenLabsModelId = st.elevenLabsModelId,
             onCartesiaDefaultResolved = { chosen ->
                 scope.launch {
                     settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
@@ -2853,6 +3126,9 @@ class AssistantCoordinator(
             isCustomVoiceActive = currentSettings.isCustomVoiceActive,
             speechSpeed = currentSettings.voiceSpeed,
             allowRepeat = allowRepeat,
+            preferredTtsProvider = currentSettings.ttsProviderType,
+            preferredElevenLabsVoiceId = currentSettings.elevenLabsVoiceId,
+            elevenLabsModelId = currentSettings.elevenLabsModelId,
             onCartesiaDefaultResolved = { chosen ->
                 scope.launch {
                     settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
@@ -2972,6 +3248,7 @@ class AssistantCoordinator(
         _zAiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.ZAI)
         _optionalKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPTIONAL_AI)
         _cartesiaKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA)
+        _elevenLabsKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.ELEVENLABS)
     }
 
     fun testFirebaseBackend() {
@@ -3317,6 +3594,109 @@ class AssistantCoordinator(
         }
     }
 
+    fun connectElevenLabsApi(rawKey: String) {
+        val trimmed = rawKey.trim().ifBlank { apiKeyStore.getKey(ApiProviderKey.ELEVENLABS) }
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক ElevenLabs API Key দিন।"
+            return
+        }
+        scope.launch {
+            val cur = settings.value
+            val res = voiceEngine.connectElevenLabs(
+                apiKeyOverride = trimmed,
+                preferredVoiceId = cur.elevenLabsVoiceId,
+                preferredModelId = cur.elevenLabsModelId
+            )
+            res.onSuccess { det ->
+                apiKeyStore.saveKey(ApiProviderKey.ELEVENLABS, trimmed)
+                refreshMaskedKeyStates()
+                settingsRepo.saveElevenLabsConnectionMetadata(
+                    voiceId = det.selectedVoice.voiceId,
+                    voiceName = det.selectedVoice.name,
+                    modelId = cur.elevenLabsModelId,
+                    connected = true
+                )
+                _toastBanner.value = "ElevenLabs সংযুক্ত: ${det.selectedVoice.name}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "ElevenLabs API সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun reconnectElevenLabsApi() {
+        val existing = apiKeyStore.getKey(ApiProviderKey.ELEVENLABS).orEmpty()
+        if (existing.isBlank()) {
+            _toastBanner.value = "সংরক্ষিত ElevenLabs API Key পাওয়া যায়নি।"
+            return
+        }
+        connectElevenLabsApi(existing)
+    }
+
+    fun disconnectElevenLabsApi() {
+        scope.launch {
+            apiKeyStore.clearKey(ApiProviderKey.ELEVENLABS)
+            refreshMaskedKeyStates()
+            voiceEngine.disconnectElevenLabs()
+            settingsRepo.clearElevenLabsConnectionMetadata()
+            _toastBanner.value = "ElevenLabs API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    fun selectElevenLabsVoice(voice: ElevenLabsVoiceInfo) {
+        scope.launch {
+            settingsRepo.setElevenLabsVoice(voice.voiceId, voice.name)
+            _toastBanner.value = "ElevenLabs ভয়েস নির্বাচিত: ${voice.name}"
+        }
+    }
+
+    fun previewElevenLabsVoice(voiceId: String? = null) {
+        val targetId = (voiceId ?: settings.value.elevenLabsVoiceId).trim()
+        val sample = "হ্যালো, আমি আয়রা। এটি ElevenLabs বাংলা ভয়েস নমুনা।"
+        sessionState.startSession()
+        voiceEngine.speak(
+            text = sample,
+            languageTag = "bn",
+            preferredVoiceName = settings.value.preferredVoiceName,
+            preferredCartesiaVoiceId = settings.value.effectiveCartesiaVoiceId(),
+            ttsModelId = settings.value.cartesiaTtsModelId,
+            isCustomVoiceActive = settings.value.isCustomVoiceActive,
+            speechSpeed = settings.value.voiceSpeed,
+            allowRepeat = true,
+            preferredTtsProvider = TtsProviderType.ELEVENLABS,
+            preferredElevenLabsVoiceId = targetId,
+            elevenLabsModelId = settings.value.elevenLabsModelId
+        )
+    }
+
+    fun updateTtsProviderType(provider: TtsProviderType) {
+        scope.launch {
+            settingsRepo.setTtsProviderType(provider)
+            _toastBanner.value = "প্রাথমিক ভয়েস ইঞ্জিন: ${provider.label}"
+        }
+    }
+
+    fun updateOpenRouterModelSlots(primary: String, secondary: String, backup: String) {
+        scope.launch {
+            settingsRepo.setOpenRouterModelSlots(primary, secondary, backup)
+            if (primary.isNotBlank()) {
+                aiEngine.selectDedicatedProviderModelDiagnostics(AiProviderType.OPENROUTER, primary)
+            }
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "OpenRouter মডেল স্লট সংরক্ষিত হয়েছে।"
+        }
+    }
+
+    fun updateOpenRouterPaidSwitchApproved(approved: Boolean) {
+        scope.launch {
+            settingsRepo.setOpenRouterPaidSwitchApproved(approved)
+            _toastBanner.value = if (approved) {
+                "ব্যালেন্স থাকলে OpenRouter পেইড ফলব্যাক অনুমোদিত"
+            } else {
+                "OpenRouter ফ্রি-সুরক্ষা মোড চালু"
+            }
+        }
+    }
+
     fun updateResponseStyle(style: ResponseStyle) {
         scope.launch {
             settingsRepo.setResponseStyle(style)
@@ -3493,6 +3873,21 @@ class AssistantCoordinator(
                             availableModels = conn.availableModels,
                             connected = true
                         )
+                        if (provider == AiProviderType.OPENROUTER && conn.openRouterModels.isNotEmpty()) {
+                            val freeIds = conn.openRouterModels.filter { it.isFree }.map { it.id }
+                            settingsRepo.saveOpenRouterDiscoveryMetadata(
+                                selectedModelId = conn.selectedModel,
+                                secondaryModelId = settings.value.openRouterSecondaryModelId.ifBlank {
+                                    freeIds.firstOrNull { it != conn.selectedModel }.orEmpty()
+                                },
+                                backupModelId = settings.value.openRouterBackupModelId.ifBlank {
+                                    freeIds.filter { it != conn.selectedModel }.getOrNull(1).orEmpty()
+                                },
+                                availableModels = conn.availableModels,
+                                freeModels = freeIds,
+                                connected = true
+                            )
+                        }
                         firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
                         _toastBanner.value = "${provider.label} সংযুক্ত: ${conn.selectedModel}"
                     }.onFailure { err ->
@@ -3528,6 +3923,23 @@ class AssistantCoordinator(
                             availableModels = models,
                             connected = true
                         )
+                        if (provider == AiProviderType.OPENROUTER) {
+                            val infos = aiDiagnostics.value.openRouterModelInfos
+                            val freeIds = infos.filter { it.isFree }.map { it.id }
+                                .ifEmpty { models.filter { OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, it) } }
+                            settingsRepo.saveOpenRouterDiscoveryMetadata(
+                                selectedModelId = chosen,
+                                secondaryModelId = settings.value.openRouterSecondaryModelId.ifBlank {
+                                    freeIds.firstOrNull { it != chosen }.orEmpty()
+                                },
+                                backupModelId = settings.value.openRouterBackupModelId.ifBlank {
+                                    freeIds.filter { it != chosen }.getOrNull(1).orEmpty()
+                                },
+                                availableModels = models,
+                                freeModels = freeIds,
+                                connected = true
+                            )
+                        }
                         _toastBanner.value = "${models.size}টি ${provider.label} মডেল পাওয়া গেছে"
                     }.onFailure { err ->
                         _toastBanner.value = err.localizedMessage ?: "${provider.label} মডেল তালিকা আনা যায়নি।"
@@ -3724,13 +4136,38 @@ class AssistantCoordinator(
         }
     }
 
-    private fun resolveDisplayName(uri: Uri): String {
-        return runCatching {
-            appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+    private fun resolveDisplayName(uri: Uri): String = resolveFileMetadata(uri).displayName
+
+    fun resolveFileMetadata(uri: Uri): FileMetadataInfo {
+        var displayName: String? = null
+        var sizeBytes: Long = -1L
+        runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        sizeBytes = cursor.getLong(sizeIdx)
+                    }
+                }
             }
-        }.getOrNull() ?: uri.lastPathSegment ?: "ফাইল"
+        }
+        val mimeType = runCatching { appContext.contentResolver.getType(uri).orEmpty() }.getOrDefault("")
+        val resolvedName = displayName ?: uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "ফাইল"
+        return FileMetadataInfo(
+            displayName = resolvedName,
+            sizeBytes = sizeBytes,
+            mimeType = mimeType
+        )
     }
 
     private fun decodeBitmapFromUri(uri: Uri): Bitmap? {

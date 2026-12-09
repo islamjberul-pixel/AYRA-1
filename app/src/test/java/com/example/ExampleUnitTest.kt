@@ -530,9 +530,13 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `intent enum includes all 42 core, live info, call, automation, recovery, model switch, health, silent, sleep, and shutdown intents`() {
+    fun `intent enum includes all 46 core, live info, call, automation, recovery, model switch, health, silent, sleep, shutdown, and gallery intents`() {
         val intents = AyraIntentType.entries.toSet()
-        assertEquals(42, AyraIntentType.entries.size)
+        assertEquals(46, AyraIntentType.entries.size)
+        assertTrue(AyraIntentType.OPEN_GALLERY in intents)
+        assertTrue(AyraIntentType.FIND_PHOTO in intents)
+        assertTrue(AyraIntentType.FIND_VIDEO in intents)
+        assertTrue(AyraIntentType.DELETE_MEDIA in intents)
         assertTrue(AyraIntentType.WHATSAPP_MESSAGE in intents)
         assertTrue(AyraIntentType.WHATSAPP_CALL in intents)
         assertTrue(AyraIntentType.ANSWER_CALL in intents)

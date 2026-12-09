@@ -28,7 +28,8 @@ enum class ApiProviderKey(val prefKey: String, val label: String) {
     OPENAI("openai_api_key_enc", "OpenAI API"),
     ZAI("zai_api_key_enc", "Z.AI (GLM) API"),
     OPTIONAL_AI("optional_ai_key_enc", "Optional AI API"),
-    CARTESIA("cartesia_api_key_enc", "Cartesia API")
+    CARTESIA("cartesia_api_key_enc", "Cartesia API"),
+    ELEVENLABS("elevenlabs_api_key_enc", "ElevenLabs API")
 }
 
 /**
@@ -155,7 +156,7 @@ object SecretRedactor {
     private val SK_KEY_REGEX = Regex("sk[_\\-][0-9A-Za-z_\\-]{10,}")
     private val BEARER_REGEX = Regex("(?i)(Authorization\\s*[:=]?\\s*Bearer\\s+|Bearer\\s+)[^\\s\"']+")
     private val QUERY_KEY_REGEX = Regex("(?i)([?&](?:key|api_key|token)=)[^&\\s\"']+")
-    private val HEADER_KEY_REGEX = Regex("(?i)(x-goog-api-key\\s*[:=]\\s*)[^\\s\"']+")
+    private val HEADER_KEY_REGEX = Regex("(?i)((?:x-goog-api-key|xi-api-key)\\s*[:=]\\s*)[^\\s\"']+")
 
     fun sanitize(rawText: String?, vararg knownSecrets: String): String {
         val base = rawText.orEmpty().trim()

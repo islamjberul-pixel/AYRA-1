@@ -24,7 +24,8 @@ enum class PermissionKind {
     NOTIFICATION_LISTENER_SETTINGS,
     EXACT_ALARM_SETTINGS,
     BATTERY_OPTIMIZATION_SETTINGS,
-    APP_DETAILS_SETTINGS
+    APP_DETAILS_SETTINGS,
+    PHOTO_PICKER_INFO
 }
 
 enum class PermissionStatusBadge(val label: String) {
@@ -267,6 +268,16 @@ class PermissionManager(private val context: Context) {
                     else -> PermissionStatusBadge.GRANTED
                 },
                 supportNote = "সিস্টেম সীমাবদ্ধতা: গভীর ডোজ বা স্ক্রিন লকে সব অ্যান্ড্রয়েড ফোনে অফ-স্ক্রিন ওয়েক ওয়ার্ড কাজ করে না; অর্ভ বা অ্যাপ সক্রিয় রাখলে কাজ করে।"
+            ),
+            PermissionItemState(
+                id = "media_photo_picker",
+                title = "গ্যালারি ও ফাইল (Photo Picker / SAF)",
+                reason = "গুগল প্লে নীতি মেনে ব্রড স্টোরেজ পারমিশন ছাড়াই অ্যান্ড্রয়েড Photo Picker ও System File Picker দিয়ে ছবি, ভিডিও ও ফাইল নিরাপদে ব্যবহার করা হয়।",
+                isGranted = true,
+                isRequiredForCore = false,
+                kind = PermissionKind.PHOTO_PICKER_INFO,
+                statusBadge = PermissionStatusBadge.GRANTED,
+                supportNote = "কোনো READ_EXTERNAL_STORAGE / READ_MEDIA_* পারমিশন চাওয়া হয় না; আপনি যখন চান তখনই নির্বাচিত ফাইলে অ্যাক্সেস থাকে।"
             )
         )
     }
@@ -293,6 +304,7 @@ class PermissionManager(private val context: Context) {
             )
             PermissionKind.SCREEN_CAPTURE_CONSENT,
             PermissionKind.APP_DETAILS_SETTINGS,
+            PermissionKind.PHOTO_PICKER_INFO,
             PermissionKind.RUNTIME -> Intent(
                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                 Uri.parse("package:${context.packageName}")

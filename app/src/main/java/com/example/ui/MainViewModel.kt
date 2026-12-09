@@ -35,9 +35,15 @@ import com.example.session.AssistantSessionSnapshot
 import com.example.session.MissingPermissionPrompt
 import com.example.session.PendingAttachment
 import com.example.session.VoiceCloneUiState
+import com.example.data.repository.TtsProviderType
+import com.example.session.PendingMediaRequest
 import com.example.voice.AmbientWakeState
+import com.example.voice.AudioDiagnosticSnapshot
 import com.example.voice.CartesiaStatus
 import com.example.voice.CartesiaVoiceInfo
+import com.example.voice.ElevenLabsStatus
+import com.example.voice.ElevenLabsSubscriptionInfo
+import com.example.voice.ElevenLabsVoiceInfo
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceCloneClipState
 import com.example.voice.VoiceMessageDraftState
@@ -64,6 +70,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val availableVoices: StateFlow<List<VoiceOption>> = coordinator.availableVoices
     val cartesiaStatus: StateFlow<CartesiaStatus> = coordinator.cartesiaStatus
     val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = coordinator.cartesiaFemaleVoices
+    val elevenLabsStatus: StateFlow<ElevenLabsStatus> = coordinator.elevenLabsStatus
+    val elevenLabsVoices: StateFlow<List<ElevenLabsVoiceInfo>> = coordinator.elevenLabsVoices
+    val elevenLabsSubscription: StateFlow<ElevenLabsSubscriptionInfo> = coordinator.elevenLabsSubscription
+    val audioDiagnostics: StateFlow<AudioDiagnosticSnapshot> = coordinator.audioDiagnostics
     val voiceCloneClipState: StateFlow<VoiceCloneClipState> = coordinator.voiceCloneClipState
     val voiceCloneUiState: StateFlow<VoiceCloneUiState> = coordinator.voiceCloneUiState
     val nativeFemaleStatus: StateFlow<NativeFemaleTtsStatus> = coordinator.nativeFemaleStatus
@@ -80,6 +90,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val zAiKeyMasked: StateFlow<String> = coordinator.zAiKeyMasked
     val optionalKeyMasked: StateFlow<String> = coordinator.optionalKeyMasked
     val cartesiaKeyMasked: StateFlow<String> = coordinator.cartesiaKeyMasked
+    val elevenLabsKeyMasked: StateFlow<String> = coordinator.elevenLabsKeyMasked
     val ambientWakeState: StateFlow<AmbientWakeState> = coordinator.ambientWakeState
     val callCapabilities: StateFlow<CallControlCapabilities> = coordinator.callCapabilities
     val isOrbRunning: StateFlow<Boolean> = FloatingOrbService.isRunning
@@ -92,6 +103,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val missingPermissionPrompt: StateFlow<MissingPermissionPrompt?> = coordinator.missingPermissionPrompt
     val lastBrowserSearchUrl: StateFlow<String?> = coordinator.lastBrowserSearchUrl
     val pendingAttachment: StateFlow<PendingAttachment?> = coordinator.pendingAttachment
+    val pendingMediaRequest: StateFlow<PendingMediaRequest?> = coordinator.pendingMediaRequest
     val permissionItems: StateFlow<List<PermissionItemState>> = coordinator.permissionItems
     val toastBanner: StateFlow<String?> = coordinator.toastBanner
     val restorableCheckpoint: StateFlow<TaskCheckpointEntity?> = coordinator.restorableCheckpoint
@@ -168,6 +180,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun attachImageUri(uri: Uri) = coordinator.attachImageUri(uri)
     fun attachDocumentUri(uri: Uri) = coordinator.attachDocumentUri(uri)
     fun clearAttachment() = coordinator.clearAttachment()
+    fun clearPendingMediaRequest() = coordinator.clearPendingMediaRequest()
+    fun onPickedMediaFromGallery(uri: Uri, isVideo: Boolean, query: String = "") =
+        coordinator.onPickedMediaFromGallery(uri, isVideo, query)
+    fun onSystemMediaDeleteCompleted(deleted: Boolean, displayName: String) =
+        coordinator.onSystemMediaDeleteCompleted(deleted, displayName)
     fun sendMessage(rawInput: String) = coordinator.sendMessage(rawInput)
 
     fun selectDisambiguatedContact(contact: ContactMatch) = coordinator.selectDisambiguatedContact(contact)
@@ -253,6 +270,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun reconnectCartesiaApi() = coordinator.reconnectCartesiaApi()
     fun disconnectCartesiaApi() = coordinator.disconnectCartesiaApi()
     fun selectCartesiaTtsModel(modelId: String) = coordinator.selectCartesiaTtsModel(modelId)
+
+    fun connectElevenLabsApi(rawKey: String) = coordinator.connectElevenLabsApi(rawKey)
+    fun reconnectElevenLabsApi() = coordinator.reconnectElevenLabsApi()
+    fun disconnectElevenLabsApi() = coordinator.disconnectElevenLabsApi()
+    fun selectElevenLabsVoice(voice: ElevenLabsVoiceInfo) = coordinator.selectElevenLabsVoice(voice)
+    fun previewElevenLabsVoice(voiceId: String? = null) = coordinator.previewElevenLabsVoice(voiceId)
+    fun updateTtsProviderType(provider: TtsProviderType) = coordinator.updateTtsProviderType(provider)
+    fun updateOpenRouterModelSlots(primary: String, secondary: String, backup: String) =
+        coordinator.updateOpenRouterModelSlots(primary, secondary, backup)
+    fun updateOpenRouterPaidSwitchApproved(approved: Boolean) =
+        coordinator.updateOpenRouterPaidSwitchApproved(approved)
 
     fun updatePrimaryAiProvider(provider: AiProviderType) = coordinator.updatePrimaryAiProvider(provider)
     fun updateFallbackAiProvider(provider: AiProviderType?) = coordinator.updateFallbackAiProvider(provider)

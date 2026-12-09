@@ -1,6 +1,8 @@
 package com.example.ai
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.data.repository.AiProviderType
 import com.example.network.NetworkResilience
@@ -13,11 +15,13 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 private const val TAG = "OpenAiCompatClient"
@@ -33,13 +37,31 @@ enum class ProviderFailureCategory(val labelBn: String) {
     UNKNOWN("অজানা ত্রুটি")
 }
 
+data class OpenRouterModelInfo(
+    val id: String,
+    val name: String,
+    val isFree: Boolean,
+    val contextLength: Long = 0L,
+    val supportsToolCalling: Boolean = true,
+    val supportsStreaming: Boolean = true,
+    val bengaliScore: Int = 50
+)
+
+data class OpenRouterKeyStatus(
+    val usageSummary: String,
+    val hasPositiveBalance: Boolean,
+    val isFreeTier: Boolean
+)
+
 data class DedicatedProviderConnectionResult(
     val provider: AiProviderType,
     val selectedModel: String,
     val availableModels: List<String>,
     val usageOrCredits: String,
     val testedAtMs: Long,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val openRouterModels: List<OpenRouterModelInfo> = emptyList(),
+    val openRouterKeyStatus: OpenRouterKeyStatus? = null
 )
 
 class DedicatedProviderHttpException(
@@ -58,9 +80,10 @@ class DedicatedProviderHttpException(
  */
 class OpenAiCompatibleProviderClient(
     private val apiKeyStore: ApiKeyStore? = null,
-    private val context: Context? = null
+    private val context: Context? = null,
+    okHttpClientOverride: OkHttpClient? = null
 ) {
-    private val client = NetworkResilience.buildResilientOkHttpClient(
+    private val client = okHttpClientOverride ?: NetworkResilience.buildResilientOkHttpClient(
         connectTimeoutSec = 15L,
         readTimeoutSec = 42L,
         writeTimeoutSec = 20L
@@ -112,17 +135,27 @@ class OpenAiCompatibleProviderClient(
 
         val startMs = System.currentTimeMillis()
         try {
-            val modelsRes = fetchAvailableModels(provider, apiKey)
-            val discoveredModels = modelsRes.getOrElse { err ->
-                if (provider == AiProviderType.ZAI &&
-                    (err as? DedicatedProviderHttpException)?.category == ProviderFailureCategory.MODEL_UNSUPPORTED
-                ) {
-                    ZAI_OFFICIAL_GLM_MODELS
-                } else {
+            var discoveredOpenRouterInfos: List<OpenRouterModelInfo> = emptyList()
+            val discoveredModels = if (provider == AiProviderType.OPENROUTER) {
+                val infoRes = fetchOpenRouterModelsDetailed(apiKey)
+                val infos = infoRes.getOrElse { err ->
                     return@withContext Result.failure(err)
                 }
-            }.ifEmpty {
-                if (provider == AiProviderType.ZAI) ZAI_OFFICIAL_GLM_MODELS else emptyList()
+                discoveredOpenRouterInfos = infos
+                infos.map { it.id }
+            } else {
+                val modelsRes = fetchAvailableModels(provider, apiKey)
+                modelsRes.getOrElse { err ->
+                    if (provider == AiProviderType.ZAI &&
+                        (err as? DedicatedProviderHttpException)?.category == ProviderFailureCategory.MODEL_UNSUPPORTED
+                    ) {
+                        ZAI_OFFICIAL_GLM_MODELS
+                    } else {
+                        return@withContext Result.failure(err)
+                    }
+                }.ifEmpty {
+                    if (provider == AiProviderType.ZAI) ZAI_OFFICIAL_GLM_MODELS else emptyList()
+                }
             }
 
             if (discoveredModels.isEmpty()) {
@@ -131,9 +164,22 @@ class OpenAiCompatibleProviderClient(
                 )
             }
 
+            val openRouterStatus = if (provider == AiProviderType.OPENROUTER) {
+                fetchOpenRouterKeyStatus(apiKey)
+            } else null
+
             val preferredClean = preferredModel.trim()
-            val primaryChoice = selectBestModel(provider, discoveredModels, preferredClean)
-            val probeCandidates = (listOf(primaryChoice) + discoveredModels.filter { it != primaryChoice }).take(4)
+            val candidatePool = if (provider == AiProviderType.OPENROUTER &&
+                preferredClean.isBlank() &&
+                openRouterStatus?.hasPositiveBalance != true
+            ) {
+                val freeIds = discoveredModels.filter { isFreeTierModel(AiProviderType.OPENROUTER, it) }
+                if (freeIds.isNotEmpty()) freeIds else discoveredModels
+            } else {
+                discoveredModels
+            }
+            val primaryChoice = selectBestModel(provider, candidatePool, preferredClean)
+            val probeCandidates = (listOf(primaryChoice) + candidatePool.filter { it != primaryChoice }).take(4)
 
             var lastErr: Throwable? = null
             var latestUsage = NO_QUOTA_INFO_BN
@@ -142,7 +188,7 @@ class OpenAiCompatibleProviderClient(
                 if (probe.isSuccess) {
                     latestUsage = probe.getOrNull().orEmpty().ifBlank { NO_QUOTA_INFO_BN }
                     if (provider == AiProviderType.OPENROUTER) {
-                        fetchOpenRouterCredits(apiKey)?.let { creditText ->
+                        openRouterStatus?.usageSummary?.takeIf { it.isNotBlank() }?.let { creditText ->
                             latestUsage = creditText
                         }
                     }
@@ -154,13 +200,15 @@ class OpenAiCompatibleProviderClient(
                             availableModels = discoveredModels,
                             usageOrCredits = latestUsage,
                             testedAtMs = now,
-                            latencyMs = (now - startMs).coerceAtLeast(1L)
+                            latencyMs = (now - startMs).coerceAtLeast(1L),
+                            openRouterModels = discoveredOpenRouterInfos,
+                            openRouterKeyStatus = openRouterStatus
                         )
                     )
                 } else {
                     lastErr = probe.exceptionOrNull()
                     val cat = (lastErr as? DedicatedProviderHttpException)?.category
-                    if (cat == ProviderFailureCategory.AUTH_OR_KEY || cat == ProviderFailureCategory.QUOTA_OR_RATE_LIMIT) {
+                    if (cat == ProviderFailureCategory.AUTH_OR_KEY) {
                         return@withContext Result.failure(lastErr!!)
                     }
                 }
@@ -232,6 +280,46 @@ class OpenAiCompatibleProviderClient(
         }
     }
 
+    suspend fun fetchOpenRouterModelsDetailed(
+        apiKeyOverride: String? = null
+    ): Result<List<OpenRouterModelInfo>> = withContext(Dispatchers.IO) {
+        val provider = AiProviderType.OPENROUTER
+        val baseUrl = provider.officialBaseUrl
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey(provider))
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("OpenRouter API Key সংযুক্ত নেই।"))
+        }
+        try {
+            val req = buildRequestBuilder(provider, "$baseUrl/models", apiKey)
+                .addHeader("Accept", "application/json")
+                .get()
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(
+                        buildHttpException(provider, resp, body, apiKey, "OpenRouter মডেল তালিকা ব্যর্থ")
+                    )
+                }
+                Result.success(parseOpenRouterModelInfos(body))
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val host = runCatching { java.net.URI(baseUrl).host }.getOrNull() ?: "openrouter.ai"
+            val diagnosed = NetworkResilience.classifyNetworkException(context, e, host)
+            val safe = SecretRedactor.sanitize(diagnosed, apiKey)
+            Result.failure(
+                DedicatedProviderHttpException(
+                    httpCode = 0,
+                    category = classifyNetworkCategory(e),
+                    message = "OpenRouter মডেল তালিকা ব্যর্থ: $safe"
+                )
+            )
+        }
+    }
+
     suspend fun queryUsageOrCredits(
         provider: AiProviderType,
         apiKeyOverride: String? = null
@@ -239,12 +327,22 @@ class OpenAiCompatibleProviderClient(
         val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey(provider))
         if (apiKey.isBlank()) return@withContext NO_QUOTA_INFO_BN
         if (provider == AiProviderType.OPENROUTER) {
-            fetchOpenRouterCredits(apiKey)?.let { return@withContext it }
+            fetchOpenRouterKeyStatus(apiKey)?.usageSummary?.let { return@withContext it }
         }
         NO_QUOTA_INFO_BN
     }
 
-    private fun fetchOpenRouterCredits(apiKey: String): String? {
+    suspend fun queryOpenRouterKeyStatus(apiKeyOverride: String? = null): OpenRouterKeyStatus? =
+        withContext(Dispatchers.IO) {
+            val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey(AiProviderType.OPENROUTER))
+            if (apiKey.isBlank()) return@withContext null
+            fetchOpenRouterKeyStatus(apiKey)
+        }
+
+    private fun fetchOpenRouterCredits(apiKey: String): String? =
+        fetchOpenRouterKeyStatus(apiKey)?.usageSummary
+
+    private fun fetchOpenRouterKeyStatus(apiKey: String): OpenRouterKeyStatus? {
         return runCatching {
             val req = buildRequestBuilder(AiProviderType.OPENROUTER, "https://openrouter.ai/api/v1/key", apiKey)
                 .addHeader("Accept", "application/json")
@@ -253,20 +351,7 @@ class OpenAiCompatibleProviderClient(
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string().orEmpty()
-                val data = JSONObject(raw).optJSONObject("data") ?: return@use null
-                val remaining = if (data.has("limit_remaining") && !data.isNull("limit_remaining")) {
-                    data.optDouble("limit_remaining", Double.NaN)
-                } else Double.NaN
-                val usage = if (data.has("usage") && !data.isNull("usage")) {
-                    data.optDouble("usage", Double.NaN)
-                } else Double.NaN
-                val isFreeTier = data.optBoolean("is_free_tier", false)
-                val parts = buildList {
-                    if (!remaining.isNaN()) add(String.format(Locale.US, "বাকি ক্রেডিট: $%.4f", remaining))
-                    if (!usage.isNaN()) add(String.format(Locale.US, "ব্যবহৃত: $%.4f", usage))
-                    if (isFreeTier && remaining.isNaN()) add("ফ্রি টিয়ার")
-                }
-                parts.joinToString(" • ").takeIf { it.isNotBlank() }
+                parseOpenRouterKeyStatusJson(raw)
             }
         }.getOrNull()
     }
@@ -360,15 +445,27 @@ class OpenAiCompatibleProviderClient(
         modelId: String,
         systemPrompt: String,
         messages: List<GroqChatMessage>,
-        jsonMode: Boolean
+        jsonMode: Boolean,
+        bitmap: Bitmap? = null
     ): Result<Pair<String, String>> {
-        val payload = GroqClient.buildChatCompletionPayload(
-            modelId = modelId,
-            systemPrompt = systemPrompt,
-            messages = messages,
-            stream = false,
-            jsonMode = jsonMode
-        )
+        val payload = if (bitmap != null) {
+            buildVisionChatCompletionPayload(
+                modelId = modelId,
+                systemPrompt = systemPrompt,
+                messages = messages,
+                bitmap = bitmap,
+                stream = false,
+                jsonMode = jsonMode
+            )
+        } else {
+            GroqClient.buildChatCompletionPayload(
+                modelId = modelId,
+                systemPrompt = systemPrompt,
+                messages = messages,
+                stream = false,
+                jsonMode = jsonMode
+            )
+        }
         val req = buildRequestBuilder(provider, "$baseUrl/chat/completions", apiKey)
             .addHeader("Content-Type", "application/json")
             .addHeader("Accept", "application/json")
@@ -398,6 +495,7 @@ class OpenAiCompatibleProviderClient(
         systemPrompt: String,
         messages: List<GroqChatMessage>,
         apiKeyOverride: String? = null,
+        bitmap: Bitmap? = null,
         onDelta: suspend (String) -> Unit
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         val baseUrl = provider.officialBaseUrl
@@ -416,13 +514,24 @@ class OpenAiCompatibleProviderClient(
 
         var emittedAny = false
         try {
-            val payload = GroqClient.buildChatCompletionPayload(
-                modelId = cleanModel,
-                systemPrompt = systemPrompt,
-                messages = messages,
-                stream = true,
-                jsonMode = false
-            )
+            val payload = if (bitmap != null) {
+                buildVisionChatCompletionPayload(
+                    modelId = cleanModel,
+                    systemPrompt = systemPrompt,
+                    messages = messages,
+                    bitmap = bitmap,
+                    stream = true,
+                    jsonMode = false
+                )
+            } else {
+                GroqClient.buildChatCompletionPayload(
+                    modelId = cleanModel,
+                    systemPrompt = systemPrompt,
+                    messages = messages,
+                    stream = true,
+                    jsonMode = false
+                )
+            }
             val req = buildRequestBuilder(provider, "$baseUrl/chat/completions", apiKey)
                 .addHeader("Content-Type", "application/json")
                 .addHeader("Accept", "text/event-stream")
@@ -434,7 +543,7 @@ class OpenAiCompatibleProviderClient(
                 if (!resp.isSuccessful) {
                     val errBody = resp.body?.string().orEmpty()
                     if (resp.code == 400 || resp.code == 404) {
-                        val fallback = executeCompletion(provider, baseUrl, apiKey, cleanModel, systemPrompt, messages, jsonMode = false)
+                        val fallback = executeCompletion(provider, baseUrl, apiKey, cleanModel, systemPrompt, messages, jsonMode = false, bitmap = bitmap)
                         fallback.onSuccess { (text, _) ->
                             if (text.isNotBlank()) onDelta(text)
                         }
@@ -533,6 +642,62 @@ class OpenAiCompatibleProviderClient(
     companion object {
         const val NO_QUOTA_INFO_BN = "API কোটা/ব্যালেন্স তথ্য দেয় না"
 
+        fun buildVisionChatCompletionPayload(
+            modelId: String,
+            systemPrompt: String,
+            messages: List<GroqChatMessage>,
+            bitmap: Bitmap,
+            stream: Boolean,
+            jsonMode: Boolean,
+            maxTokens: Int = 1400
+        ): String {
+            val jpegBase64 = ByteArrayOutputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            }
+            val msgArray = JSONArray().apply {
+                if (systemPrompt.isNotBlank()) {
+                    put(JSONObject().apply {
+                        put("role", "system")
+                        put("content", systemPrompt)
+                    })
+                }
+                val lastUserIdx = messages.indexOfLast { it.role != "assistant" && it.role != "model" }
+                messages.forEachIndexed { idx, msg ->
+                    val role = if (msg.role == "assistant" || msg.role == "model") "assistant" else "user"
+                    if (idx == lastUserIdx) {
+                        put(JSONObject().apply {
+                            put("role", role)
+                            put("content", JSONArray().apply {
+                                put(JSONObject().apply {
+                                    put("type", "text")
+                                    put("text", msg.content)
+                                })
+                                put(JSONObject().apply {
+                                    put("type", "image_url")
+                                    put("image_url", JSONObject().apply {
+                                        put("url", "data:image/jpeg;base64,$jpegBase64")
+                                    })
+                                })
+                            })
+                        })
+                    } else {
+                        put(JSONObject().apply {
+                            put("role", role)
+                            put("content", msg.content)
+                        })
+                    }
+                }
+            }
+            return JSONObject().apply {
+                put("model", modelId)
+                put("messages", msgArray)
+                put("stream", stream)
+                put("temperature", if (jsonMode) 0.2 else 0.5)
+                put("max_tokens", maxTokens)
+            }.toString()
+        }
+
         val ZAI_OFFICIAL_GLM_MODELS = listOf(
             "glm-4.5",
             "glm-4.5-air",
@@ -613,6 +778,87 @@ class OpenAiCompatibleProviderClient(
             return models.maxByOrNull { scoreModel(provider, it) } ?: models.first()
         }
 
+        fun parseOpenRouterModelInfos(rawJson: String): List<OpenRouterModelInfo> {
+            return runCatching {
+                val root = JSONObject(rawJson)
+                val arr = root.optJSONArray("data") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val id = item.optString("id").trim()
+                        if (!isModelUsableForChat(id)) continue
+                        val name = item.optString("name").trim().ifBlank { id }
+                        val pricing = item.optJSONObject("pricing")
+                        val promptPrice = pricing?.optString("prompt")?.trim()?.toDoubleOrNull()
+                        val completionPrice = pricing?.optString("completion")?.trim()?.toDoubleOrNull()
+                        val isFree = ":free" in id.lowercase() ||
+                            (promptPrice != null && promptPrice == 0.0 && (completionPrice == null || completionPrice == 0.0))
+                        val contextLen = item.optLong("context_length", 0L).coerceAtLeast(0L)
+                        val paramsArr = item.optJSONArray("supported_parameters")
+                        val supportsTools = if (paramsArr != null && paramsArr.length() > 0) {
+                            (0 until paramsArr.length()).any { idx ->
+                                val p = paramsArr.optString(idx).lowercase()
+                                p == "tools" || p == "tool_choice"
+                            }
+                        } else {
+                            isModelToolCapable(AiProviderType.OPENROUTER, id)
+                        }
+                        add(
+                            OpenRouterModelInfo(
+                                id = id,
+                                name = name,
+                                isFree = isFree,
+                                contextLength = contextLen,
+                                supportsToolCalling = supportsTools,
+                                supportsStreaming = true,
+                                bengaliScore = computeOpenRouterBengaliScore(id)
+                            )
+                        )
+                    }
+                }.distinctBy { it.id }
+                    .sortedByDescending { scoreModel(AiProviderType.OPENROUTER, it.id) + it.bengaliScore }
+            }.getOrDefault(emptyList())
+        }
+
+        fun parseOpenRouterKeyStatusJson(raw: String): OpenRouterKeyStatus? {
+            return runCatching {
+                val data = JSONObject(raw).optJSONObject("data") ?: return@runCatching null
+                val remaining = if (data.has("limit_remaining") && !data.isNull("limit_remaining")) {
+                    data.optDouble("limit_remaining", Double.NaN)
+                } else Double.NaN
+                val usage = if (data.has("usage") && !data.isNull("usage")) {
+                    data.optDouble("usage", Double.NaN)
+                } else Double.NaN
+                val isFreeTier = data.optBoolean("is_free_tier", false)
+                val hasPositiveBalance = !remaining.isNaN() && remaining > 0.0001
+                val parts = buildList {
+                    if (!remaining.isNaN()) add(String.format(Locale.US, "বাকি ক্রেডিট: $%.4f", remaining))
+                    if (!usage.isNaN()) add(String.format(Locale.US, "ব্যবহৃত: $%.4f", usage))
+                    if (isFreeTier && !hasPositiveBalance) add("ফ্রি টিয়ার")
+                }
+                val summary = parts.joinToString(" • ").ifBlank {
+                    if (isFreeTier) "ফ্রি টিয়ার" else NO_QUOTA_INFO_BN
+                }
+                OpenRouterKeyStatus(
+                    usageSummary = summary,
+                    hasPositiveBalance = hasPositiveBalance,
+                    isFreeTier = isFreeTier
+                )
+            }.getOrNull()
+        }
+
+        private fun computeOpenRouterBengaliScore(modelId: String): Int {
+            val lower = modelId.lowercase()
+            var score = 50
+            if ("gemini-2.5" in lower || "gemini-2.0" in lower) score += 45
+            else if ("claude-3.5" in lower || "claude-3.7" in lower || "claude-sonnet-4" in lower) score += 42
+            else if ("gpt-4o" in lower || "gpt-4.1" in lower) score += 40
+            else if ("qwen" in lower || "llama-3.3" in lower || "llama-4" in lower) score += 32
+            else if ("deepseek" in lower || "mistral" in lower || "gemma-3" in lower) score += 26
+            if (":free" in lower) score += 12
+            return score
+        }
+
         fun isModelToolCapable(provider: AiProviderType, modelId: String): Boolean {
             val lower = modelId.lowercase().trim()
             if (lower.isBlank() || !isModelUsableForChat(lower)) return false
@@ -638,10 +884,20 @@ class OpenAiCompatibleProviderClient(
         fun hasFreeTierConstraintConflict(
             provider: AiProviderType,
             currentModelId: String,
-            candidateModelId: String
+            candidateModelId: String,
+            paidSwitchApproved: Boolean = false,
+            hasPositiveBalance: Boolean = false
         ): Boolean {
             if (provider != AiProviderType.OPENROUTER) return false
-            return isFreeTierModel(provider, currentModelId) && !isFreeTierModel(provider, candidateModelId)
+            val targetIsPaid = !isFreeTierModel(provider, candidateModelId)
+            if (!targetIsPaid) return false
+            if (!paidSwitchApproved || !hasPositiveBalance) {
+                // Block any unpaid / unapproved switch to a paid OpenRouter model
+                if (isFreeTierModel(provider, currentModelId) || currentModelId.isBlank() || !paidSwitchApproved) {
+                    return true
+                }
+            }
+            return false
         }
 
         fun extractRateLimitHeaders(resp: Response): String? {

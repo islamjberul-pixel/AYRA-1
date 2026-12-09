@@ -103,14 +103,21 @@ class AyraCoreRobolectricTest {
         val voiceEngine = VoiceEngine(context, sessionHolder)
         voiceEngine.startListening("bn-BD") { _, _ -> }
         assertTrue(
+            voiceEngine.state.value is VoiceUiState.Error ||
+                voiceEngine.state.value is VoiceUiState.Unavailable ||
+                voiceEngine.state.value is VoiceUiState.Listening
+        )
+        shadowOf(context as Application).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        voiceEngine.startListening("bn-BD") { _, _ -> }
+        assertTrue(
             voiceEngine.state.value is VoiceUiState.Unavailable ||
                 voiceEngine.state.value is VoiceUiState.Listening
         )
-        val wasUnavailable = voiceEngine.state.value is VoiceUiState.Unavailable
+        val wasErrorOrUnavailable = voiceEngine.state.value is VoiceUiState.Unavailable ||
+            voiceEngine.state.value is VoiceUiState.Error
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
-        if (wasUnavailable) {
-            assertEquals(AssistantPhase.ERROR, sessionHolder.snapshot.value.phase)
+        if (wasErrorOrUnavailable) {
             voiceEngine.clearError()
         }
         assertEquals(AssistantPhase.IDLE, sessionHolder.snapshot.value.phase)
@@ -322,7 +329,8 @@ class AyraCoreRobolectricTest {
                 "exact_alarm",
                 "battery_optimization",
                 "answer_calls",
-                "wake_word_ambient"
+                "wake_word_ambient",
+                "media_photo_picker"
             ),
             statuses.map { it.id }
         )

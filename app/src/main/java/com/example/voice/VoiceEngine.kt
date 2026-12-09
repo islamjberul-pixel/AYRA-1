@@ -11,6 +11,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.example.data.repository.InterruptPolicy
+import com.example.data.repository.TtsProviderType
 import com.example.security.ApiKeyStore
 import com.example.session.AssistantPhase
 import com.example.session.AssistantSessionStateHolder
@@ -74,6 +75,7 @@ class VoiceEngine(
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     val cartesiaClient = CartesiaTtsClient(context.applicationContext, apiKeyStore)
+    val elevenLabsClient = ElevenLabsTtsClient(context.applicationContext, apiKeyStore)
     val voiceRecorderHelper = VoiceRecorderHelper(context.applicationContext)
 
     private val _state = MutableStateFlow<VoiceUiState>(VoiceUiState.Idle)
@@ -91,6 +93,9 @@ class VoiceEngine(
     val cartesiaStatus: StateFlow<CartesiaStatus> = cartesiaClient.status
     val cartesiaFemaleVoices: StateFlow<List<CartesiaVoiceInfo>> = cartesiaClient.femaleVoices
     val cartesiaDetectedModels: StateFlow<List<String>> = cartesiaClient.detectedModels
+    val elevenLabsStatus: StateFlow<ElevenLabsStatus> = elevenLabsClient.status
+    val elevenLabsVoices: StateFlow<List<ElevenLabsVoiceInfo>> = elevenLabsClient.voices
+    val elevenLabsSubscription: StateFlow<ElevenLabsSubscriptionInfo> = elevenLabsClient.subscription
     val voiceCloneClipState: StateFlow<VoiceCloneClipState> = voiceRecorderHelper.clipState
     val voiceMessageDraftState: StateFlow<VoiceMessageDraftState> = voiceRecorderHelper.voiceMessageState
 
@@ -132,6 +137,13 @@ class VoiceEngine(
     @Volatile
     private var lastRecognitionError: String = ""
 
+    @Volatile
+    var lastRecognitionErrorCategory: AudioErrorCategory = AudioErrorCategory.NONE
+        private set
+
+    @Volatile
+    private var pendingRecoveryStartMs: Long = 0L
+
     private var lastNonBlankPartial: String = ""
     private var activeLocaleTag: String = "bn-BD"
     private var retriedLocaleFallback: Boolean = false
@@ -141,6 +153,7 @@ class VoiceEngine(
     private val streamingSessionEpoch = AtomicLong(0L)
 
     init {
+        AudioSessionDiagnostics.attachSystemAudioObservers(context)
         SharedMicSessionController.registerReleaseHook(MicOwner.SPEECH_RECOGNIZER) {
             recognitionWatchdogJob?.cancel()
             recognitionWatchdogJob = null
@@ -149,6 +162,7 @@ class VoiceEngine(
                 isRecognitionActive = false
                 runCatching { speechRecognizer?.cancel() }
             }
+            AudioSessionDiagnostics.recordInputState(AudioInputState.IDLE, "RELEASED")
             _state.update { if (it is VoiceUiState.Listening) VoiceUiState.Idle else it }
         }
     }
@@ -163,6 +177,11 @@ class VoiceEngine(
         get() = _state.value is VoiceUiState.Speaking || isStreamingSessionActive || speakJob?.isActive == true || activeNativeUtteranceDeferreds.isNotEmpty()
 
     fun getLastRecognitionDiagnostic(): String = lastRecognitionError
+
+    fun markRecoveryCycleStarted() {
+        pendingRecoveryStartMs = System.currentTimeMillis()
+        AudioSessionDiagnostics.recordRecoveryAttempt()
+    }
 
     fun initializeTtsIfNeeded() {
         if (tts != null) return
@@ -247,6 +266,22 @@ class VoiceEngine(
         cartesiaClient.disconnect()
     }
 
+    suspend fun connectElevenLabs(
+        apiKeyOverride: String? = null,
+        preferredVoiceId: String = "",
+        preferredModelId: String = ElevenLabsTtsClient.DEFAULT_MODEL_ID
+    ): Result<ElevenLabsDetectionResult> {
+        return elevenLabsClient.connectAndAutoDetect(
+            apiKeyOverride = apiKeyOverride,
+            preferredVoiceId = preferredVoiceId,
+            preferredModelId = preferredModelId
+        )
+    }
+
+    fun disconnectElevenLabs() {
+        elevenLabsClient.disconnect()
+    }
+
     suspend fun verifyCartesiaConnection(
         preferredVoiceId: String = "",
         preferredModelId: String = "",
@@ -316,13 +351,38 @@ class VoiceEngine(
         onResult: (String, DetectedLanguage) -> Unit
     ) {
         if (!forceRestart && isCurrentlyListening) {
+            AudioSessionDiagnostics.recordDuplicateSessionPrevented()
             onFinalSpeechResult = onResult
+            return
+        }
+
+        val envCheck = AudioSessionDiagnostics.refreshEnvironmentChecks(context)
+        if (!envCheck.micPermissionGranted) {
+            val msg = "মাইক্রোফোন অনুমতি দেওয়া নেই। অনুমতি চালু করুন।"
+            lastRecognitionError = msg
+            lastRecognitionErrorCategory = AudioErrorCategory.PERMISSION_DENIED
+            AudioSessionDiagnostics.recordError(AudioErrorCategory.PERMISSION_DENIED, msg)
+            _state.value = VoiceUiState.Error(msg)
+            sessionState?.setError(msg)
+            onRecognitionEnded?.invoke()
+            return
+        }
+        if (envCheck.osMicPrivacyBlocked) {
+            val msg = "ডিভাইসের Mic Privacy Toggle / Mute চালু থাকায় মাইক্রোফোন বন্ধ আছে।"
+            lastRecognitionError = msg
+            lastRecognitionErrorCategory = AudioErrorCategory.OS_PRIVACY_BLOCKED
+            AudioSessionDiagnostics.recordError(AudioErrorCategory.OS_PRIVACY_BLOCKED, msg)
+            _state.value = VoiceUiState.Error(msg)
+            sessionState?.setError(msg)
+            onRecognitionEnded?.invoke()
             return
         }
 
         if (!isSpeechRecognitionAvailable) {
             val reason = "এই ডিভাইসে ভয়েস রেকগনিশন পাওয়া যায়নি। তবে 'লিখে বলুন' ট্যাব থেকে কথা বলতে পারবেন।"
             lastRecognitionError = reason
+            lastRecognitionErrorCategory = AudioErrorCategory.FATAL
+            AudioSessionDiagnostics.recordError(AudioErrorCategory.FATAL, reason)
             _state.value = VoiceUiState.Unavailable(reason)
             sessionState?.setError(reason)
             onRecognitionEnded?.invoke()
@@ -334,6 +394,7 @@ class VoiceEngine(
         activeLocaleTag = preferredLocaleTag
         lastNonBlankPartial = ""
         lastRecognitionError = ""
+        lastRecognitionErrorCategory = AudioErrorCategory.NONE
 
         recognitionWatchdogJob?.cancel()
         recognitionWatchdogJob = null
@@ -355,14 +416,16 @@ class VoiceEngine(
             if (!micAcquired) {
                 val msg = "মাইক্রোফোন এখন অন্য রেকর্ডিংয়ে ব্যস্ত।"
                 lastRecognitionError = msg
+                lastRecognitionErrorCategory = AudioErrorCategory.TRANSIENT_RECOVERABLE
+                AudioSessionDiagnostics.recordError(AudioErrorCategory.TRANSIENT_RECOVERABLE, msg)
                 _state.value = VoiceUiState.Error(msg)
                 sessionState?.setError(msg)
                 onRecognitionEnded?.invoke()
                 return@launch
             }
             if ((interruptSpeaking && wasSpeaking) || recognizerNeedsFreshCreate) {
-                // Nokia C30 / Android 11 audio route settle guard between TTS AudioTrack & SpeechRecognizer
-                delay(90L)
+                // Minimal audio route settle only when hardware track or broken recognizer reset occurred
+                delay(40L)
             }
             sessionState?.clearTranscript()
             launchRecognizerInternal(preferredLocaleTag)
@@ -408,9 +471,12 @@ class VoiceEngine(
             isRecognitionActive = false
             recognizerNeedsFreshCreate = true
             destroyBrokenRecognizer()
+            SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
             Log.e(TAG, "Missing microphone permission", e)
             val msg = "ভয়েস কমান্ড শুনতে মাইক্রোফোন অনুমতি প্রয়োজন।"
             lastRecognitionError = msg
+            lastRecognitionErrorCategory = AudioErrorCategory.PERMISSION_DENIED
+            AudioSessionDiagnostics.recordError(AudioErrorCategory.PERMISSION_DENIED, msg)
             _state.value = VoiceUiState.Error(msg)
             sessionState?.setError(msg)
             onRecognitionEnded?.invoke()
@@ -418,9 +484,12 @@ class VoiceEngine(
             isRecognitionActive = false
             recognizerNeedsFreshCreate = true
             destroyBrokenRecognizer()
+            SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
             Log.e(TAG, "Failed to start speech recognizer", e)
             val msg = "ভয়েস শোনা শুরু করা যায়নি।"
             lastRecognitionError = msg
+            lastRecognitionErrorCategory = AudioErrorCategory.AUDIO_HARDWARE
+            AudioSessionDiagnostics.recordError(AudioErrorCategory.AUDIO_HARDWARE, msg)
             _state.value = VoiceUiState.Error(msg)
             sessionState?.setError(msg)
             onRecognitionEnded?.invoke()
@@ -523,6 +592,9 @@ class VoiceEngine(
         isCustomVoiceActive: Boolean = false,
         speechSpeed: Float = 1.0f,
         allowRepeat: Boolean = true,
+        preferredTtsProvider: TtsProviderType = TtsProviderType.CARTESIA,
+        preferredElevenLabsVoiceId: String = "",
+        elevenLabsModelId: String = ElevenLabsTtsClient.DEFAULT_MODEL_ID,
         onCartesiaDefaultResolved: ((CartesiaVoiceInfo) -> Unit)? = null
     ) {
         val cleanText = sanitizeSpeechText(text)
@@ -539,6 +611,9 @@ class VoiceEngine(
                     isCustomVoiceActive = isCustomVoiceActive,
                     speechSpeed = speechSpeed,
                     allowRepeat = allowRepeat,
+                    preferredTtsProvider = preferredTtsProvider,
+                    preferredElevenLabsVoiceId = preferredElevenLabsVoiceId,
+                    elevenLabsModelId = elevenLabsModelId,
                     onCartesiaDefaultResolved = onCartesiaDefaultResolved,
                     onComplete = {
                         if (cont.isActive) cont.resume(Unit)
@@ -557,6 +632,9 @@ class VoiceEngine(
         isCustomVoiceActive: Boolean = false,
         speechSpeed: Float = 1.0f,
         allowRepeat: Boolean = false,
+        preferredTtsProvider: TtsProviderType = TtsProviderType.CARTESIA,
+        preferredElevenLabsVoiceId: String = "",
+        elevenLabsModelId: String = ElevenLabsTtsClient.DEFAULT_MODEL_ID,
         onCartesiaDefaultResolved: ((CartesiaVoiceInfo) -> Unit)? = null,
         onComplete: (() -> Unit)? = null
     ) {
@@ -575,7 +653,7 @@ class VoiceEngine(
         lastSpokenHash = hash
         lastSpokenAtMs = now
 
-        // Never listen while speaking, and never overlap two speech outputs
+        // Never listen while speaking on single-recognition engine, and never overlap two speech outputs
         if (isCurrentlyListening) {
             stopListening()
         }
@@ -586,48 +664,86 @@ class VoiceEngine(
 
         speakJob = engineScope.launch {
             try {
-                // 1. Try Cartesia Sonic AI Voice first (only if user configured Cartesia API Key)
-                if (cartesiaClient.isConfigured()) {
-                    var targetVoiceId = preferredCartesiaVoiceId.trim()
-                    var usingCustom = isCustomVoiceActive && targetVoiceId.isNotBlank()
+                // Primary selected TTS provider (ElevenLabs or Cartesia), with seamless failover
+                val order = if (preferredTtsProvider == TtsProviderType.ELEVENLABS) {
+                    listOf(TtsProviderType.ELEVENLABS, TtsProviderType.CARTESIA)
+                } else {
+                    listOf(TtsProviderType.CARTESIA, TtsProviderType.ELEVENLABS)
+                }
 
-                    if (targetVoiceId.isBlank()) {
-                        val fetched = cartesiaClient.verifyConnectionAndFetchFemaleVoices(
-                            preferredModelId = ttsModelId
-                        )
-                        fetched.onSuccess { info ->
-                            targetVoiceId = info.voiceId
-                            usingCustom = false
-                            onCartesiaDefaultResolved?.invoke(info)
+                for (ttsChoice in order) {
+                    if (ttsChoice == TtsProviderType.ELEVENLABS && elevenLabsClient.isConfigured()) {
+                        var elVoice = preferredElevenLabsVoiceId.trim()
+                        if (elVoice.isBlank()) {
+                            elevenLabsClient.connectAndAutoDetect(preferredModelId = elevenLabsModelId)
+                                .onSuccess { elVoice = it.selectedVoice.voiceId }
                         }
-                    }
+                        if (elVoice.isNotBlank()) {
+                            _state.value = VoiceUiState.Speaking(preview, providerLabel = "ElevenLabs AI")
+                            AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_ELEVENLABS, "ELEVENLABS")
+                            sessionState?.setSpeaking(cleanText, 0.55f)
+                            val elRes = elevenLabsClient.streamSpeak(
+                                text = cleanText,
+                                voiceId = elVoice,
+                                modelId = elevenLabsModelId,
+                                speed = speechSpeed,
+                                onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                                onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
+                            )
+                            if (elRes.isSuccess) {
+                                AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "IDLE")
+                                sessionState?.pulseLipSyncFrame(LipSyncFrame())
+                                _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
+                                sessionState?.setIdle()
+                                onComplete?.invoke()
+                                return@launch
+                            }
+                        }
+                    } else if (ttsChoice == TtsProviderType.CARTESIA && cartesiaClient.isConfigured()) {
+                        var targetVoiceId = preferredCartesiaVoiceId.trim()
+                        var usingCustom = isCustomVoiceActive && targetVoiceId.isNotBlank()
 
-                    if (targetVoiceId.isNotBlank()) {
-                        val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
-                        _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
-                        sessionState?.setSpeaking(cleanText, 0.55f)
+                        if (targetVoiceId.isBlank()) {
+                            val fetched = cartesiaClient.verifyConnectionAndFetchFemaleVoices(
+                                preferredModelId = ttsModelId
+                            )
+                            fetched.onSuccess { info ->
+                                targetVoiceId = info.voiceId
+                                usingCustom = false
+                                onCartesiaDefaultResolved?.invoke(info)
+                            }
+                        }
 
-                        val streamRes = cartesiaClient.streamSpeak(
-                            text = cleanText,
-                            voiceId = targetVoiceId,
-                            ttsModelId = ttsModelId,
-                            speed = speechSpeed,
-                            languageCode = languageTag,
-                            isCustomVoice = usingCustom,
-                            onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
-                            onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
-                        )
-                        if (streamRes.isSuccess) {
-                            sessionState?.pulseLipSyncFrame(LipSyncFrame())
-                            _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
-                            sessionState?.setIdle()
-                            onComplete?.invoke()
-                            return@launch
+                        if (targetVoiceId.isNotBlank()) {
+                            val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
+                            _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
+                            AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_CARTESIA, "CARTESIA")
+                            sessionState?.setSpeaking(cleanText, 0.55f)
+
+                            val streamRes = cartesiaClient.streamSpeak(
+                                text = cleanText,
+                                voiceId = targetVoiceId,
+                                ttsModelId = ttsModelId,
+                                speed = speechSpeed,
+                                languageCode = languageTag,
+                                isCustomVoice = usingCustom,
+                                onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                                onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
+                            )
+                            if (streamRes.isSuccess) {
+                                AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "IDLE")
+                                sessionState?.pulseLipSyncFrame(LipSyncFrame())
+                                _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
+                                sessionState?.setIdle()
+                                onComplete?.invoke()
+                                return@launch
+                            }
                         }
                     }
                 }
 
-                // 2. Offline / fallback strictly to Native Android Female TTS (NEVER Male voice!)
+                // Offline / fallback strictly to Native Android Female TTS (NEVER Male voice!)
+                AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_SYSTEM, "SYSTEM_FEMALE")
                 speakWithNativeFemaleFallback(
                     cleanText = cleanText,
                     preview = preview,
@@ -636,6 +752,7 @@ class VoiceEngine(
                     onComplete = onComplete
                 )
             } catch (_: CancellationException) {
+                AudioSessionDiagnostics.recordOutputState(AudioOutputState.INTERRUPTED, "INTERRUPTED")
                 sessionState?.pulseLipSyncFrame(LipSyncFrame())
                 _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
                 if (sessionState?.snapshot?.value?.phase == AssistantPhase.SPEAKING) {
@@ -644,6 +761,7 @@ class VoiceEngine(
                 onComplete?.invoke()
             } catch (e: Exception) {
                 Log.w(TAG, "Unexpected speak error", e)
+                AudioSessionDiagnostics.recordOutputState(AudioOutputState.ERROR, "ERROR")
                 sessionState?.pulseLipSyncFrame(LipSyncFrame())
                 _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
                 sessionState?.setIdle()
@@ -711,6 +829,9 @@ class VoiceEngine(
         ttsModelId: String = "",
         isCustomVoiceActive: Boolean = false,
         speechSpeed: Float = 1.0f,
+        preferredTtsProvider: TtsProviderType = TtsProviderType.CARTESIA,
+        preferredElevenLabsVoiceId: String = "",
+        elevenLabsModelId: String = ElevenLabsTtsClient.DEFAULT_MODEL_ID,
         onCartesiaDefaultResolved: ((CartesiaVoiceInfo) -> Unit)? = null
     ) {
         if (isCurrentlyListening) {
@@ -728,12 +849,23 @@ class VoiceEngine(
             var resolvedCartesiaId = preferredCartesiaVoiceId.trim()
             var usingCustom = isCustomVoiceActive && resolvedCartesiaId.isNotBlank()
             var cartesiaAvailable = cartesiaClient.isConfigured()
+            var resolvedElevenLabsId = preferredElevenLabsVoiceId.trim()
+            var elevenLabsAvailable = elevenLabsClient.isConfigured()
             var openTrack: AudioTrack? = null
             var nativeFirstSentence = true
             val pendingNativeUtterances = mutableListOf<CompletableDeferred<Unit>>()
             val spokenSentenceKeys = HashSet<String>()
 
             try {
+                if (preferredTtsProvider == TtsProviderType.ELEVENLABS &&
+                    elevenLabsAvailable &&
+                    resolvedElevenLabsId.isBlank()
+                ) {
+                    elevenLabsClient.connectAndAutoDetect(preferredModelId = elevenLabsModelId)
+                        .onSuccess { resolvedElevenLabsId = it.selectedVoice.voiceId }
+                        .onFailure { elevenLabsAvailable = false }
+                }
+
                 if (cartesiaAvailable && resolvedCartesiaId.isBlank()) {
                     cartesiaClient.verifyConnectionAndFetchFemaleVoices(
                         preferredModelId = ttsModelId
@@ -754,8 +886,30 @@ class VoiceEngine(
                     if (!spokenSentenceKeys.add(dedupKey)) continue
                     val preview = clean.take(80)
 
-                    var spokenViaCartesia = false
-                    if (cartesiaAvailable && resolvedCartesiaId.isNotBlank()) {
+                    var spokenViaRemote = false
+                    if (preferredTtsProvider == TtsProviderType.ELEVENLABS &&
+                        elevenLabsAvailable &&
+                        resolvedElevenLabsId.isNotBlank()
+                    ) {
+                        _state.value = VoiceUiState.Speaking(preview, providerLabel = "ElevenLabs AI")
+                        AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_ELEVENLABS, "ELEVENLABS")
+                        sessionState?.setSpeaking(clean, 0.55f)
+                        val elRes = elevenLabsClient.streamSpeak(
+                            text = clean,
+                            voiceId = resolvedElevenLabsId,
+                            modelId = elevenLabsModelId,
+                            speed = speechSpeed,
+                            onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                            onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
+                        )
+                        if (elRes.isSuccess) {
+                            spokenViaRemote = true
+                        } else {
+                            elevenLabsAvailable = false
+                        }
+                    }
+
+                    if (!spokenViaRemote && cartesiaAvailable && resolvedCartesiaId.isNotBlank()) {
                         if (openTrack == null) {
                             openTrack = cartesiaClient.beginStreamingAudioSession(
                                 onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
@@ -767,6 +921,7 @@ class VoiceEngine(
                         if (track != null) {
                             val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
                             _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
+                            AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_CARTESIA, "CARTESIA")
                             sessionState?.setSpeaking(clean, 0.55f)
                             val chunkRes = cartesiaClient.streamChunkIntoOpenTrack(
                                 track = track,
@@ -780,7 +935,7 @@ class VoiceEngine(
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             if (chunkRes.isSuccess) {
-                                spokenViaCartesia = true
+                                spokenViaRemote = true
                             } else {
                                 cartesiaAvailable = false
                                 cartesiaClient.finishStreamingAudioSession(openTrack)
@@ -792,7 +947,8 @@ class VoiceEngine(
                         }
                     }
 
-                    if (!spokenViaCartesia) {
+                    if (!spokenViaRemote) {
+                        AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_SYSTEM, "SYSTEM_FEMALE")
                         val queueMode = if (nativeFirstSentence) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                         nativeFirstSentence = false
                         val deferred = enqueueNativeFemaleSentence(
@@ -815,11 +971,12 @@ class VoiceEngine(
                     }
                 }
             } catch (_: CancellationException) {
-                // Interrupted intentionally
+                AudioSessionDiagnostics.recordOutputState(AudioOutputState.INTERRUPTED, "INTERRUPTED")
             } finally {
                 isStreamingSessionActive = false
                 cartesiaClient.finishStreamingAudioSession(openTrack)
                 streamingAudioTrack = null
+                AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "IDLE")
                 sessionState?.pulseLipSyncFrame(LipSyncFrame())
                 if (activeNativeUtteranceDeferreds.isEmpty()) {
                     _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
@@ -911,9 +1068,11 @@ class VoiceEngine(
         utteranceTextMap.clear()
 
         cartesiaClient.stopPlayback()
+        elevenLabsClient.stopPlayback()
         runCatching {
             tts?.stop()
         }
+        AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "STOPPED")
         sessionState?.pulseLipSyncFrame(LipSyncFrame())
         _state.update { current ->
             if (current is VoiceUiState.Speaking) VoiceUiState.Idle else current
@@ -937,12 +1096,22 @@ class VoiceEngine(
         override fun onReadyForSpeech(params: Bundle?) {
             recognizerReadyReceived = true
             isRecognitionActive = true
+            val recStart = pendingRecoveryStartMs
+            if (recStart > 0L) {
+                pendingRecoveryStartMs = 0L
+                val latency = (System.currentTimeMillis() - recStart).coerceAtLeast(0L)
+                AudioSessionDiagnostics.recordRecoverySuccess(latency)
+            } else {
+                AudioSessionDiagnostics.recordInputState(AudioInputState.LISTENING, "READY_FOR_SPEECH")
+                AudioSessionDiagnostics.resetFatalStreak()
+            }
             _state.value = VoiceUiState.Listening()
             sessionState?.setListening("", 0f)
         }
 
         override fun onBeginningOfSpeech() {
             recognizerReadyReceived = true
+            AudioSessionDiagnostics.recordInputState(AudioInputState.LISTENING, "SPEECH_BEGIN")
         }
 
         override fun onRmsChanged(rmsdB: Float) {
@@ -958,6 +1127,7 @@ class VoiceEngine(
         override fun onEndOfSpeech() {
             isRecognitionActive = false
             speechEndReceived = true
+            AudioSessionDiagnostics.recordInputState(AudioInputState.IDLE, "END_OF_SPEECH")
         }
 
         override fun onError(error: Int) {
@@ -999,31 +1169,47 @@ class VoiceEngine(
                 sessionState?.finalizeTranscript(salvagedPartial, scheduleHoldClear = true)
                 _state.value = VoiceUiState.Idle
                 sessionState?.setIdle()
+                AudioSessionDiagnostics.resetFatalStreak()
                 onRecognitionEnded?.invoke()
                 onFinalSpeechResult?.invoke(salvagedPartial, detectLanguage(salvagedPartial))
                 return
             }
+            if (salvagedPartial.isNotBlank()) {
+                AudioSessionDiagnostics.recordDroppedTranscript()
+            }
 
             SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
-            val message = when (error) {
-                SpeechRecognizer.ERROR_AUDIO -> "অডিও রেকর্ডিং সমস্যা হয়েছে।"
-                SpeechRecognizer.ERROR_CLIENT -> "ভয়েস শোনা বন্ধ হয়েছে।"
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "মাইক্রোফোন অনুমতি প্রয়োজন।"
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+            val privacyBlockedNow = AudioSessionDiagnostics.isOsMicPrivacyBlocked(context)
+            val category = classifyRecognitionError(error, privacyBlockedNow)
+            lastRecognitionErrorCategory = category
+
+            val message = when {
+                category == AudioErrorCategory.OS_PRIVACY_BLOCKED ->
+                    "ডিভাইসের Mic Privacy Toggle / Mute বন্ধ আছে, তাই মাইক্রোফোন শুনতে পারছে না।"
+                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    "মাইক্রোফোন অনুমতি দেওয়া নেই। অনুমতি চালু করুন।"
+                error == SpeechRecognizer.ERROR_AUDIO -> "অডিও হার্ডওয়্যার ব্যস্ত ছিল, পুনরায় যুক্ত হচ্ছে।"
+                error == SpeechRecognizer.ERROR_CLIENT -> "ভয়েস সেশন পুনরায় প্রস্তুত হচ্ছে।"
+                error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
                     "ভয়েস বুঝতে ইন্টারনেট বা অফলাইন ভয়েস প্যাক প্রয়োজন।"
-                SpeechRecognizer.ERROR_NO_MATCH -> "ঠিক বুঝতে পারিনি। মাইক ট্যাপ করে আবার বলো।"
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ভয়েস সিস্টেম ব্যস্ত আছে, আবার চেষ্টা করো।"
-                SpeechRecognizer.ERROR_SERVER -> "ভয়েস সার্ভার পাওয়া যাচ্ছে না।"
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "কোনো কথা শোনা যায়নি। মাইক ট্যাপ করে আবার বলো।"
-                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
-                    "এই ডিভাইসে বাংলা ভয়েস প্যাক পাওয়া যায়নি।"
+                error == SpeechRecognizer.ERROR_NO_MATCH -> "শব্দ স্পষ্ট ছিল না, শুনছি..."
+                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ভয়েস সিস্টেম রিসেট হচ্ছে..."
+                error == SpeechRecognizer.ERROR_SERVER -> "ভয়েস সার্ভার সাময়িকভাবে ব্যস্ত।"
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "নীরবতা শনাক্ত, শুনছি..."
+                error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                    "এই ডিভাইসে বাংলা অফলাইন ভয়েস প্যাক সীমিত।"
                 else -> "ভয়েস ইনপুট ত্রুটি ($error)।"
             }
             lastRecognitionError = message
-            Log.w(TAG, "SpeechRecognizer error $error: $message")
-            if (error == SpeechRecognizer.ERROR_CLIENT) {
+            AudioSessionDiagnostics.recordError(category, message)
+            Log.w(TAG, "SpeechRecognizer error $error [$category]: $message")
+
+            // Silent Audio System: never show alarming error UI or beep prompts on recoverable idle errors
+            if (category == AudioErrorCategory.TRANSIENT_RECOVERABLE) {
                 _state.value = VoiceUiState.Idle
-                sessionState?.setIdle()
+                if (sessionState?.snapshot?.value?.phase == AssistantPhase.LISTENING) {
+                    sessionState.setRecovering(message)
+                }
             } else {
                 _state.value = VoiceUiState.Error(message)
                 sessionState?.setError(message)
@@ -1046,6 +1232,8 @@ class VoiceEngine(
             lastNonBlankPartial = ""
 
             if (best.isNotBlank()) {
+                lastRecognitionErrorCategory = AudioErrorCategory.NONE
+                AudioSessionDiagnostics.resetFatalStreak()
                 sessionState?.finalizeTranscript(best, scheduleHoldClear = true)
                 _state.value = VoiceUiState.Idle
                 sessionState?.setIdle()
@@ -1053,10 +1241,12 @@ class VoiceEngine(
                 val lang = detectLanguage(best)
                 onFinalSpeechResult?.invoke(best, lang)
             } else {
-                val msg = "কোনো স্পষ্ট কথা শোনা যায়নি, আবার বলো।"
+                lastRecognitionErrorCategory = AudioErrorCategory.TRANSIENT_RECOVERABLE
+                val msg = "নীরবতা শনাক্ত, শুনছি..."
                 lastRecognitionError = msg
-                _state.value = VoiceUiState.Error(msg)
-                sessionState?.setError(msg)
+                AudioSessionDiagnostics.recordError(AudioErrorCategory.TRANSIENT_RECOVERABLE, msg)
+                _state.value = VoiceUiState.Idle
+                sessionState?.setRecovering(msg)
                 onRecognitionEnded?.invoke()
             }
         }
@@ -1159,6 +1349,28 @@ class VoiceEngine(
                 .filter { it.isNotBlank() }
             val banglishHits = tokens.count { it in BANGLISH_WORDS }
             return if (banglishHits >= 1) DetectedLanguage.BANGLISH else DetectedLanguage.ENGLISH
+        }
+
+        fun classifyRecognitionError(error: Int, privacyBlocked: Boolean = false): AudioErrorCategory {
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                return AudioErrorCategory.PERMISSION_DENIED
+            }
+            if (privacyBlocked) {
+                return AudioErrorCategory.OS_PRIVACY_BLOCKED
+            }
+            return when (error) {
+                SpeechRecognizer.ERROR_AUDIO -> AudioErrorCategory.AUDIO_HARDWARE
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                SpeechRecognizer.ERROR_SERVER -> AudioErrorCategory.NETWORK_UNAVAILABLE
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                SpeechRecognizer.ERROR_CLIENT,
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> AudioErrorCategory.TRANSIENT_RECOVERABLE
+                else -> AudioErrorCategory.TRANSIENT_RECOVERABLE
+            }
         }
     }
 }

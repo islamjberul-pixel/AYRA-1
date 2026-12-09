@@ -4,11 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.core.Spring
@@ -200,6 +204,12 @@ private fun AyraRootApp(
     val zAiKeyMasked by viewModel.zAiKeyMasked.collectAsStateWithLifecycle()
     val optionalKeyMasked by viewModel.optionalKeyMasked.collectAsStateWithLifecycle()
     val cartesiaKeyMasked by viewModel.cartesiaKeyMasked.collectAsStateWithLifecycle()
+    val elevenLabsStatus by viewModel.elevenLabsStatus.collectAsStateWithLifecycle()
+    val elevenLabsVoices by viewModel.elevenLabsVoices.collectAsStateWithLifecycle()
+    val elevenLabsSubscription by viewModel.elevenLabsSubscription.collectAsStateWithLifecycle()
+    val elevenLabsKeyMasked by viewModel.elevenLabsKeyMasked.collectAsStateWithLifecycle()
+    val audioDiagnostics by viewModel.audioDiagnostics.collectAsStateWithLifecycle()
+    val pendingMediaRequest by viewModel.pendingMediaRequest.collectAsStateWithLifecycle()
     val ambientWakeState by viewModel.ambientWakeState.collectAsStateWithLifecycle()
     val callCapabilities by viewModel.callCapabilities.collectAsStateWithLifecycle()
     val notes by viewModel.notes.collectAsStateWithLifecycle()
@@ -212,6 +222,82 @@ private fun AyraRootApp(
     val restorableCheckpoint by viewModel.restorableCheckpoint.collectAsStateWithLifecycle()
     val actionTimelineEvents by viewModel.actionTimelineEvents.collectAsStateWithLifecycle()
     val voiceMessageDraftState by viewModel.voiceMessageDraftState.collectAsStateWithLifecycle()
+
+    var activeMediaIsVideo by remember { mutableStateOf(false) }
+    var activeMediaQuery by remember { mutableStateOf("") }
+    var activeDeleteDisplayName by remember { mutableStateOf("") }
+
+    val galleryPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onPickedMediaFromGallery(uri, isVideo = activeMediaIsVideo, query = activeMediaQuery)
+        } else {
+            viewModel.postBanner("গ্যালারি থেকে কোনো ছবি বা ভিডিও নির্বাচন করা হয়নি।")
+        }
+    }
+
+    val mediaDeleteSenderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onSystemMediaDeleteCompleted(
+            deleted = result.resultCode == Activity.RESULT_OK,
+            displayName = activeDeleteDisplayName
+        )
+    }
+
+    LaunchedEffect(pendingMediaRequest) {
+        val req = pendingMediaRequest ?: return@LaunchedEffect
+        viewModel.clearPendingMediaRequest()
+        when (req) {
+            is com.example.session.PendingMediaRequest.PickPhoto -> {
+                activeMediaIsVideo = false
+                activeMediaQuery = req.query
+                runCatching {
+                    galleryPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                }.onFailure {
+                    viewModel.postBanner("ফটো পিকার চালু করা যায়নি।")
+                }
+            }
+            is com.example.session.PendingMediaRequest.PickVideo -> {
+                activeMediaIsVideo = true
+                activeMediaQuery = req.query
+                runCatching {
+                    galleryPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                    )
+                }.onFailure {
+                    viewModel.postBanner("ভিডিও পিকার চালু করা যায়নি।")
+                }
+            }
+            is com.example.session.PendingMediaRequest.RequestSystemDelete -> {
+                activeDeleteDisplayName = req.displayName
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching {
+                        val pendingIntent = MediaStore.createDeleteRequest(
+                            context.contentResolver,
+                            listOf(req.uri)
+                        )
+                        mediaDeleteSenderLauncher.launch(
+                            IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                        )
+                    }.onFailure {
+                        viewModel.onSystemMediaDeleteCompleted(deleted = false, displayName = req.displayName)
+                    }
+                } else {
+                    val deletedCount = runCatching {
+                        context.contentResolver.delete(req.uri, null, null)
+                    }.getOrDefault(0)
+                    viewModel.onSystemMediaDeleteCompleted(
+                        deleted = deletedCount > 0,
+                        displayName = req.displayName
+                    )
+                }
+            }
+        }
+    }
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -331,6 +417,11 @@ private fun AyraRootApp(
                 zAiKeyMasked = zAiKeyMasked,
                 optionalKeyMasked = optionalKeyMasked,
                 cartesiaKeyMasked = cartesiaKeyMasked,
+                elevenLabsStatus = elevenLabsStatus,
+                elevenLabsVoices = elevenLabsVoices,
+                elevenLabsSubscription = elevenLabsSubscription,
+                elevenLabsKeyMasked = elevenLabsKeyMasked,
+                audioDiagnostics = audioDiagnostics,
                 ambientWakeState = ambientWakeState,
                 callCapabilities = callCapabilities,
                 notes = notes,
@@ -391,6 +482,11 @@ private fun MainAuthenticatedShell(
     zAiKeyMasked: String,
     optionalKeyMasked: String,
     cartesiaKeyMasked: String,
+    elevenLabsStatus: com.example.voice.ElevenLabsStatus,
+    elevenLabsVoices: List<com.example.voice.ElevenLabsVoiceInfo>,
+    elevenLabsSubscription: com.example.voice.ElevenLabsSubscriptionInfo,
+    elevenLabsKeyMasked: String,
+    audioDiagnostics: com.example.voice.AudioDiagnosticSnapshot,
     ambientWakeState: com.example.voice.AmbientWakeState,
     callCapabilities: com.example.action.CallControlCapabilities,
     notes: List<com.example.data.local.NoteEntity>,
@@ -646,6 +742,11 @@ private fun MainAuthenticatedShell(
                             zAiKeyMasked = zAiKeyMasked,
                             optionalKeyMasked = optionalKeyMasked,
                             cartesiaKeyMasked = cartesiaKeyMasked,
+                            elevenLabsStatus = elevenLabsStatus,
+                            elevenLabsVoices = elevenLabsVoices,
+                            elevenLabsSubscription = elevenLabsSubscription,
+                            elevenLabsKeyMasked = elevenLabsKeyMasked,
+                            audioDiagnostics = audioDiagnostics,
                             ambientWakeState = ambientWakeState,
                             callCapabilities = callCapabilities,
                             onUpdatePreferredName = viewModel::updatePreferredName,
@@ -693,6 +794,14 @@ private fun MainAuthenticatedShell(
                             onConnectCartesiaApi = viewModel::connectCartesiaApi,
                             onReconnectCartesiaApi = viewModel::reconnectCartesiaApi,
                             onDisconnectCartesiaApi = viewModel::disconnectCartesiaApi,
+                            onConnectElevenLabsApi = viewModel::connectElevenLabsApi,
+                            onReconnectElevenLabsApi = viewModel::reconnectElevenLabsApi,
+                            onDisconnectElevenLabsApi = viewModel::disconnectElevenLabsApi,
+                            onSelectElevenLabsVoice = viewModel::selectElevenLabsVoice,
+                            onPreviewElevenLabsVoice = viewModel::previewElevenLabsVoice,
+                            onUpdateTtsProviderType = viewModel::updateTtsProviderType,
+                            onUpdateOpenRouterModelSlots = viewModel::updateOpenRouterModelSlots,
+                            onUpdateOpenRouterPaidSwitchApproved = viewModel::updateOpenRouterPaidSwitchApproved,
                             onUpdatePrimaryAiProvider = viewModel::updatePrimaryAiProvider,
                             onUpdateFallbackAiProvider = viewModel::updateFallbackAiProvider,
                             onUpdateGeminiEnabled = viewModel::updateGeminiEnabled,

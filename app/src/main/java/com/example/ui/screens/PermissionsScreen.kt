@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhoneCallback
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Security
@@ -276,6 +277,7 @@ private fun iconForPermission(id: String): ImageVector {
         "battery_optimization" -> Icons.Filled.BatteryChargingFull
         "answer_calls" -> Icons.Filled.PhoneCallback
         "wake_word_ambient" -> Icons.Filled.Hearing
+        "media_photo_picker" -> Icons.Filled.PhotoLibrary
         else -> Icons.Filled.Security
     }
 }

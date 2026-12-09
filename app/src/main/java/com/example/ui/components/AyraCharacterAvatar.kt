@@ -210,6 +210,8 @@ fun AyraCharacterAvatar(
         phase == AssistantPhase.SPEAKING -> Color(0xFFD946EF)
         phase == AssistantPhase.EXECUTING -> AyraCyanHighlight
         phase == AssistantPhase.WAITING -> AyraWarning
+        phase == AssistantPhase.INTERRUPTED -> AyraWarning
+        phase == AssistantPhase.RECOVERING -> AyraCyanHighlight
         phase == AssistantPhase.THINKING -> AyraMetallicPurple
         else -> AyraMetallicPurple
     }
@@ -219,7 +221,8 @@ fun AyraCharacterAvatar(
         AssistantPhase.LISTENING -> AyraSapphireBlue
         AssistantPhase.TRANSCRIBING -> AyraMetallicPurple
         AssistantPhase.SPEAKING -> AyraCyanHighlight
-        AssistantPhase.WAITING, AssistantPhase.PAUSED -> Color(0xFFFBBF24)
+        AssistantPhase.RECOVERING -> AyraSapphireBlue
+        AssistantPhase.WAITING, AssistantPhase.PAUSED, AssistantPhase.INTERRUPTED -> Color(0xFFFBBF24)
         else -> AyraCyanHighlight
     }
 

@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Chat
@@ -62,6 +64,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,9 +73,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.action.CallControlCapabilities
 import com.example.ai.AiProviderDiagnostics
@@ -87,13 +95,13 @@ import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.InterruptPolicy
 import com.example.data.repository.LowEndModeOption
+import com.example.data.repository.TtsProviderType
 import com.example.health.SubsystemHealthStatus
 import com.example.health.SystemHealthReport
 import com.example.session.VoiceCloneUiState
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
 import com.example.ui.components.DedicatedProviderApiCard
-import com.example.ui.components.MultiAiRoutingCard
 import com.example.ui.theme.AyraCyanHighlight
 import com.example.ui.theme.AyraError
 import com.example.ui.theme.AyraGlassBorder
@@ -104,8 +112,13 @@ import com.example.ui.theme.AyraSuccess
 import com.example.ui.theme.AyraVioletDeep
 import com.example.ui.theme.AyraWarning
 import com.example.voice.AmbientWakeState
+import com.example.voice.AudioDiagnosticSnapshot
 import com.example.voice.CartesiaStatus
 import com.example.voice.CartesiaVoiceInfo
+import com.example.voice.ElevenLabsStatus
+import com.example.voice.ElevenLabsSubscriptionInfo
+import com.example.voice.ElevenLabsTtsClient
+import com.example.voice.ElevenLabsVoiceInfo
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceCloneClipState
 import com.example.voice.VoiceOption
@@ -136,6 +149,11 @@ fun SettingsBackendScreen(
     zAiKeyMasked: String = "",
     optionalKeyMasked: String = "",
     cartesiaKeyMasked: String = "",
+    elevenLabsStatus: ElevenLabsStatus = ElevenLabsStatus.Unconfigured,
+    elevenLabsVoices: List<ElevenLabsVoiceInfo> = emptyList(),
+    elevenLabsSubscription: ElevenLabsSubscriptionInfo = ElevenLabsSubscriptionInfo(),
+    elevenLabsKeyMasked: String = "",
+    audioDiagnostics: AudioDiagnosticSnapshot = AudioDiagnosticSnapshot(),
     ambientWakeState: AmbientWakeState = AmbientWakeState(),
     callCapabilities: CallControlCapabilities = CallControlCapabilities(
         hasCallPhonePermission = false,
@@ -208,6 +226,14 @@ fun SettingsBackendScreen(
     onConnectCartesiaApi: (String) -> Unit = {},
     onReconnectCartesiaApi: () -> Unit = {},
     onDisconnectCartesiaApi: () -> Unit = {},
+    onConnectElevenLabsApi: (String) -> Unit = {},
+    onReconnectElevenLabsApi: () -> Unit = {},
+    onDisconnectElevenLabsApi: () -> Unit = {},
+    onSelectElevenLabsVoice: (ElevenLabsVoiceInfo) -> Unit = {},
+    onPreviewElevenLabsVoice: (String?) -> Unit = {},
+    onUpdateTtsProviderType: (TtsProviderType) -> Unit = {},
+    onUpdateOpenRouterModelSlots: (String, String, String) -> Unit = { _, _, _ -> },
+    onUpdateOpenRouterPaidSwitchApproved: (Boolean) -> Unit = {},
     onUpdatePrimaryAiProvider: (AiProviderType) -> Unit = {},
     onUpdateFallbackAiProvider: (AiProviderType?) -> Unit = {},
     onUpdateGeminiEnabled: (Boolean) -> Unit = {},
@@ -238,27 +264,12 @@ fun SettingsBackendScreen(
     onClearSystemDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val uriHandler = LocalUriHandler.current
     var nameDraft by remember(settings.userPreferredName) { mutableStateOf(settings.userPreferredName) }
     var cloneVoiceNameDraft by remember { mutableStateOf("আমার আয়রা ভয়েস") }
     var privateVoiceIdDraft by remember(settings.customVoiceId) { mutableStateOf(settings.customVoiceId) }
-    var optionalApiKeyInput by remember { mutableStateOf("") }
-    var optionalPresetDraft by remember(settings.optionalProviderPreset) {
-        mutableStateOf(settings.optionalProviderPreset)
-    }
-    var optionalProviderNameDraft by remember(settings.optionalProviderName, settings.optionalProviderPreset) {
-        mutableStateOf(settings.effectiveOptionalProviderLabel())
-    }
-    var optionalBaseUrlDraft by remember(settings.optionalBaseUrl, settings.optionalProviderPreset) {
-        mutableStateOf(settings.effectiveOptionalBaseUrl())
-    }
-    var optionalProtocolDraft by remember(settings.optionalProtocol) {
-        mutableStateOf(settings.optionalProtocol)
-    }
-    var optionalManualModelDraft by remember(settings.optionalModelId) {
-        mutableStateOf(settings.optionalModelId)
-    }
-    var optionalKeyVisible by remember { mutableStateOf(false) }
     var cartesiaApiKeyInput by remember { mutableStateOf("") }
+    var elevenLabsApiKeyInput by remember { mutableStateOf("") }
     var consentChecked by remember { mutableStateOf(false) }
 
     val audioPickerLauncher = rememberLauncherForActivityResult(
@@ -290,13 +301,15 @@ fun SettingsBackendScreen(
                     )
                 }
 
-                // 0A. System Status Dashboard (12-item API-first Live Overview)
+                // 0A. System Status Dashboard (OpenRouter, Cartesia, ElevenLabs, Audio Telemetry & Firebase)
                 item {
                     val cartesiaTestedMs = (cartesiaStatus as? CartesiaStatus.Connected)?.testedAtMs
+                    val elevenTestedMs = (elevenLabsStatus as? ElevenLabsStatus.Connected)?.testedAtMs
                     val latestTestMs = listOfNotNull(
                         aiDiagnostics.lastAiTestAt,
                         backendStatus.lastTestedAt,
-                        cartesiaTestedMs
+                        cartesiaTestedMs,
+                        elevenTestedMs
                     ).maxOrNull()
 
                     val firebaseSummary = when {
@@ -308,48 +321,35 @@ fun SettingsBackendScreen(
                         backendStatus.cloudSyncEnabled -> "সংযোগ চলছে..."
                         else -> "প্রস্তুত (লোকাল মোড)"
                     }
-                    val geminiSummary = summarizeHealthStatus(aiDiagnostics.geminiHealth, settings.geminiEnabled)
-                    val groqSummary = summarizeHealthStatus(aiDiagnostics.groqHealth, settings.groqEnabled)
                     val openRouterSummary = summarizeHealthStatus(
                         aiDiagnostics.providerStatuses[AiProviderType.OPENROUTER]?.health ?: ProviderHealthStatus.Unconfigured,
                         settings.openRouterEnabled
                     )
-                    val aimlApiSummary = summarizeHealthStatus(
-                        aiDiagnostics.providerStatuses[AiProviderType.AIMLAPI]?.health ?: ProviderHealthStatus.Unconfigured,
-                        settings.aimlApiEnabled
-                    )
-                    val openAiSummary = summarizeHealthStatus(
-                        aiDiagnostics.providerStatuses[AiProviderType.OPENAI]?.health ?: ProviderHealthStatus.Unconfigured,
-                        settings.openAiEnabled
-                    )
-                    val zAiSummary = summarizeHealthStatus(
-                        aiDiagnostics.providerStatuses[AiProviderType.ZAI]?.health ?: ProviderHealthStatus.Unconfigured,
-                        settings.zAiEnabled
-                    )
-                    val optionalSummary = when (aiDiagnostics.optionalHealth) {
-                        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয়"
-                        ProviderHealthStatus.Checking -> "পরীক্ষা চলছে..."
-                        ProviderHealthStatus.Ready -> "প্রস্তুত (যাচাই করুন)"
-                        is ProviderHealthStatus.Connected -> "সংযুক্ত (${settings.effectiveOptionalProviderLabel()})"
-                        is ProviderHealthStatus.Failed -> "ব্যর্থ"
-                    }
                     val cartesiaSummary = when (cartesiaStatus) {
                         CartesiaStatus.Unconfigured -> "সংযুক্ত নয়"
                         CartesiaStatus.Connecting -> "পরীক্ষা চলছে..."
                         is CartesiaStatus.Connected -> "সংযুক্ত"
                         is CartesiaStatus.Error -> "ব্যর্থ"
                     }
+                    val elevenLabsSummary = when (elevenLabsStatus) {
+                        ElevenLabsStatus.Unconfigured -> "সংযুক্ত নয়"
+                        ElevenLabsStatus.Connecting -> "পরীক্ষা চলছে..."
+                        is ElevenLabsStatus.Connected -> "সংযুক্ত"
+                        is ElevenLabsStatus.Error -> "ব্যর্থ"
+                    }
                     val sanitizedErrors = listOfNotNull(
-                        aiDiagnostics.geminiLastError?.let { "Gemini: $it" },
-                        aiDiagnostics.groqLastError?.let { "Groq: $it" },
                         aiDiagnostics.providerStatuses[AiProviderType.OPENROUTER]?.lastError?.let { "OpenRouter: $it" },
-                        aiDiagnostics.providerStatuses[AiProviderType.AIMLAPI]?.lastError?.let { "AIMLAPI: $it" },
-                        aiDiagnostics.providerStatuses[AiProviderType.OPENAI]?.lastError?.let { "OpenAI: $it" },
-                        aiDiagnostics.providerStatuses[AiProviderType.ZAI]?.lastError?.let { "Z.AI: $it" },
-                        aiDiagnostics.optionalLastError?.let { "Optional AI: $it" },
                         (cartesiaStatus as? CartesiaStatus.Error)?.message?.let { "Cartesia: $it" },
-                        backendStatus.lastErrorMessage?.takeIf { backendStatus.cloudSyncEnabled }?.let { "Firebase: $it" }
+                        (elevenLabsStatus as? ElevenLabsStatus.Error)?.message?.let { "ElevenLabs: $it" },
+                        backendStatus.lastErrorMessage?.takeIf { backendStatus.cloudSyncEnabled }?.let { "Firebase: $it" },
+                        audioDiagnostics.lastErrorMessage.takeIf { it.isNotBlank() }?.let { "Audio: $it" }
                     ).joinToString(" | ")
+
+                    val recoveryTelemetryText = if (audioDiagnostics.recoverySuccesses > 0) {
+                        "${audioDiagnostics.recoverySuccesses}/${audioDiagnostics.recoveryAttempts} • গড় ${audioDiagnostics.avgRecoveryLatencyMs}ms (min ${audioDiagnostics.minRecoveryLatencyMs}ms / max ${audioDiagnostics.maxRecoveryLatencyMs}ms)"
+                    } else {
+                        "প্রয়োজন হয়নি (${audioDiagnostics.recoveryAttempts} চেষ্টা)"
+                    }
 
                     AyraGlassCard(
                         cornerRadius = 20.dp,
@@ -370,18 +370,15 @@ fun SettingsBackendScreen(
                             }
                             DashboardLine("Firebase", firebaseSummary)
                             DashboardLine("সর্বশেষ সিঙ্ক", formatDashboardTimestamp(backendStatus.lastSuccessfulSyncAt))
-                            DashboardLine("AI রাউটিং মোড", settings.aiRoutingMode.label)
-                            DashboardLine("সক্রিয় AI", aiDiagnostics.lastUsedProvider?.label ?: settings.primaryAiProvider.label)
-                            DashboardLine("Gemini", "$geminiSummary (${settings.effectiveGeminiModelLabel()})")
-                            DashboardLine("Groq", "$groqSummary (${settings.effectiveGroqModelLabel()})")
-                            DashboardLine("OpenRouter", "$openRouterSummary (${settings.effectiveOpenRouterModelLabel()})")
-                            DashboardLine("AIMLAPI", "$aimlApiSummary (${settings.effectiveAimlApiModelLabel()})")
-                            DashboardLine("OpenAI", "$openAiSummary (${settings.effectiveOpenAiModelLabel()})")
-                            DashboardLine("Z.AI (GLM)", "$zAiSummary (${settings.effectiveZAiModelLabel()})")
-                            DashboardLine("Optional AI", "$optionalSummary (${settings.effectiveOptionalModelLabel()})")
-                            DashboardLine("Cartesia", cartesiaSummary)
-                            DashboardLine("ফিমেল ভয়েস", settings.effectiveCartesiaVoiceName().ifBlank { "নির্বাচিত নয়" })
-                            DashboardLine("TTS মডেল", settings.cartesiaTtsModelId.ifBlank { "নির্বাচিত নয়" })
+                            DashboardLine("মূল AI (OpenRouter)", "$openRouterSummary (${settings.effectiveOpenRouterModelLabel()})")
+                            DashboardLine("Backup / Secondary", listOf(settings.openRouterSecondaryModelId, settings.openRouterBackupModelId).filter { it.isNotBlank() }.joinToString(" → ").ifBlank { "স্বয়ংক্রিয় :free চেইন" })
+                            DashboardLine("সক্রিয় TTS ইঞ্জিন", settings.ttsProviderType.label)
+                            DashboardLine("Cartesia AI", cartesiaSummary)
+                            DashboardLine("ElevenLabs", elevenLabsSummary)
+                            DashboardLine("ফিমেল ভয়েস", if (settings.ttsProviderType == TtsProviderType.ELEVENLABS) settings.elevenLabsVoiceName.ifBlank { "নির্বাচিত নয়" } else settings.effectiveCartesiaVoiceName().ifBlank { "নির্বাচিত নয়" })
+                            DashboardLine("মাইক ইনপুট / রুট", "${audioDiagnostics.inputState.name} • ${audioDiagnostics.activeInputRoute}")
+                            DashboardLine("মাইক রিকভারি", recoveryTelemetryText)
+                            DashboardLine("ডুপ্লিকেট ব্লক / ড্রপ", "${audioDiagnostics.duplicateSessionAttemptsPrevented} ব্লক • ${audioDiagnostics.droppedTranscriptsCount} ড্রপ")
                             DashboardLine("শেষ পরীক্ষা", formatDashboardTimestamp(latestTestMs))
                             DashboardLine(
                                 label = "ত্রুটি তথ্য",
@@ -392,7 +389,7 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 0A-2. Automatic 22-Point System Health Monitor & Safe Error Logs
+                // 0A-2. Automatic System Health Monitor & Safe Error Logs
                 item {
                     AyraGlassCard(
                         cornerRadius = 20.dp,
@@ -426,7 +423,7 @@ fun SettingsBackendScreen(
                             }
 
                             Text(
-                                text = "২২টি সিস্টেম পরীক্ষা: মাইক্রোফোন, লাইভ ট্রান্সক্রিপশন, ৬টি AI প্রোভাইডার + Optional AI, Cartesia/ফিমেল TTS, Firebase, DNS, পারফরম্যান্স ও অ্যাক্সেসিবিলিটি একসাথে যাচাই করে (API Key কখনোই লগে দেখানো হয় না)।",
+                                text = "মাইক্রোফোন রিকভারি, OS প্রাইভেসি/মিউট, স্পিচ রেকগনিশন, OpenRouter, Cartesia, ElevenLabs, Firebase RTDB, DNS, গ্যালারি/ফাইল অ্যাক্সেস ও পারফরম্যান্স একসাথে যাচাই করে (API Key কখনোই লগে দেখানো হয় না)।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -556,11 +553,10 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 0C. Multi-AI Provider API Hub (6 Dedicated Providers + Custom Optional + Cartesia)
+                // 0C. 3-Provider API Configuration Hub (1. OpenRouter AI, 2. Cartesia AI, 3. ElevenLabs)
                 item {
-                    val optionalConnected = aiDiagnostics.optionalHealth is ProviderHealthStatus.Connected
-                    val optionalChecking = aiDiagnostics.optionalHealth is ProviderHealthStatus.Checking
                     val cartesiaConnected = cartesiaStatus is CartesiaStatus.Connected
+                    val elevenLabsConnected = elevenLabsStatus is ElevenLabsStatus.Connected
 
                     AyraGlassCard(
                         cornerRadius = 20.dp,
@@ -569,273 +565,171 @@ fun SettingsBackendScreen(
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Filled.Key, contentDescription = null, tint = AyraCyanHighlight)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Multi-AI ও Voice API কনফিগারেশন",
+                                    text = "API কনফিগারেশন (OpenRouter, Cartesia, ElevenLabs)",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
                             Text(
-                                text = "Gemini, Groq, OpenRouter, AIMLAPI, OpenAI ও Z.AI (GLM)-এর জন্য আলাদা কী দিন। সব কী কেবল এই ডিভাইসে Android Keystore AES-256-GCM দ্বারা এনক্রিপ্টেড থাকে।",
+                                text = "শুধুমাত্র এই তিনটি অফিসিয়াল প্রোভাইডারের API Key দিন। সব কী কেবল এই ডিভাইসে Android Keystore AES-256-GCM দ্বারা এনক্রিপ্টেড অবস্থায় সংরক্ষিত থাকে।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            val dedicatedSpecs = listOf(
-                                Triple(AiProviderType.GEMINI, geminiKeyMasked, "AIza... (Gemini API Key)"),
-                                Triple(AiProviderType.GROQ, groqKeyMasked, "gsk_... (Groq API Key)"),
-                                Triple(AiProviderType.OPENROUTER, openRouterKeyMasked, "sk-or-... (OpenRouter API Key)"),
-                                Triple(AiProviderType.AIMLAPI, aimlApiKeyMasked, "AIMLAPI Key"),
-                                Triple(AiProviderType.OPENAI, openAiKeyMasked, "sk-... (OpenAI API Key)"),
-                                Triple(AiProviderType.ZAI, zAiKeyMasked, "Z.AI (GLM) API Key")
+                            // 1. OpenRouter AI (Main AI Brain & Intelligent Multi-Model Failover)
+                            DedicatedProviderApiCard(
+                                provider = AiProviderType.OPENROUTER,
+                                settings = settings,
+                                aiDiagnostics = aiDiagnostics,
+                                maskedSavedKey = openRouterKeyMasked,
+                                placeholderHint = "sk-or-... (OpenRouter API Key)",
+                                onToggleEnabled = { enabled ->
+                                    onUpdateDedicatedProviderEnabled(AiProviderType.OPENROUTER, enabled)
+                                },
+                                onSaveKeyOnly = { key ->
+                                    onSaveDedicatedProviderKeyOnly(AiProviderType.OPENROUTER, key)
+                                },
+                                onConnectOrTest = { typedKey ->
+                                    if (typedKey.isNotBlank()) {
+                                        onConnectDedicatedProviderApi(AiProviderType.OPENROUTER, typedKey)
+                                    } else {
+                                        onTestDedicatedProviderConnection(AiProviderType.OPENROUTER)
+                                    }
+                                },
+                                onDetectModels = {
+                                    onRefreshDedicatedProviderModels(AiProviderType.OPENROUTER)
+                                },
+                                onSelectModel = { modelId ->
+                                    onSelectDedicatedProviderModel(AiProviderType.OPENROUTER, modelId)
+                                },
+                                onDisconnect = {
+                                    onDisconnectDedicatedProviderApi(AiProviderType.OPENROUTER)
+                                }
                             )
 
-                            dedicatedSpecs.forEach { (provider, maskedKey, placeholderHint) ->
-                                DedicatedProviderApiCard(
-                                    provider = provider,
-                                    settings = settings,
-                                    aiDiagnostics = aiDiagnostics,
-                                    maskedSavedKey = maskedKey,
-                                    placeholderHint = placeholderHint,
-                                    onToggleEnabled = { enabled ->
-                                        if (provider == AiProviderType.GEMINI) {
-                                            onUpdateGeminiEnabled(enabled)
-                                        }
-                                        if (provider == AiProviderType.GROQ) {
-                                            onUpdateGroqEnabled(enabled)
-                                        }
-                                        onUpdateDedicatedProviderEnabled(provider, enabled)
-                                    },
-                                    onSaveKeyOnly = { key ->
-                                        onSaveDedicatedProviderKeyOnly(provider, key)
-                                    },
-                                    onConnectOrTest = { typedKey ->
-                                        if (typedKey.isNotBlank()) {
-                                            onConnectDedicatedProviderApi(provider, typedKey)
-                                        } else {
-                                            onTestDedicatedProviderConnection(provider)
-                                        }
-                                    },
-                                    onDetectModels = {
-                                        onRefreshDedicatedProviderModels(provider)
-                                    },
-                                    onSelectModel = { modelId ->
-                                        onSelectDedicatedProviderModel(provider, modelId)
-                                    },
-                                    onDisconnect = {
-                                        onDisconnectDedicatedProviderApi(provider)
-                                    }
-                                )
-                            }
-
-                            HorizontalDivider(color = AyraGlassBorder)
-
-                            // Universal Optional AI (7th Custom Endpoint Slot)
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                            // OpenRouter Intelligent Multi-Model Slots & Paid Protection
+                            Surface(
+                                color = AyraGraphiteElevated.copy(alpha = 0.72f),
+                                border = BorderStroke(1.dp, AyraCyanHighlight.copy(alpha = 0.35f)),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("openrouter_model_routing_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Text(
-                                        text = "Universal Optional AI (৩য় AI স্লট)",
-                                        style = MaterialTheme.typography.labelLarge
+                                        text = "OpenRouter স্মার্ট মডেল ফেইলওভার ও সুরক্ষা",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = AyraCyanHighlight
                                     )
-                                    if (optionalKeyMasked.isNotBlank()) {
+                                    val availablePool = settings.openRouterAvailableModels
+                                    val freePool = settings.openRouterFreeModels
+                                    DashboardLine("Primary মডেল", settings.openRouterModelId.ifBlank { "অনির্বাচিত" })
+                                    DashboardLine("Secondary মডেল", settings.openRouterSecondaryModelId.ifBlank { "স্বয়ংক্রিয়" })
+                                    DashboardLine("Backup মডেল", settings.openRouterBackupModelId.ifBlank { "স্বয়ংক্রিয় (:free)" })
+                                    DashboardLine("উপলব্ধ Free মডেল", "${freePool.size}টি (মোট ${availablePool.size}টি)")
+
+                                    if (availablePool.size > 1) {
                                         Text(
-                                            text = "সংরক্ষিত: $optionalKeyMasked",
+                                            text = "দ্রুত Secondary মডেল নির্বাচন:",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = AyraCyanHighlight
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
-                                    }
-                                }
-
-                                val optionalStatusDetail = when (val st = aiDiagnostics.optionalHealth) {
-                                    is ProviderHealthStatus.Connected -> st.detail
-                                    is ProviderHealthStatus.Failed -> st.error
-                                    ProviderHealthStatus.Checking -> "মডেল ও এন্ডপয়েন্ট যাচাই চলছে..."
-                                    ProviderHealthStatus.Ready -> "কী সংরক্ষিত — পরীক্ষা করুন"
-                                    ProviderHealthStatus.Unconfigured -> "ঐচ্ছিক — OpenAI, xAI Grok, OpenRouter, আরেকটি Gemini/Groq বা যেকোনো HTTPS Endpoint"
-                                }
-                                Text(
-                                    text = optionalStatusDetail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = when {
-                                        aiDiagnostics.optionalHealth is ProviderHealthStatus.Failed -> AyraError
-                                        optionalConnected -> AyraSuccess
-                                        optionalChecking -> AyraCyanHighlight
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
-
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    OptionalProviderPreset.entries.forEach { preset ->
-                                        FilterChip(
-                                            selected = optionalPresetDraft == preset,
-                                            onClick = {
-                                                optionalPresetDraft = preset
-                                                optionalProviderNameDraft = preset.label
-                                                optionalProtocolDraft = preset.defaultProtocol
-                                                if (!preset.requiresCustomUrl) {
-                                                    optionalBaseUrlDraft = preset.defaultBaseUrl
-                                                }
-                                                onUpdateOptionalConfigDraft(
-                                                    preset,
-                                                    preset.label,
-                                                    if (preset.requiresCustomUrl) optionalBaseUrlDraft else preset.defaultBaseUrl,
-                                                    preset.defaultProtocol
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            availablePool.filter { it != settings.openRouterModelId }.take(6).forEachIndexed { idx, candidate ->
+                                                FilterChip(
+                                                    selected = settings.openRouterSecondaryModelId == candidate,
+                                                    onClick = {
+                                                        val nextBackup = settings.openRouterBackupModelId
+                                                            .takeIf { it.isNotBlank() && it != candidate }
+                                                            ?: freePool.firstOrNull { it != settings.openRouterModelId && it != candidate }.orEmpty()
+                                                        onUpdateOpenRouterModelSlots(
+                                                            settings.openRouterModelId,
+                                                            candidate,
+                                                            nextBackup
+                                                        )
+                                                    },
+                                                    label = { Text("2nd: $candidate", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                                    modifier = Modifier.testTag("openrouter_secondary_chip_$idx")
                                                 )
-                                            },
-                                            label = { Text(preset.label) },
-                                            modifier = Modifier.testTag("optional_preset_${preset.name.lowercase()}")
-                                        )
-                                    }
-                                }
+                                            }
+                                        }
 
-                                OutlinedTextField(
-                                    value = optionalProviderNameDraft,
-                                    onValueChange = { optionalProviderNameDraft = it },
-                                    label = { Text("Provider Name (যেমন: OpenAI / My Server)") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("optional_provider_name_input")
-                                )
-
-                                OutlinedTextField(
-                                    value = optionalBaseUrlDraft,
-                                    onValueChange = { optionalBaseUrlDraft = it },
-                                    label = { Text("HTTPS Base URL") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("optional_base_url_input")
-                                )
-
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OptionalAiProtocol.entries.forEach { proto ->
-                                        FilterChip(
-                                            selected = optionalProtocolDraft == proto,
-                                            onClick = { optionalProtocolDraft = proto },
-                                            label = { Text(proto.label) },
-                                            modifier = Modifier.testTag("optional_protocol_${proto.name.lowercase()}")
-                                        )
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = optionalApiKeyInput,
-                                    onValueChange = { optionalApiKeyInput = it },
-                                    label = { Text("Optional AI API Key") },
-                                    singleLine = true,
-                                    visualTransformation = if (optionalKeyVisible) {
-                                        VisualTransformation.None
-                                    } else {
-                                        PasswordVisualTransformation()
-                                    },
-                                    trailingIcon = {
-                                        IconButton(onClick = { optionalKeyVisible = !optionalKeyVisible }) {
-                                            Icon(
-                                                imageVector = if (optionalKeyVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                                contentDescription = if (optionalKeyVisible) "API Key লুকান" else "API Key দেখুন"
+                                        val backupPool = freePool.ifEmpty { availablePool }
+                                            .filter { it != settings.openRouterModelId && it != settings.openRouterSecondaryModelId }
+                                        if (backupPool.isNotEmpty()) {
+                                            Text(
+                                                text = "দ্রুত Backup মডেল নির্বাচন (:free নিরাপদ ফলব্যাক):",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("optional_api_input")
-                                )
-
-                                OutlinedTextField(
-                                    value = optionalManualModelDraft,
-                                    onValueChange = { optionalManualModelDraft = it },
-                                    label = { Text("Manual Model ID (যদি endpoint /models না দেয়)") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("optional_manual_model_input")
-                                )
-
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    val canConnectOptional = !optionalChecking &&
-                                        (optionalApiKeyInput.isNotBlank() || optionalKeyMasked.isNotBlank()) &&
-                                        optionalBaseUrlDraft.isNotBlank()
-                                    Button(
-                                        onClick = {
-                                            val key = optionalApiKeyInput.trim()
-                                            if (key.isNotBlank()) {
-                                                onConnectOptionalAiApi(
-                                                    key,
-                                                    optionalPresetDraft,
-                                                    optionalProviderNameDraft,
-                                                    optionalBaseUrlDraft,
-                                                    optionalProtocolDraft,
-                                                    optionalManualModelDraft
-                                                )
-                                                optionalApiKeyInput = ""
-                                            } else {
-                                                onReconnectOptionalAiApi(
-                                                    optionalPresetDraft,
-                                                    optionalProviderNameDraft,
-                                                    optionalBaseUrlDraft,
-                                                    optionalProtocolDraft,
-                                                    optionalManualModelDraft
-                                                )
+                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                backupPool.take(6).forEachIndexed { idx, candidate ->
+                                                    FilterChip(
+                                                        selected = settings.openRouterBackupModelId == candidate,
+                                                        onClick = {
+                                                            onUpdateOpenRouterModelSlots(
+                                                                settings.openRouterModelId,
+                                                                settings.openRouterSecondaryModelId,
+                                                                candidate
+                                                            )
+                                                        },
+                                                        label = { Text("3rd: $candidate", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                                        modifier = Modifier.testTag("openrouter_backup_chip_$idx")
+                                                    )
+                                                }
                                             }
-                                        },
-                                        enabled = canConnectOptional,
-                                        colors = ButtonDefaults.buttonColors(containerColor = AyraSapphireBlue),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("optional_api_connect_button")
-                                    ) {
-                                        if (optionalChecking) {
-                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                            Spacer(modifier = Modifier.width(6.dp))
                                         }
-                                        Text(
-                                            when {
-                                                optionalChecking -> "যাচাই হচ্ছে..."
-                                                optionalApiKeyInput.isNotBlank() -> "Connect"
-                                                optionalConnected -> "Reconnect"
-                                                else -> "Connect"
-                                            }
-                                        )
                                     }
 
-                                    if (optionalKeyMasked.isNotBlank() || optionalConnected) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                optionalApiKeyInput = ""
-                                                onDisconnectOptionalAiApi()
-                                            },
-                                            enabled = !optionalChecking,
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.testTag("optional_api_disconnect_button")
-                                        ) {
-                                            Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Disconnect")
-                                        }
+                                    SettingToggleRow(
+                                        title = "Free মডেল ব্যর্থ হলে Paid মডেলে সুইচ অনুমোদন",
+                                        subtitle = if (aiDiagnostics.openRouterHasPositiveBalance) {
+                                            "অ্যাকাউন্টে ব্যালেন্স আছে। অনুমোদিত না হলে Paid মডেল ব্যবহার হবে না।"
+                                        } else {
+                                            "অ্যাকাউন্টে ব্যালেন্স পাওয়া যায়নি বা ০ — Paid মডেলে স্বয়ংক্রিয়ভাবে যাবে না।"
+                                        },
+                                        checked = settings.openRouterPaidSwitchApproved,
+                                        onCheckedChange = onUpdateOpenRouterPaidSwitchApproved,
+                                        testTag = "openrouter_paid_switch_toggle"
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            // Active TTS Engine Switcher (Cartesia vs ElevenLabs)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "সক্রিয় ফিমেল ভয়েস ইঞ্জিন (TTS Engine)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = AyraCyanHighlight
+                                )
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TtsProviderType.entries.forEach { ttsType ->
+                                        FilterChip(
+                                            selected = settings.ttsProviderType == ttsType,
+                                            onClick = { onUpdateTtsProviderType(ttsType) },
+                                            label = { Text(ttsType.label) },
+                                            modifier = Modifier.testTag("tts_engine_chip_${ttsType.name.lowercase()}")
+                                        )
                                     }
                                 }
                             }
 
                             HorizontalDivider(color = AyraGlassBorder)
 
+                            // 2. Cartesia AI
                             ApiKeyConnectBlock(
-                                title = "Cartesia Voice API",
+                                title = "2. Cartesia AI (Voice & Cloning)",
                                 placeholder = "sk_car_... (Cartesia API Key)",
                                 inputValue = cartesiaApiKeyInput,
                                 onInputChange = { cartesiaApiKeyInput = it },
@@ -850,6 +744,8 @@ fun SettingsBackendScreen(
                                     CartesiaStatus.Unconfigured -> "সংযুক্ত নয় (অফলাইন ফিমেল TTS ব্যাকআপ)"
                                 },
                                 isError = cartesiaStatus is CartesiaStatus.Error,
+                                docsUrl = "https://play.cartesia.ai/",
+                                onOpenDocs = { url -> runCatching { uriHandler.openUri(url) } },
                                 testTagPrefix = "cartesia_api",
                                 onConnect = {
                                     val key = cartesiaApiKeyInput.trim()
@@ -865,6 +761,91 @@ fun SettingsBackendScreen(
                                     onDisconnectCartesiaApi()
                                 }
                             )
+
+                            HorizontalDivider(color = AyraGlassBorder)
+
+                            // 3. ElevenLabs AI
+                            ApiKeyConnectBlock(
+                                title = "3. ElevenLabs Voice AI",
+                                placeholder = "sk_... (ElevenLabs API Key)",
+                                inputValue = elevenLabsApiKeyInput,
+                                onInputChange = { elevenLabsApiKeyInput = it },
+                                maskedSavedKey = elevenLabsKeyMasked,
+                                isConnected = elevenLabsConnected,
+                                isChecking = elevenLabsStatus is ElevenLabsStatus.Connecting,
+                                statusDetail = when (elevenLabsStatus) {
+                                    is ElevenLabsStatus.Connected ->
+                                        "সংযুক্ত • ${elevenLabsStatus.voiceName} • ${elevenLabsStatus.usageText}"
+                                    is ElevenLabsStatus.Error -> elevenLabsStatus.message
+                                    ElevenLabsStatus.Connecting -> "ElevenLabs ভয়েস ও কোটা যাচাই চলছে..."
+                                    ElevenLabsStatus.Unconfigured -> "সংযুক্ত নয় (ইচ্ছা করলে ElevenLabs Key যোগ করুন)"
+                                },
+                                isError = elevenLabsStatus is ElevenLabsStatus.Error,
+                                docsUrl = ElevenLabsTtsClient.API_KEY_DOCS_URL,
+                                onOpenDocs = { url -> runCatching { uriHandler.openUri(url) } },
+                                testTagPrefix = "elevenlabs_api",
+                                onConnect = {
+                                    val key = elevenLabsApiKeyInput.trim()
+                                    if (key.isNotBlank()) {
+                                        onConnectElevenLabsApi(key)
+                                        elevenLabsApiKeyInput = ""
+                                    } else {
+                                        onReconnectElevenLabsApi()
+                                    }
+                                },
+                                onDisconnect = {
+                                    elevenLabsApiKeyInput = ""
+                                    onDisconnectElevenLabsApi()
+                                }
+                            )
+
+                            if (elevenLabsConnected || elevenLabsVoices.isNotEmpty()) {
+                                Surface(
+                                    color = AyraGraphiteElevated.copy(alpha = 0.72f),
+                                    border = BorderStroke(1.dp, AyraGlassBorder),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "ElevenLabs ব্যবহার: ${elevenLabsSubscription.summaryBn()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AyraCyanHighlight
+                                        )
+                                        if (elevenLabsVoices.isNotEmpty()) {
+                                            Text(
+                                                text = "ElevenLabs ফিমেল ভয়েস:",
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                elevenLabsVoices.take(8).forEachIndexed { idx, voice ->
+                                                    FilterChip(
+                                                        selected = settings.elevenLabsVoiceId == voice.voiceId,
+                                                        onClick = { onSelectElevenLabsVoice(voice) },
+                                                        label = { Text(voice.name) },
+                                                        modifier = Modifier.testTag("elevenlabs_voice_chip_$idx")
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Button(
+                                            onClick = { onPreviewElevenLabsVoice(settings.elevenLabsVoiceId.ifBlank { null }) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("preview_elevenlabs_voice_button")
+                                        ) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("ElevenLabs ভয়েস প্রিভিউ")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1564,139 +1545,7 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 7. Smart Multi-AI Routing (Automatic Quality/Reliability vs Manual Priority) + Optional AI Controls
-                item {
-                    MultiAiRoutingCard(
-                        settings = settings,
-                        aiDiagnostics = aiDiagnostics,
-                        onUpdateAiRoutingMode = onUpdateAiRoutingMode,
-                        onUpdatePrimaryAiProvider = onUpdatePrimaryAiProvider,
-                        onUpdateFallbackAiProvider = onUpdateFallbackAiProvider,
-                        onMoveManualPriority = onMoveManualPriority
-                    )
-                }
-
-                item {
-                    AyraGlassCard(
-                        cornerRadius = 20.dp,
-                        borderColor = AyraGlassBorder,
-                        modifier = Modifier.testTag("ai_provider_settings_card")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.SmartToy, contentDescription = null, tint = AyraCyanHighlight)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Custom Optional AI মডেল ও নিয়ন্ত্রণ",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
-
-                            SettingToggleRow(
-                                title = "Optional AI (${settings.effectiveOptionalProviderLabel()}) চালু রাখুন",
-                                subtitle = "৭ম কাস্টম AI স্লট — যেকোনো OpenAI-compatible বা Gemini এন্ডপয়েন্ট।",
-                                checked = settings.optionalEnabled,
-                                onCheckedChange = onUpdateOptionalEnabled,
-                                testTag = "optional_enabled_switch"
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Optional AI মডেল (${if (settings.optionalModelsApiSupported) "Auto / Selectable" else "Manual Model ID"})",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                                IconButton(
-                                    onClick = onRefreshOptionalModels,
-                                    modifier = Modifier.testTag("refresh_optional_models_button")
-                                ) {
-                                    Icon(Icons.Filled.Refresh, contentDescription = "Optional AI মডেল রিফ্রেশ করুন")
-                                }
-                            }
-
-                            val optDetected = aiDiagnostics.detectedOptionalModels
-                            val optFallbackIds = settings.optionalAvailableModels
-                            if (optDetected.isNotEmpty() || optFallbackIds.isNotEmpty()) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (optDetected.isNotEmpty()) {
-                                        optDetected.take(8).forEachIndexed { idx, info ->
-                                            FilterChip(
-                                                selected = settings.optionalModelId == info.id,
-                                                onClick = {
-                                                    optionalManualModelDraft = info.id
-                                                    onSelectOptionalModel(info.id)
-                                                },
-                                                label = { Text(info.displayName) },
-                                                modifier = Modifier.testTag("optional_model_chip_$idx")
-                                            )
-                                        }
-                                    } else {
-                                        optFallbackIds.take(8).forEachIndexed { idx, modelId ->
-                                            FilterChip(
-                                                selected = settings.optionalModelId == modelId,
-                                                onClick = {
-                                                    optionalManualModelDraft = modelId
-                                                    onSelectOptionalModel(modelId)
-                                                },
-                                                label = { Text(modelId) },
-                                                modifier = Modifier.testTag("optional_model_chip_$idx")
-                                            )
-                                        }
-                                    }
-                                }
-                            } else {
-                                Text(
-                                    text = "উপরের Universal Optional AI সেকশন থেকে Connect করলে মডেল তালিকা দেখাবে বা Manual Model ID ব্যবহার করা যাবে।",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                OutlinedTextField(
-                                    value = optionalManualModelDraft,
-                                    onValueChange = { optionalManualModelDraft = it },
-                                    label = { Text("Optional Model ID (কাস্টম/ম্যানুয়াল)") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("optional_model_override_input")
-                                )
-                                Button(
-                                    onClick = { onSelectOptionalModel(optionalManualModelDraft.trim()) },
-                                    enabled = optionalManualModelDraft.isNotBlank(),
-                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.testTag("save_optional_model_button")
-                                ) {
-                                    Text("সেট")
-                                }
-                            }
-
-                            OutlinedButton(
-                                onClick = onTestOptionalConnection,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("test_optional_connection_button")
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Optional AI সংযোগ পরীক্ষা")
-                            }
-                        }
-                    }
-                }
+                // (Legacy Multi-AI 6+Optional cards removed per Part 11: Settings UI strictly presents OpenRouter AI, Cartesia AI, and ElevenLabs)
 
                 // 8. Smart Modes, Wake Word & Graceful Shutdown
                 item {
@@ -1953,6 +1802,8 @@ private fun ApiKeyConnectBlock(
     isChecking: Boolean,
     statusDetail: String,
     isError: Boolean,
+    docsUrl: String? = null,
+    onOpenDocs: (String) -> Unit = {},
     testTagPrefix: String,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit
@@ -2005,6 +1856,42 @@ private fun ApiKeyConnectBlock(
                 .testTag("${testTagPrefix}_input")
         )
 
+        if (!docsUrl.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(role = Role.Button) { onOpenDocs(docsUrl) }
+                    .padding(vertical = 2.dp)
+                    .testTag("${testTagPrefix}_get_key_link"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Key,
+                    contentDescription = null,
+                    tint = AyraCyanHighlight,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = "Get API Key: $docsUrl",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        textDecoration = TextDecoration.Underline
+                    ),
+                    color = AyraCyanHighlight,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                    contentDescription = "$title API Key পেজ খুলুন",
+                    tint = AyraCyanHighlight,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
@@ -2026,8 +1913,8 @@ private fun ApiKeyConnectBlock(
                 Text(
                     when {
                         isChecking -> "যাচাই হচ্ছে..."
-                        inputValue.isNotBlank() -> "Connect"
-                        isConnected -> "Reconnect"
+                        inputValue.isNotBlank() -> "Save & Connect"
+                        isConnected -> "Test Connection"
                         else -> "Connect"
                     }
                 )

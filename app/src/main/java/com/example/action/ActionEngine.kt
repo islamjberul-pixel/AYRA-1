@@ -165,6 +165,18 @@ sealed interface PendingSensitiveAction {
             append("\n(চূড়ান্ত Publish বাটন আপনি নিজে নিশ্চিত করবেন)")
         }
     }
+
+    data class MediaDelete(
+        val mediaUri: Uri?,
+        val displayName: String,
+        val isVideo: Boolean = false
+    ) : PendingSensitiveAction {
+        override val title: String = if (isVideo) "ভিডিও Delete নিশ্চিত করুন" else "ছবি Delete নিশ্চিত করুন"
+        override val summary: String = buildString {
+            append("\"$displayName\" ফাইলটি স্থায়ীভাবে মুছে ফেলার আগে সিস্টেম কনফার্মেশন নেওয়া হবে।")
+            if (mediaUri != null) append("\nউৎস: ${mediaUri.lastPathSegment ?: mediaUri.toString()}")
+        }
+    }
 }
 
 sealed interface ActionOutcome {
@@ -566,6 +578,63 @@ class ActionEngine(private val context: Context) {
                 ActionOutcome.Failed("ফোনের ক্যামেরা অ্যাপ পাওয়া যায়নি।")
             }
         }
+    }
+
+    fun openGallery(): ActionOutcome {
+        val candidates = buildList {
+            add(
+                Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            listOf(
+                "com.google.android.apps.photos",
+                "com.android.gallery3d",
+                "com.hmdglobal.app.gallery",
+                "com.sec.android.gallery3d",
+                "com.miui.gallery"
+            ).forEach { pkg ->
+                if (isPackageInstalled(pkg)) {
+                    context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }?.let { add(it) }
+                }
+            }
+            add(
+                Intent(Intent.ACTION_VIEW).apply {
+                    setType("image/*")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }
+        for (intent in candidates) {
+            val launched = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) {
+                return ActionOutcome.Executed("গ্যালারি / ফটোস অ্যাপ খোলা হয়েছে (ব্রড স্টোরেজ পারমিশন ছাড়াই নিরাপদ সিস্টেম অ্যাক্সেস)।")
+            }
+        }
+        return ActionOutcome.Failed("এই ফোনে গ্যালারি বা ফটোস অ্যাপ পাওয়া যায়নি।")
+    }
+
+    fun prepareMediaDelete(
+        mediaUri: Uri?,
+        displayName: String = "",
+        isVideo: Boolean = false
+    ): ActionOutcome {
+        val label = displayName.trim().ifBlank {
+            mediaUri?.lastPathSegment ?: if (isVideo) "নির্বাচিত ভিডিও" else "নির্বাচিত ছবি"
+        }
+        return ActionOutcome.NeedsConfirmation(
+            pending = PendingSensitiveAction.MediaDelete(
+                mediaUri = mediaUri,
+                displayName = label,
+                isVideo = isVideo
+            ),
+            message = "\"$label\" মুছে ফেলতে নিশ্চিত করো। গুগল প্লে নীতি মেনে সিস্টেম অনুমতি ছাড়া কোনো ফাইল Delete হবে না।"
+        )
     }
 
     fun setAlarm(hour: Int, minute: Int, label: String = "AYRA AI অ্যালার্ম"): ActionOutcome {
@@ -1157,6 +1226,31 @@ class ActionEngine(private val context: Context) {
                     ActionOutcome.Failed("ইউটিউব বা ইউটিউব স্টুডিও খোলা যায়নি।")
                 }
             }
+
+            is PendingSensitiveAction.MediaDelete -> {
+                val uri = pending.mediaUri
+                if (uri == null) {
+                    ActionOutcome.Failed("Delete করার আগে Photo Picker থেকে ছবি বা ভিডিও নির্বাচন করুন।")
+                } else {
+                    runCatching {
+                        val deletedRows = context.contentResolver.delete(uri, null, null)
+                        if (deletedRows > 0) {
+                            ActionOutcome.Executed("\"${pending.displayName}\" সফলভাবে মুছে ফেলা হয়েছে।")
+                        } else {
+                            val docDeleted = runCatching {
+                                android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri)
+                            }.getOrDefault(false)
+                            if (docDeleted) {
+                                ActionOutcome.Executed("\"${pending.displayName}\" সফলভাবে মুছে ফেলা হয়েছে।")
+                            } else {
+                                ActionOutcome.Failed("\"${pending.displayName}\" মুছে ফেলা যায়নি; অনুগ্রহ করে সিস্টেম কনফার্মেশন ব্যবহার করুন।")
+                            }
+                        }
+                    }.getOrElse { err ->
+                        ActionOutcome.Failed("\"${pending.displayName}\" মুছে ফেলার জন্য সিস্টেম কনফার্মেশন প্রয়োজন: ${err.localizedMessage ?: "অনুমতি সীমিত"}")
+                    }
+                }
+            }
         }
     }
 
@@ -1483,6 +1577,42 @@ class ActionEngine(private val context: Context) {
                 ("camera" in lower || "ক্যামেরা" in lower) && hasOpenVerb ->
                     AyraTurnPlan(AyraIntentType.OPEN_CAMERA, "ক্যামেরা খুলছি।", "bn")
 
+                ("গ্যালারি" in lower || "gallery" in lower || "photos app" in lower || "ফটোস" in lower) &&
+                    (hasOpenVerb || "দেখাও" in lower) ->
+                    AyraTurnPlan(AyraIntentType.OPEN_GALLERY, "ঠিক আছে, গ্যালারি খুলছি।", "bn")
+
+                (("ছবি" in lower || "ফটো" in lower || "photo" in lower || "image" in lower) &&
+                    ("delete" in lower || "ডিলিট" in lower || "মুছ" in lower || "রিমুভ" in lower)) ||
+                    (("ভিডিও" in lower || "video" in lower) &&
+                        ("delete" in lower || "ডিলিট" in lower || "মুছ" in lower || "রিমুভ" in lower)) ->
+                    AyraTurnPlan(
+                        AyraIntentType.DELETE_MEDIA,
+                        "নিরাপদভাবে Delete করার আগে নিশ্চিতকরণ নিচ্ছি।",
+                        "bn",
+                        urlOrQuery = input,
+                        screenTargetText = if ("ভিডিও" in lower || "video" in lower) "video" else "photo"
+                    )
+
+                ("সাম্প্রতিক ছবি" in lower || "recent photo" in lower || "find photo" in lower ||
+                    "ছবি দেখাও" in lower || "ছবিটি খুঁজে" in lower || "ছবি খুঁজে" in lower ||
+                    "ফটো খুঁজে" in lower || "শো ফটো" in lower) ->
+                    AyraTurnPlan(
+                        AyraIntentType.FIND_PHOTO,
+                        "গুগল প্লে নীতি মেনে নিরাপদ Photo Picker দিয়ে ছবি দেখাচ্ছি।",
+                        "bn",
+                        urlOrQuery = input
+                    )
+
+                ("সাম্প্রতিক ভিডিও" in lower || "find video" in lower ||
+                    "ভিডিও দেখাও" in lower || "ভিডিওটি খুঁজে" in lower || "ভিডিও খুঁজে" in lower) &&
+                    "tiktok" !in lower && "টিকটক" !in lower && "youtube" !in lower && "ইউটিউব" !in lower ->
+                    AyraTurnPlan(
+                        AyraIntentType.FIND_VIDEO,
+                        "নিরাপদ Photo Picker দিয়ে ভিডিও দেখাচ্ছি।",
+                        "bn",
+                        urlOrQuery = input
+                    )
+
                 ("স্ক্রিন ক্যাপচার" in lower || "screen capture" in lower || "ক্যাপচার" in lower) &&
                     ("বন্ধ" in lower || "থামা" in lower || "stop" in lower) ->
                     AyraTurnPlan(AyraIntentType.STOP_SCREEN_CAPTURE, "স্ক্রিন ক্যাপচার বন্ধ করছি।", "bn")
@@ -1499,6 +1629,20 @@ class ActionEngine(private val context: Context) {
                     "what is on screen" in lower || "what's on screen" in lower || "explain this screen" in lower ||
                     "list buttons" in lower ->
                     AyraTurnPlan(AyraIntentType.READ_SCREEN, "ঠিক আছে, বর্তমান স্ক্রিনটি পরীক্ষা করছি।", "bn", screenTargetText = input)
+
+                ("স্ক্রল" in lower || "scroll" in lower) &&
+                    ("নিচে" in lower || "নিচ" in lower || "উপর" in lower || "উপরে" in lower || "down" in lower || "up" in lower) &&
+                    "tiktok" !in lower && "টিকটক" !in lower ->
+                    AyraTurnPlan(
+                        AyraIntentType.SCREEN_SCROLL,
+                        if ("উপর" in lower || "up" in lower) "উপরে স্ক্রল করছি।" else "নিচে স্ক্রল করছি।",
+                        "bn",
+                        screenTargetText = input
+                    )
+
+                lower == "ব্যাক করো" || lower == "ব্যাক কর" || lower == "পিছনে যাও" ||
+                    lower == "পেছনে যাও" || lower == "go back" || lower == "back koro" ->
+                    AyraTurnPlan(AyraIntentType.SCREEN_BACK, "পিছনে যাচ্ছি।", "bn")
 
                 "battery" in lower || "ram" in lower || "device info" in lower || "phone info" in lower || "ব্যাটারি" in lower || "র‍্যাম" in lower || "ফোনের তথ্য" in lower ->
                     AyraTurnPlan(AyraIntentType.DEVICE_INFO, "ডিভাইসের তথ্য দেখছি।", "bn")

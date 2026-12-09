@@ -168,6 +168,8 @@ fun VoiceHomeScreen(
         AssistantPhase.EXECUTING -> "কাজ চলছে..." to AyraCyanHighlight
         AssistantPhase.WAITING -> "অপেক্ষা করছি..." to AyraWarning
         AssistantPhase.PAUSED -> "বিরতিতে আছে" to AyraWarning
+        AssistantPhase.INTERRUPTED -> "থামানো হয়েছে" to AyraWarning
+        AssistantPhase.RECOVERING -> "পুনরায় যুক্ত হচ্ছে..." to AyraCyanHighlight
         AssistantPhase.SUCCESS -> "সম্পন্ন হয়েছে" to AyraSuccess
         AssistantPhase.ERROR -> "সমস্যা হয়েছে" to AyraError
         AssistantPhase.SILENT -> "নীরব মোড" to Color(0xFF94A3B8)

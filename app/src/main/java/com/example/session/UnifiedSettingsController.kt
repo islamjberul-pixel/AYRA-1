@@ -248,9 +248,14 @@ class UnifiedSettingsController(
 
     fun buildAllAiProvidersStatusBn(settings: AyraSettings): String {
         val diag = aiEngine?.diagnostics?.value
+        val activeProviders = AiProviderType.DEDICATED_SIX.filter { provider ->
+            provider == AiProviderType.OPENROUTER ||
+                settings.isProviderEnabled(provider) ||
+                settings.isProviderConnectedMeta(provider)
+        }
         return buildString {
-            appendLine("সব AI প্রোভাইডারের বর্তমান অবস্থা (${settings.aiRoutingMode.label}):")
-            AiProviderType.DEDICATED_SIX.forEach { provider ->
+            appendLine("AI ও ভয়েস ইঞ্জিনের বর্তমান অবস্থা:")
+            activeProviders.forEach { provider ->
                 val enabled = settings.isProviderEnabled(provider)
                 val model = settings.effectiveModelLabelFor(provider)
                 val slot = diag?.providerStatuses?.get(provider)
@@ -263,7 +268,7 @@ class UnifiedSettingsController(
                 }
                 appendLine("• ${provider.label}: ${if (enabled) "চালু" else "বন্ধ"} | $statusLabel | মডেল: $model")
             }
-            append("• ${settings.effectiveOptionalProviderLabel()}: ${if (settings.optionalEnabled) "চালু" else "বন্ধ"} (${settings.effectiveOptionalModelLabel()})")
+            append("• ভয়েস (TTS): ${settings.ttsProviderType.label}")
         }.trim()
     }
 

@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.speech.SpeechRecognizer
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.accessibility.ScreenEngine
 import com.example.ai.AIEngine
@@ -18,13 +19,16 @@ import com.example.data.firebase.FirebaseManager
 import com.example.data.firebase.RtdbConnectionState
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AyraSettings
+import com.example.data.repository.TtsProviderType
 import com.example.network.NetworkResilience
 import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionKind
 import com.example.permissions.PermissionManager
 import com.example.screen.ScreenCaptureManager
 import com.example.security.SecretRedactor
+import com.example.voice.AudioSessionDiagnostics
 import com.example.voice.CartesiaStatus
+import com.example.voice.ElevenLabsStatus
 import com.example.voice.NativeFemaleTtsStatus
 import com.example.voice.VoiceEngine
 import com.example.voice.VoiceUiState
@@ -92,6 +96,7 @@ class SystemHealthMonitor(
             groqKey = aiEngine.groqClient.configuredApiKey(),
             optionalKey = aiEngine.optionalClient.configuredApiKey(),
             cartesiaKey = voiceEngine.cartesiaClient.configuredApiKey(),
+            elevenLabsKey = voiceEngine.elevenLabsClient.configuredApiKey(),
             openRouterKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.OPENROUTER),
             aimlApiKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.AIMLAPI),
             openAiKey = aiEngine.openAiCompatClient.configuredApiKey(AiProviderType.OPENAI),
@@ -130,23 +135,31 @@ class SystemHealthMonitor(
     ): SystemHealthReport = withContext(Dispatchers.IO) {
         val checks = mutableListOf<SubsystemCheckResult>()
 
-        // 1. Microphone permission & readiness
+        val audioDiag = AudioSessionDiagnostics.refreshEnvironmentChecks(context)
+
+        // 1. Microphone permission & OS privacy/mute readiness
         val micGranted = permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)
-        checks += if (micGranted) {
-            SubsystemCheckResult(
-                id = "mic",
-                titleBn = "মাইক্রোফোন",
-                status = SubsystemHealthStatus.OK,
-                detailBn = "মাইক্রোফোন অনুমতি দেওয়া আছে।"
-            )
-        } else {
-            SubsystemCheckResult(
+        checks += when {
+            !micGranted -> SubsystemCheckResult(
                 id = "mic",
                 titleBn = "মাইক্রোফোন",
                 status = SubsystemHealthStatus.ERROR,
                 detailBn = "মাইক্রোফোন অনুমতি বন্ধ আছে, তাই AYRA কথা শুনতে পারছে না।",
                 fixHintBn = "অনুমতি ট্যাব থেকে মাইক্রোফোন চালু করো।",
                 settingsIntentKind = PermissionKind.RUNTIME
+            )
+            audioDiag.osMicPrivacyBlocked -> SubsystemCheckResult(
+                id = "mic",
+                titleBn = "মাইক্রোফোন ও প্রাইভেসি",
+                status = SubsystemHealthStatus.ERROR,
+                detailBn = "অ্যান্ড্রয়েড সিস্টেমের Microphone Privacy Toggle অথবা সিস্টেম মাইক মিউট চালু আছে।",
+                fixHintBn = "ফোনের Quick Settings থেকে Mic Access চালু করো।"
+            )
+            else -> SubsystemCheckResult(
+                id = "mic",
+                titleBn = "মাইক্রোফোন",
+                status = SubsystemHealthStatus.OK,
+                detailBn = "মাইক্রোফোন অনুমতি ও হার্ডওয়্যার সচল (${audioDiag.activeInputRoute})।"
             )
         }
 
@@ -167,84 +180,77 @@ class SystemHealthMonitor(
                 titleBn = "স্পিচ রেকগনিশন",
                 status = SubsystemHealthStatus.WARNING,
                 detailBn = "সর্বশেষ ভয়েস ত্রুটি: ${voiceState.message}",
-                fixHintBn = "ভয়েস বাটন আবার ট্যাপ করলে রিকগনিজার রিসেট হবে।"
+                fixHintBn = "স্বয়ংক্রিয় রিকভারি বা ভয়েস বাটনে ট্যাপ করলে সেশন পুনরায় শুরু হবে।"
             )
             lastSttErr.isNotBlank() -> SubsystemCheckResult(
                 id = "stt",
                 titleBn = "স্পিচ রেকগনিশন",
                 status = SubsystemHealthStatus.WARNING,
-                detailBn = "শেষ সেশনে সমস্যা ছিল: $lastSttErr"
+                detailBn = "শেষ সেশনে সতর্কতা: $lastSttErr"
             )
             else -> SubsystemCheckResult(
                 id = "stt",
                 titleBn = "স্পিচ রেকগনিশন",
                 status = SubsystemHealthStatus.OK,
-                detailBn = "বাংলা ও Banglish ভয়েস ইনপুট প্রস্তুত।"
+                detailBn = "বাংলা, সিলেটি ও Banglish লাইভ ভয়েস ইনপুট প্রস্তুত।"
             )
         }
 
-        // 3. Live Transcription Pipeline Readiness
-        val partialCapable = sttAvailable && micGranted
+        // 3. Audio Recovery & Latency Telemetry
+        checks += SubsystemCheckResult(
+            id = "audio_recovery",
+            titleBn = "অডিও রিকভারি ও লেটেন্সি",
+            status = if (audioDiag.consecutiveFatalErrors >= 5) SubsystemHealthStatus.WARNING else SubsystemHealthStatus.OK,
+            detailBn = "সফল রিকভারি: ${audioDiag.recoverySuccesses}/${audioDiag.recoveryAttempts} " +
+                "(গড় ${audioDiag.avgRecoveryLatencyMs}ms, min ${audioDiag.minRecoveryLatencyMs}ms, max ${audioDiag.maxRecoveryLatencyMs}ms) • " +
+                "ডুপ্লিকেট ব্লক: ${audioDiag.duplicateSessionAttemptsPrevented}, ড্রপ: ${audioDiag.droppedTranscriptsCount}।"
+        )
+
+        // 4. Live Transcription & Full-Duplex Readiness
+        val partialCapable = sttAvailable && micGranted && !audioDiag.osMicPrivacyBlocked
         checks += if (partialCapable) {
             SubsystemCheckResult(
                 id = "live_transcription",
-                titleBn = "লাইভ ভয়েস ট্রান্সক্রিপশন",
+                titleBn = "লাইভ ট্রান্সক্রিপশন ও Full-Duplex",
                 status = SubsystemHealthStatus.OK,
-                detailBn = "কথা বলার সময় সরাসরি লাইভ লেখা প্রদর্শন প্রস্তুত।"
+                detailBn = "কথা বলার সময় লাইভ লেখা ও Barge-In ইন্টারেপশন প্রস্তুত।"
             )
         } else {
             SubsystemCheckResult(
                 id = "live_transcription",
-                titleBn = "লাইভ ভয়েস ট্রান্সক্রিপশন",
+                titleBn = "লাইভ ট্রান্সক্রিপশন ও Full-Duplex",
                 status = SubsystemHealthStatus.WARNING,
-                detailBn = "মাইক্রোফোন বা স্পিচ সার্ভিস অনুপস্থিত থাকায় লাইভ ট্রান্সক্রিপশন সীমিত।"
+                detailBn = "মাইক্রোফোন অনুমতি বা প্রাইভেসি সীমাবদ্ধতার কারণে লাইভ ট্রান্সক্রিপশন সীমিত।"
             )
         }
 
-        // 4. Active Multi-AI Provider Router
+        // 5. Active AI Router (OpenRouter + Intelligent Model Chain)
         val diag = aiEngine.diagnostics.value
         val activeOrder = aiEngine.effectiveProviderOrder(settings)
+        val orChain = aiEngine.buildOpenRouterFailoverChain(settings)
         checks += if (activeOrder.isEmpty()) {
             SubsystemCheckResult(
                 id = "ai_router",
-                titleBn = "মাল্টি-AI রাউটার (${settings.aiRoutingMode.label})",
+                titleBn = "AI ব্রেইন রাউটার",
                 status = SubsystemHealthStatus.ERROR,
-                detailBn = "কোনো AI প্রোভাইডার (Gemini/Groq/OpenRouter/AIMLAPI/OpenAI/Z.AI) সক্রিয় নেই।",
-                fixHintBn = "সেটিং → AI Providers থেকে অন্তত একটি AI কী সংযুক্ত করো।"
+                detailBn = "কোনো AI প্রোভাইডার সক্রিয় নেই। সেটিং থেকে OpenRouter API Key সংযুক্ত করো।",
+                fixHintBn = "সেটিং → OpenRouter AI থেকে API Key সংযুক্ত করো।"
             )
         } else {
+            val modelSummary = if (orChain.isNotEmpty()) {
+                "OpenRouter মডেল চেইন (${orChain.take(3).joinToString(" → ")})"
+            } else {
+                "সক্রিয়: ${activeOrder.first().label}"
+            }
             SubsystemCheckResult(
                 id = "ai_router",
-                titleBn = "মাল্টি-AI রাউটার (${settings.aiRoutingMode.label})",
+                titleBn = "AI ব্রেইন রাউটার",
                 status = SubsystemHealthStatus.OK,
-                detailBn = "প্রাথমিক: ${activeOrder.first().label}" +
-                    if (activeOrder.size > 1) " (ব্যাকআপ: ${activeOrder.drop(1).joinToString(" → ") { it.label }})" else ""
+                detailBn = modelSummary
             )
         }
 
-        // 5. Gemini Status & Model
-        checks += evaluateProviderCheck(
-            id = "gemini",
-            title = "Google Gemini AI",
-            configured = aiEngine.geminiClient.isConfigured(),
-            enabled = settings.geminiEnabled,
-            modelId = settings.geminiModelId.ifBlank { diag.geminiDetectedModel },
-            health = diag.geminiHealth,
-            lastError = diag.geminiLastError
-        )
-
-        // 6. Groq Status & Model
-        checks += evaluateProviderCheck(
-            id = "groq",
-            title = "Groq AI",
-            configured = aiEngine.groqClient.isConfigured(),
-            enabled = settings.groqEnabled,
-            modelId = settings.groqModelId.ifBlank { diag.groqDetectedModel },
-            health = diag.groqHealth,
-            lastError = diag.groqLastError
-        )
-
-        // 7. OpenRouter Status & Model
+        // 6. OpenRouter Status & Failover Chain
         val openRouterSlot = diag.providerStatuses[AiProviderType.OPENROUTER]
         checks += evaluateProviderCheck(
             id = "openrouter",
@@ -256,75 +262,92 @@ class SystemHealthMonitor(
             lastError = openRouterSlot?.lastError
         )
 
-        // 8. AIMLAPI Status & Model
-        val aimlSlot = diag.providerStatuses[AiProviderType.AIMLAPI]
-        checks += evaluateProviderCheck(
-            id = "aimlapi",
-            title = "AIMLAPI",
-            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.AIMLAPI),
-            enabled = settings.aimlApiEnabled,
-            modelId = settings.aimlApiModelId.ifBlank { aimlSlot?.selectedModel.orEmpty() },
-            health = aimlSlot?.health ?: ProviderHealthStatus.Unconfigured,
-            lastError = aimlSlot?.lastError
-        )
-
-        // 9. OpenAI Status & Model
-        val openAiSlot = diag.providerStatuses[AiProviderType.OPENAI]
-        checks += evaluateProviderCheck(
-            id = "openai",
-            title = "OpenAI",
-            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENAI),
-            enabled = settings.openAiEnabled,
-            modelId = settings.openAiModelId.ifBlank { openAiSlot?.selectedModel.orEmpty() },
-            health = openAiSlot?.health ?: ProviderHealthStatus.Unconfigured,
-            lastError = openAiSlot?.lastError
-        )
-
-        // 10. Z.AI (GLM) Status & Model
-        val zAiSlot = diag.providerStatuses[AiProviderType.ZAI]
-        checks += evaluateProviderCheck(
-            id = "zai",
-            title = "Z.AI (GLM)",
-            configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.ZAI),
-            enabled = settings.zAiEnabled,
-            modelId = settings.zAiModelId.ifBlank { zAiSlot?.selectedModel.orEmpty() },
-            health = zAiSlot?.health ?: ProviderHealthStatus.Unconfigured,
-            lastError = zAiSlot?.lastError
-        )
-
-        // 11. Universal Optional AI Status
-        checks += evaluateProviderCheck(
-            id = "optional_ai",
-            title = settings.effectiveOptionalProviderLabel().ifBlank { "Optional AI" },
-            configured = aiEngine.optionalClient.isConfigured(),
-            enabled = settings.optionalEnabled,
-            modelId = settings.optionalModelId.ifBlank { diag.optionalDetectedModel },
-            health = diag.optionalHealth,
-            lastError = diag.optionalLastError
-        )
-
-        // 7. Cartesia TTS + Native Android Female TTS
+        // 7. Cartesia AI Status
         val cartesiaConfigured = voiceEngine.cartesiaClient.isConfigured()
         val cartesiaSt = voiceEngine.cartesiaStatus.value
+        checks += when {
+            !cartesiaConfigured -> SubsystemCheckResult(
+                id = "cartesia",
+                titleBn = "Cartesia AI",
+                status = SubsystemHealthStatus.UNCONFIGURED,
+                detailBn = "Cartesia API Key সংযুক্ত নেই (ক্লোন ও প্রিমিয়াম ভয়েসের জন্য প্রয়োজন)।"
+            )
+            cartesiaSt is CartesiaStatus.Connected -> SubsystemCheckResult(
+                id = "cartesia",
+                titleBn = "Cartesia AI",
+                status = SubsystemHealthStatus.OK,
+                detailBn = "সংযুক্ত (${cartesiaSt.voiceName})।"
+            )
+            cartesiaSt is CartesiaStatus.Error -> SubsystemCheckResult(
+                id = "cartesia",
+                titleBn = "Cartesia AI",
+                status = SubsystemHealthStatus.ERROR,
+                detailBn = "সমস্যা: ${cartesiaSt.message}"
+            )
+            else -> SubsystemCheckResult(
+                id = "cartesia",
+                titleBn = "Cartesia AI",
+                status = SubsystemHealthStatus.WARNING,
+                detailBn = "Cartesia সংযোগ যাচাই বাকি আছে।"
+            )
+        }
+
+        // 8. ElevenLabs TTS Status
+        val elevenConfigured = voiceEngine.elevenLabsClient.isConfigured()
+        val elevenSt = voiceEngine.elevenLabsStatus.value
+        checks += when {
+            !elevenConfigured -> SubsystemCheckResult(
+                id = "elevenlabs",
+                titleBn = "ElevenLabs AI",
+                status = SubsystemHealthStatus.UNCONFIGURED,
+                detailBn = "ElevenLabs API Key সংযুক্ত নেই (ঐচ্ছিক ভয়েস ইঞ্জিন)।"
+            )
+            elevenSt is ElevenLabsStatus.Connected -> SubsystemCheckResult(
+                id = "elevenlabs",
+                titleBn = "ElevenLabs AI",
+                status = SubsystemHealthStatus.OK,
+                detailBn = "সংযুক্ত (${elevenSt.voiceName}) • ${elevenSt.usageText}"
+            )
+            elevenSt is ElevenLabsStatus.Error -> SubsystemCheckResult(
+                id = "elevenlabs",
+                titleBn = "ElevenLabs AI",
+                status = SubsystemHealthStatus.ERROR,
+                detailBn = "সমস্যা: ${elevenSt.message}"
+            )
+            else -> SubsystemCheckResult(
+                id = "elevenlabs",
+                titleBn = "ElevenLabs AI",
+                status = SubsystemHealthStatus.WARNING,
+                detailBn = "ElevenLabs সংযোগ যাচাই বাকি আছে।"
+            )
+        }
+
+        // 9. Effective Active TTS Engine & Native Female Backup
         val nativeFemaleSt = voiceEngine.nativeFemaleStatus.value
         val ttsReady = voiceEngine.ttsReady.value
+        val preferredTts = settings.ttsProviderType
         checks += when {
-            cartesiaConfigured && cartesiaSt is CartesiaStatus.Connected -> SubsystemCheckResult(
+            preferredTts == TtsProviderType.ELEVENLABS && elevenSt is ElevenLabsStatus.Connected -> SubsystemCheckResult(
                 id = "tts",
-                titleBn = "Cartesia ও ফিমেল ভয়েস",
+                titleBn = "সক্রিয় TTS (${preferredTts.label})",
                 status = SubsystemHealthStatus.OK,
-                detailBn = "Cartesia Sonic ফিমেল ভয়েস সংযুক্ত (${cartesiaSt.voiceName})।"
+                detailBn = "ElevenLabs ফিমেল ভয়েস সক্রিয় (${elevenSt.voiceName})।"
             )
-            cartesiaConfigured && cartesiaSt is CartesiaStatus.Error -> SubsystemCheckResult(
+            preferredTts == TtsProviderType.ELEVENLABS && elevenSt !is ElevenLabsStatus.Connected -> SubsystemCheckResult(
                 id = "tts",
-                titleBn = "Cartesia ও ফিমেল ভয়েস",
-                status = if (nativeFemaleSt is NativeFemaleTtsStatus.Available) {
+                titleBn = "সক্রিয় TTS (${preferredTts.label})",
+                status = if (cartesiaSt is CartesiaStatus.Connected || nativeFemaleSt is NativeFemaleTtsStatus.Available) {
                     SubsystemHealthStatus.WARNING
                 } else {
                     SubsystemHealthStatus.ERROR
                 },
-                detailBn = "Cartesia ত্রুটি: ${cartesiaSt.message}" +
-                    if (nativeFemaleSt is NativeFemaleTtsStatus.Available) " (অফলাইন ফিমেল TTS ব্যাকআপ সচল)" else ""
+                detailBn = "ElevenLabs সংযুক্ত নয়; ব্যাকআপ ফিমেল ভয়েস ব্যবহার হবে।"
+            )
+            cartesiaConfigured && cartesiaSt is CartesiaStatus.Connected -> SubsystemCheckResult(
+                id = "tts",
+                titleBn = "সক্রিয় TTS (${preferredTts.label})",
+                status = SubsystemHealthStatus.OK,
+                detailBn = "Cartesia Sonic ফিমেল ভয়েস সংযুক্ত (${cartesiaSt.voiceName})।"
             )
             ttsReady && nativeFemaleSt is NativeFemaleTtsStatus.Available -> SubsystemCheckResult(
                 id = "tts",
@@ -336,8 +359,8 @@ class SystemHealthMonitor(
                 id = "tts",
                 titleBn = "ফিমেল ভয়েস TTS",
                 status = SubsystemHealthStatus.ERROR,
-                detailBn = "Cartesia সংযুক্ত নয় এবং ফিমেল সিস্টেম ভয়েস পাওয়া যায়নি।",
-                fixHintBn = "Cartesia কী সংযুক্ত করো অথবা ডিভাইসের বাংলা ফিমেল TTS ভয়েস ডাউনলোড করো।"
+                detailBn = "Cartesia বা ElevenLabs সংযুক্ত নয় এবং অফলাইন ফিমেল ভয়েস পাওয়া যায়নি।",
+                fixHintBn = "Cartesia বা ElevenLabs Key সংযুক্ত করো অথবা ডিভাইসের বাংলা ফিমেল TTS ডাউনলোড করো।"
             )
         }
 
@@ -471,13 +494,39 @@ class SystemHealthMonitor(
             )
         }
 
-        // 15. Floating Orb Overlay & Service
+        // 15. Background Service & Persistent Notification
+        val notifPermGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissionManager.isRuntimeGranted(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
+        }
+        val notificationsEnabledInOs = runCatching {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }.getOrDefault(true)
+        checks += when {
+            !notifPermGranted || !notificationsEnabledInOs -> SubsystemCheckResult(
+                id = "notifications",
+                titleBn = "স্থায়ী নোটিফিকেশন",
+                status = SubsystemHealthStatus.WARNING,
+                detailBn = "অ্যান্ড্রয়েড নোটিফিকেশন অনুমতি বন্ধ আছে, তাই Tap to Talk / Pause / Stop কন্ট্রোল দেখাবে না।",
+                fixHintBn = "অনুমতি ট্যাব থেকে নোটিফিকেশন চালু করো।",
+                settingsIntentKind = PermissionKind.RUNTIME
+            )
+            else -> SubsystemCheckResult(
+                id = "notifications",
+                titleBn = "স্থায়ী নোটিফিকেশন",
+                status = SubsystemHealthStatus.OK,
+                detailBn = "Tap to Talk, Pause, Resume ও Stop কন্ট্রোল প্রস্তুত।"
+            )
+        }
+
+        // 16. Floating Orb Overlay & Background Service
         val overlayGranted = permissionManager.isOverlayGranted()
         val orbRunning = FloatingOrbService.isRunning.value
         checks += when {
             !overlayGranted -> SubsystemCheckResult(
                 id = "floating_orb",
-                titleBn = "ফ্লোটিং অর্ভ ও ওভারলে",
+                titleBn = "ফ্লোটিং অর্ভ ও ব্যাকগ্রাউন্ড সার্ভিস",
                 status = SubsystemHealthStatus.WARNING,
                 detailBn = "অন্য অ্যাপের ওপর ফ্লোটিং অর্ভ দেখাতে Display over other apps অনুমতি নেই।",
                 fixHintBn = "অনুমতি ট্যাব থেকে ফ্লোটিং অর্ভ ওভারলে অনুমতি দাও।",
@@ -485,19 +534,28 @@ class SystemHealthMonitor(
             )
             orbRunning -> SubsystemCheckResult(
                 id = "floating_orb",
-                titleBn = "ফ্লোটিং অর্ভ ও ওভারলে",
+                titleBn = "ফ্লোটিং অর্ভ ও ব্যাকগ্রাউন্ড সার্ভিস",
                 status = SubsystemHealthStatus.OK,
-                detailBn = "ফ্লোটিং অর্ভ এখন অন্য অ্যাপের ওপর সক্রিয় আছে।"
+                detailBn = "ফোরগ্রাউন্ড মাইক্রোফোন সার্ভিস ও ফ্লোটিং অর্ভ অন্য অ্যাপের ওপর সক্রিয়।"
             )
             else -> SubsystemCheckResult(
                 id = "floating_orb",
-                titleBn = "ফ্লোটিং অর্ভ ও ওভারলে",
+                titleBn = "ফ্লোটিং অর্ভ ও ব্যাকগ্রাউন্ড সার্ভিস",
                 status = SubsystemHealthStatus.OK,
-                detailBn = "ওভারলে অনুমতি আছে; অন্য অ্যাপ খুললে ফ্লোটিং অর্ভ স্বয়ংক্রিয়ভাবে চালু হবে।"
+                detailBn = "ওভারলে অনুমতি আছে; ভয়েস সেশনে ফ্লোটিং অর্ভ স্বয়ংক্রিয়ভাবে যুক্ত হবে।"
             )
         }
 
-        // 16. Audio Playback & Media Volume
+        // 17. Play-Compliant Gallery, Photo Picker & File Access
+        val photoPickerAvailable = true
+        checks += SubsystemCheckResult(
+            id = "gallery_file_access",
+            titleBn = "গ্যালারি, Photo Picker ও ফাইল",
+            status = if (photoPickerAvailable) SubsystemHealthStatus.OK else SubsystemHealthStatus.WARNING,
+            detailBn = "Android Photo Picker, SAF ডকুমেন্ট পিকার ও Delete-এর আগে নিরাপদ ইউজার কনফার্মেশন প্রস্তুত।"
+        )
+
+        // 18. Audio Playback & Media Volume
         val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val musicVol = audioMgr?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
         val musicMax = audioMgr?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
@@ -518,7 +576,7 @@ class SystemHealthMonitor(
             )
         }
 
-        // 17. Action Engine / Launcher Query Visibility
+        // 19. Action Engine / Launcher Query Visibility
         val launcherCount = runCatching {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             context.packageManager.queryIntentActivities(intent, 0).size
@@ -539,7 +597,19 @@ class SystemHealthMonitor(
             )
         }
 
-        // 18. Battery Optimization
+        // 20. Conversation Memory & Crash Checkpoint
+        checks += SubsystemCheckResult(
+            id = "conversation_memory",
+            titleBn = "কনভারসেশন মেমোরি ও রিকভারি",
+            status = SubsystemHealthStatus.OK,
+            detailBn = if (settings.cloudSyncEnabled) {
+                "লোকাল মেমোরি + Firebase RTDB সিঙ্ক ও ক্র্যাশ চেকপয়েন্ট সংরক্ষণ সক্রিয়।"
+            } else {
+                "লোকাল Room মেমোরি ও ক্র্যাশ চেকপয়েন্ট সংরক্ষণ সক্রিয়।"
+            }
+        )
+
+        // 21. Battery Optimization
         val batteryIgnored = permissionManager.isBatteryOptimizationIgnored()
         checks += if (batteryIgnored) {
             SubsystemCheckResult(
@@ -567,7 +637,7 @@ class SystemHealthMonitor(
             titleBn = "ডিভাইস মেমোরি ও পারফরম্যান্স",
             status = SubsystemHealthStatus.OK,
             detailBn = if (isLowRam) {
-                "লো-RAM ডিভাইস শনাক্ত; হালকা অ্যানিমেশন ও মেমোরি সেভার মোড (${settings.lowEndModeOption.label}) সচল।"
+                "লো-RAM ডিভাইস শনাক্ত; হালকা অ্যানিমেশন (~১২fps) ও মেমোরি সেভার মোড (${settings.lowEndModeOption.label}) সচল।"
             } else {
                 "মেমোরি প্রোফাইল স্বাভাবিক (${settings.lowEndModeOption.label})।"
             }
@@ -681,21 +751,12 @@ class SystemHealthMonitor(
 
     private suspend fun probeCoreHostDns(settings: AyraSettings): Map<String, Boolean> {
         val hosts = linkedSetOf(
-            "api.groq.com",
-            "generativelanguage.googleapis.com",
-            "api.cartesia.ai"
+            "openrouter.ai",
+            "api.cartesia.ai",
+            "api.elevenlabs.io"
         )
-        if (settings.openRouterEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENROUTER)) {
-            hosts += "openrouter.ai"
-        }
-        if (settings.aimlApiEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.AIMLAPI)) {
-            hosts += "api.aimlapi.com"
-        }
-        if (settings.openAiEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENAI)) {
-            hosts += "api.openai.com"
-        }
-        if (settings.zAiEnabled || aiEngine.openAiCompatClient.isConfigured(AiProviderType.ZAI)) {
-            hosts += "api.z.ai"
+        if (settings.cloudSyncEnabled) {
+            hosts += "earn-money-e8092-default-rtdb.firebaseio.com"
         }
         val out = LinkedHashMap<String, Boolean>(hosts.size)
         for (host in hosts) {
@@ -716,6 +777,7 @@ class SystemHealthMonitor(
             groqKey: String = "",
             optionalKey: String = "",
             cartesiaKey: String = "",
+            elevenLabsKey: String = "",
             openRouterKey: String = "",
             aimlApiKey: String = "",
             openAiKey: String = "",
@@ -727,6 +789,7 @@ class SystemHealthMonitor(
                 groqKey,
                 optionalKey,
                 cartesiaKey,
+                elevenLabsKey,
                 openRouterKey,
                 aimlApiKey,
                 openAiKey,

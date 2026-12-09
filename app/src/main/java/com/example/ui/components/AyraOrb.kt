@@ -126,6 +126,8 @@ fun AyraOrb(
         phase == AssistantPhase.SILENT -> Color(0xFF56608A)
         phase == AssistantPhase.PAUSED -> Color(0xFFF59E0B)
         phase == AssistantPhase.WAITING -> Color(0xFF38BDF8)
+        phase == AssistantPhase.INTERRUPTED -> Color(0xFFF59E0B)
+        phase == AssistantPhase.RECOVERING -> AyraCyanHighlight
         phase == AssistantPhase.TRANSCRIBING -> AyraMetallicPurple
         !isOnline && phase == AssistantPhase.IDLE -> Color(0xFF56608A)
         phase == AssistantPhase.LISTENING -> AyraCyanHighlight
@@ -143,6 +145,8 @@ fun AyraOrb(
         AssistantPhase.THINKING -> AyraCyanHighlight
         AssistantPhase.EXECUTING -> AyraMetallicPurple
         AssistantPhase.WAITING -> AyraMetallicPurple
+        AssistantPhase.INTERRUPTED -> Color(0xFFD97706)
+        AssistantPhase.RECOVERING -> AyraSapphireBlue
         AssistantPhase.SPEAKING -> AyraMetallicPurple
         AssistantPhase.PAUSED -> Color(0xFFB45309)
         AssistantPhase.SILENT -> Color(0xFF282E45)
@@ -182,6 +186,8 @@ fun AyraOrb(
                 AssistantPhase.SPEAKING -> baseRadius * (0.96f + smoothSpeakLevel * 0.22f)
                 AssistantPhase.EXECUTING -> baseRadius * 0.98f
                 AssistantPhase.WAITING -> baseRadius * (0.95f + (breath - 1f) * 0.35f)
+                AssistantPhase.INTERRUPTED -> baseRadius * 0.94f
+                AssistantPhase.RECOVERING -> baseRadius * (0.95f + (breath - 1f) * 0.4f)
                 AssistantPhase.PAUSED -> baseRadius * 0.92f
                 AssistantPhase.SUCCESS -> baseRadius * (1.02f + (breath - 1f) * 0.6f)
                 AssistantPhase.ERROR -> baseRadius * breath
@@ -488,12 +494,24 @@ fun AyraOrb(
                     )
                 }
 
-                AssistantPhase.PAUSED -> {
+                AssistantPhase.PAUSED, AssistantPhase.INTERRUPTED -> {
                     drawCircle(
                         color = Color(0xFFF59E0B).copy(alpha = 0.72f),
                         radius = outerRingR,
                         center = center,
                         style = Stroke(width = 2.4.dp.toPx())
+                    )
+                }
+
+                AssistantPhase.RECOVERING -> {
+                    drawArc(
+                        color = AyraCyanHighlight.copy(alpha = 0.85f),
+                        startAngle = orbitAngle * 1.4f,
+                        sweepAngle = 210f,
+                        useCenter = false,
+                        topLeft = Offset(center.x - outerRingR, center.y - outerRingR),
+                        size = Size(outerRingR * 2f, outerRingR * 2f),
+                        style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
                     )
                 }
             }

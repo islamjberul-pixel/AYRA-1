@@ -8,6 +8,8 @@ import android.media.AudioRecord
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
@@ -179,6 +181,7 @@ class VoiceRecorderHelper(private val context: Context) {
                 return@launch
             }
             audioRecord = recorder
+            val effects = attachHardwareAudioEffects(recorder.audioSessionId)
 
             val buffer = ByteArray(minBuf)
             var totalAudioBytes = 0L
@@ -206,6 +209,7 @@ class VoiceRecorderHelper(private val context: Context) {
                 Log.w(TAG, "Recording failed", e)
                 _clipState.value = VoiceCloneClipState.Error("অডিও রেকর্ডিং ব্যর্থ হয়েছে।")
             } finally {
+                effects.forEach { runCatching { it.release() } }
                 runCatching {
                     if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         recorder.stop()
@@ -472,6 +476,7 @@ class VoiceRecorderHelper(private val context: Context) {
             }
 
             vmAudioRecord = recorder
+            val vmEffects = attachHardwareAudioEffects(recorder.audioSessionId)
             val buffer = ByteArray(minBuf)
             var lastUiEmitMs = 0L
             try {
@@ -521,6 +526,7 @@ class VoiceRecorderHelper(private val context: Context) {
                 Log.w(TAG, "Voice message recording failed", e)
                 _voiceMessageState.value = VoiceMessageDraftState.Error("ভয়েস মেসেজ রেকর্ড ব্যর্থ হয়েছে।")
             } finally {
+                vmEffects.forEach { runCatching { it.release() } }
                 runCatching {
                     if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         recorder.stop()
@@ -738,6 +744,27 @@ class VoiceRecorderHelper(private val context: Context) {
             raf.seek(0)
             raf.write(header)
         }
+    }
+
+    private fun attachHardwareAudioEffects(audioSessionId: Int): List<android.media.audiofx.AudioEffect> {
+        val attached = mutableListOf<android.media.audiofx.AudioEffect>()
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(audioSessionId)?.apply {
+                    enabled = true
+                    attached += this
+                }
+            }
+        }
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                AcousticEchoCanceler.create(audioSessionId)?.apply {
+                    enabled = true
+                    attached += this
+                }
+            }
+        }
+        return attached
     }
 
     companion object {
