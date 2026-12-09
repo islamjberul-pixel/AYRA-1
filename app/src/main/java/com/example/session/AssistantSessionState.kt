@@ -23,6 +23,7 @@ enum class AssistantPhase {
     WAITING,
     PAUSED,
     INTERRUPTED,
+    USER_INTERRUPTING,
     RECOVERING,
     SUCCESS,
     ERROR,
@@ -37,6 +38,11 @@ data class AssistantSessionSnapshot(
     val micRmsNormalized: Float = 0f,
     val speakingEnergy: Float = 0f,
     val isMicrophoneLive: Boolean = false,
+    val isUserMicActive: Boolean = false,
+    val isAiSpeakerActive: Boolean = false,
+    val isBargeInMonitoring: Boolean = false,
+    val userMicStatusText: String = "বন্ধ",
+    val aiSpeakerStatusText: String = "নীরব",
     val statusText: String = "",
     val liveCaptionText: String = "",
     val livePartialTranscript: String = "",
@@ -163,7 +169,12 @@ class AssistantSessionStateHolder {
                 isSessionActive = true,
                 phase = AssistantPhase.LISTENING,
                 micRmsNormalized = if (rmsDb != 0f) normalizedRms else current.micRmsNormalized,
+                speakingEnergy = 0f,
                 isMicrophoneLive = true,
+                isUserMicActive = true,
+                isAiSpeakerActive = false,
+                userMicStatusText = "শুনছে",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = false,
                 statusText = cleaned,
                 liveCaptionText = "",
@@ -228,6 +239,10 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = normalized,
                 speakingEnergy = 0f,
                 isMicrophoneLive = true,
+                isUserMicActive = true,
+                isAiSpeakerActive = false,
+                userMicStatusText = "শুনছে",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = false,
                 statusText = nextPartial,
                 liveCaptionText = "",
@@ -264,9 +279,13 @@ class AssistantSessionStateHolder {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.THINKING,
-                micRmsNormalized = 0f,
+                micRmsNormalized = if (it.isBargeInMonitoring) it.micRmsNormalized else 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isUserMicActive = it.isBargeInMonitoring,
+                isAiSpeakerActive = false,
+                userMicStatusText = if (it.isBargeInMonitoring) "প্রস্তুত" else "অপেক্ষা করছে",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = false,
                 statusText = status,
                 liveCaptionText = "",
@@ -282,9 +301,13 @@ class AssistantSessionStateHolder {
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.EXECUTING,
-                micRmsNormalized = 0f,
+                micRmsNormalized = if (it.isBargeInMonitoring) it.micRmsNormalized else 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isUserMicActive = it.isBargeInMonitoring,
+                isAiSpeakerActive = false,
+                userMicStatusText = if (it.isBargeInMonitoring) "প্রস্তুত" else "অপেক্ষা করছে",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = false,
                 isTaskRunning = true,
                 activeTaskSectionText = status,
@@ -304,6 +327,10 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isUserMicActive = false,
+                isAiSpeakerActive = false,
+                userMicStatusText = "অপেক্ষা করছে",
+                aiSpeakerStatusText = "নীরব",
                 isWaitingForUser = true,
                 activeTaskSectionText = prompt,
                 statusText = prompt,
@@ -322,6 +349,11 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isUserMicActive = false,
+                isAiSpeakerActive = false,
+                isBargeInMonitoring = false,
+                userMicStatusText = "বিরতি",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = true,
                 activeTaskSectionText = reason,
                 statusText = reason,
@@ -340,6 +372,29 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isAiSpeakerActive = false,
+                aiSpeakerStatusText = "থামানো হয়েছে",
+                isPaused = false,
+                activeTaskSectionText = reason,
+                statusText = reason,
+                lipSyncFrame = LipSyncFrame(),
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
+    }
+
+    fun setUserInterrupting(reason: String = "আপনার কথা শুনছি...") {
+        updateSnapshot {
+            it.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.USER_INTERRUPTING,
+                speakingEnergy = 0f,
+                isAiSpeakerActive = false,
+                isUserMicActive = true,
+                isMicrophoneLive = true,
+                userMicStatusText = "বাধা শনাক্ত — শুনছে",
+                aiSpeakerStatusText = "থামানো হয়েছে",
                 isPaused = false,
                 activeTaskSectionText = reason,
                 statusText = reason,
@@ -358,6 +413,9 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isAiSpeakerActive = false,
+                userMicStatusText = "রিকভার হচ্ছে...",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = false,
                 activeTaskSectionText = reason,
                 statusText = reason,
@@ -376,6 +434,8 @@ class AssistantSessionStateHolder {
                 micRmsNormalized = 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isAiSpeakerActive = false,
+                aiSpeakerStatusText = "নীরব",
                 isWaitingForUser = false,
                 isPaused = false,
                 activeTaskSectionText = status,
@@ -389,12 +449,17 @@ class AssistantSessionStateHolder {
 
     fun setSpeaking(preview: String, energy: Float = 0.6f) {
         updateSnapshot {
+            val keepUserMic = it.isBargeInMonitoring || it.isVoiceConversationActive
             it.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.SPEAKING,
-                micRmsNormalized = 0f,
+                micRmsNormalized = if (it.isBargeInMonitoring) it.micRmsNormalized else 0f,
                 speakingEnergy = energy.coerceIn(0f, 1f),
                 isMicrophoneLive = false,
+                isUserMicActive = keepUserMic,
+                isAiSpeakerActive = true,
+                userMicStatusText = if (keepUserMic) "ব্রেক-ইন শুনছে" else "বন্ধ",
+                aiSpeakerStatusText = "বলছে...",
                 isPaused = false,
                 statusText = preview.take(80),
                 liveCaptionText = preview,
@@ -404,10 +469,35 @@ class AssistantSessionStateHolder {
         }
     }
 
+    fun pulseUserMicMonitoringRms(rmsNormalized: Float, active: Boolean) {
+        val clamped = rmsNormalized.coerceIn(0f, 1f)
+        _snapshot.update { current ->
+            if (current.phase == AssistantPhase.LISTENING) {
+                current
+            } else {
+                val micLabel = when {
+                    !active -> "বন্ধ"
+                    current.phase == AssistantPhase.SPEAKING -> "ব্রেক-ইন শুনছে"
+                    else -> "প্রস্তুত"
+                }
+                current.copy(
+                    micRmsNormalized = if (active) clamped else 0f,
+                    isBargeInMonitoring = active,
+                    isUserMicActive = active || current.phase == AssistantPhase.USER_INTERRUPTING,
+                    userMicStatusText = micLabel
+                )
+            }
+        }
+    }
+
     fun pulseSpeakingEnergy(energy: Float) {
         _snapshot.update { current ->
             if (current.phase == AssistantPhase.SPEAKING) {
-                current.copy(speakingEnergy = energy.coerceIn(0f, 1f))
+                current.copy(
+                    speakingEnergy = energy.coerceIn(0f, 1f),
+                    isAiSpeakerActive = true,
+                    aiSpeakerStatusText = "বলছে..."
+                )
             } else {
                 current
             }
@@ -419,11 +509,15 @@ class AssistantSessionStateHolder {
             if (current.phase == AssistantPhase.SPEAKING) {
                 current.copy(
                     speakingEnergy = frame.energy.coerceIn(0f, 1f),
+                    isAiSpeakerActive = true,
+                    aiSpeakerStatusText = "বলছে...",
                     lipSyncFrame = frame
                 )
-            } else if (current.lipSyncFrame.jawOpen > 0f) {
+            } else if (current.lipSyncFrame.jawOpen > 0f || current.isAiSpeakerActive) {
                 current.copy(
                     speakingEnergy = 0f,
+                    isAiSpeakerActive = false,
+                    aiSpeakerStatusText = "নীরব",
                     lipSyncFrame = LipSyncFrame()
                 )
             } else {
@@ -597,9 +691,13 @@ class AssistantSessionStateHolder {
             current.copy(
                 isSessionActive = keepSessionActive && current.isSessionActive,
                 phase = nextPhase,
-                micRmsNormalized = 0f,
+                micRmsNormalized = if (current.isBargeInMonitoring) current.micRmsNormalized else 0f,
                 speakingEnergy = 0f,
                 isMicrophoneLive = false,
+                isUserMicActive = current.isBargeInMonitoring,
+                isAiSpeakerActive = false,
+                userMicStatusText = if (current.isBargeInMonitoring) "প্রস্তুত" else "নীরব",
+                aiSpeakerStatusText = "নীরব",
                 isPaused = false,
                 isWaitingForUser = false,
                 lipSyncFrame = LipSyncFrame(),

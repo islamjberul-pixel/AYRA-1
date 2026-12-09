@@ -4,10 +4,17 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.URLEncoder
@@ -34,6 +41,32 @@ data class NetworkDiagnostic(
  * - Whitespace-safe API key scrubbing and strict HTTPS base URL validation
  */
 object NetworkResilience {
+
+    private val sharedConnectionPool = ConnectionPool(6, 3, TimeUnit.MINUTES)
+    private val sharedResilientDns: Dns by lazy { ResilientDns() }
+
+    suspend fun <T> executeCancellableCall(
+        client: OkHttpClient,
+        request: Request,
+        block: suspend (Response) -> T
+    ): T = coroutineScope {
+        val call: Call = client.newCall(request)
+        val cancellationWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                runCatching { call.cancel() }
+                throw ce
+            }
+        }
+        try {
+            call.execute().use { resp ->
+                block(resp)
+            }
+        } finally {
+            cancellationWatcher.cancel()
+        }
+    }
 
     fun cleanApiKey(raw: String?): String =
         raw.orEmpty().filterNot { it.isWhitespace() || it.isISOControl() }
@@ -107,8 +140,8 @@ object NetworkResilience {
         writeTimeoutSec: Long = 20L
     ): OkHttpClient {
         return OkHttpClient.Builder()
-            .dns(ResilientDns())
-            .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+            .dns(sharedResilientDns)
+            .connectionPool(sharedConnectionPool)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(writeTimeoutSec, TimeUnit.SECONDS)

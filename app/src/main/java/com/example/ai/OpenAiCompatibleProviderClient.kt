@@ -438,7 +438,7 @@ class OpenAiCompatibleProviderClient(
         }
     }
 
-    private fun executeCompletion(
+    private suspend fun executeCompletion(
         provider: AiProviderType,
         baseUrl: String,
         apiKey: String,
@@ -472,19 +472,20 @@ class OpenAiCompatibleProviderClient(
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        return NetworkResilience.executeCancellableCall(client, req) { resp ->
             val usage = extractRateLimitHeaders(resp) ?: NO_QUOTA_INFO_BN
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                return Result.failure(
+                Result.failure(
                     buildHttpException(provider, resp, body, apiKey, "${provider.label} অনুরোধ ব্যর্থ")
                 )
-            }
-            val content = GroqClient.extractChatCompletionContent(body)
-            return if (content.isNullOrBlank()) {
-                Result.failure(IllegalStateException("${provider.label} থেকে ফাঁকা উত্তর এসেছে।"))
             } else {
-                Result.success(content to usage)
+                val content = GroqClient.extractChatCompletionContent(body)
+                if (content.isNullOrBlank()) {
+                    Result.failure(IllegalStateException("${provider.label} থেকে ফাঁকা উত্তর এসেছে।"))
+                } else {
+                    Result.success(content to usage)
+                }
             }
         }
     }
@@ -538,7 +539,7 @@ class OpenAiCompatibleProviderClient(
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            NetworkResilience.executeCancellableCall(client, req) { resp ->
                 val usage = extractRateLimitHeaders(resp) ?: NO_QUOTA_INFO_BN
                 if (!resp.isSuccessful) {
                     val errBody = resp.body?.string().orEmpty()
@@ -547,15 +548,15 @@ class OpenAiCompatibleProviderClient(
                         fallback.onSuccess { (text, _) ->
                             if (text.isNotBlank()) onDelta(text)
                         }
-                        return@withContext fallback
+                        return@executeCancellableCall fallback
                     }
-                    return@withContext Result.failure(
+                    return@executeCancellableCall Result.failure(
                         buildHttpException(provider, resp, errBody, apiKey, "${provider.label} স্ট্রিম ব্যর্থ")
                     )
                 }
 
                 val stream = resp.body?.byteStream()
-                    ?: return@withContext Result.failure(IllegalStateException("${provider.label} স্ট্রিম খালি।"))
+                    ?: return@executeCancellableCall Result.failure(IllegalStateException("${provider.label} স্ট্রিম খালি।"))
 
                 val acc = StringBuilder()
                 stream.bufferedReader().use { reader ->

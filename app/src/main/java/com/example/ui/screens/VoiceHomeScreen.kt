@@ -93,10 +93,11 @@ import com.example.session.AssistantSessionSnapshot
 import com.example.session.AssistantSessionStateHolder
 import com.example.session.MissingPermissionPrompt
 import com.example.ui.components.AssistantActionOverlays
+import com.example.ui.components.AyraAnimatedMicHero
 import com.example.ui.components.AyraAudioWaveform
-import com.example.ui.components.AyraCharacterAvatar
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
+import com.example.ui.components.DualAudioVisualizer
 import com.example.ui.components.rememberIsLowMemoryDevice
 import com.example.ui.theme.AyraCyanHighlight
 import com.example.ui.theme.AyraError
@@ -168,6 +169,7 @@ fun VoiceHomeScreen(
         AssistantPhase.EXECUTING -> "কাজ চলছে..." to AyraCyanHighlight
         AssistantPhase.WAITING -> "অপেক্ষা করছি..." to AyraWarning
         AssistantPhase.PAUSED -> "বিরতিতে আছে" to AyraWarning
+        AssistantPhase.USER_INTERRUPTING -> "শুনছি..." to Color(0xFFF43F5E)
         AssistantPhase.INTERRUPTED -> "থামানো হয়েছে" to AyraWarning
         AssistantPhase.RECOVERING -> "পুনরায় যুক্ত হচ্ছে..." to AyraCyanHighlight
         AssistantPhase.SUCCESS -> "সম্পন্ন হয়েছে" to AyraSuccess
@@ -463,12 +465,12 @@ fun VoiceHomeScreen(
 
                 Spacer(modifier = Modifier.height(if (isCompactHeight) 4.dp else 8.dp))
 
-                // Central Hero Animated Female AYRA Character Avatar (Image 1 UI Reference)
+                // Central Animated AI Microphone & Acoustic Wave Hero (no human portrait)
                 Box(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    AyraCharacterAvatar(
+                    AyraAnimatedMicHero(
                         snapshot = sessionSnapshot,
                         isOnline = isOnline,
                         size = avatarSize,
@@ -508,6 +510,7 @@ fun VoiceHomeScreen(
                     phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
                     phase == AssistantPhase.EXECUTING -> "কাজ চলছে..."
                     phase == AssistantPhase.WAITING -> "আপনার উত্তরের অপেক্ষায়..."
+                    phase == AssistantPhase.USER_INTERRUPTING -> "আপনার নতুন কথা শুনছি..."
                     phase == AssistantPhase.PAUSED -> "সেশন বিরতিতে"
                     else -> null
                 }
@@ -517,6 +520,8 @@ fun VoiceHomeScreen(
                         "\"$livePartial\""
                     phase == AssistantPhase.LISTENING ->
                         "এখন বলুন (বাংলা, সিলেটি, বাংলিশ বা ইংরেজি)"
+                    phase == AssistantPhase.USER_INTERRUPTING ->
+                        sessionSnapshot.statusText.ifBlank { "আগের উত্তর থামিয়ে আপনার নতুন নির্দেশ শুনছি..." }
                     phase == AssistantPhase.TRANSCRIBING ->
                         sessionSnapshot.statusText.ifBlank { "তোমার ভয়েস বার্তা লেখা হচ্ছে..." }
                     liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
@@ -556,6 +561,7 @@ fun VoiceHomeScreen(
                         cornerRadius = 20.dp,
                         borderColor = when (phase) {
                             AssistantPhase.LISTENING -> AyraCyanHighlight.copy(alpha = 0.72f)
+                            AssistantPhase.USER_INTERRUPTING -> Color(0xFFF43F5E).copy(alpha = 0.78f)
                             AssistantPhase.SPEAKING -> Color(0xFFD946EF).copy(alpha = 0.65f)
                             AssistantPhase.SUCCESS -> AyraSuccess.copy(alpha = 0.7f)
                             AssistantPhase.ERROR -> AyraError.copy(alpha = 0.7f)
@@ -640,11 +646,18 @@ fun VoiceHomeScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                 }
 
-                // Real-Time Glowing Audio Waveform directly below Captions (Image 1 UI Reference)
+                // Independent Dual Audio Visualizer (MIC 1 User Mic + MIC 2 AI Speaker)
+                DualAudioVisualizer(
+                    snapshot = sessionSnapshot
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Real-Time Glowing Audio Waveform directly below Dual Mic Panel
                 AyraAudioWaveform(
                     snapshot = sessionSnapshot,
                     lowEndModeOption = settings.lowEndModeOption,
-                    height = if (isCompactHeight) 36.dp else 44.dp,
+                    height = if (isCompactHeight) 32.dp else 40.dp,
                     modifier = Modifier.testTag("voice_home_waveform")
                 )
 

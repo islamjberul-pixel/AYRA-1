@@ -65,13 +65,6 @@ class FloatingOrbService : Service() {
     private var windowManager: WindowManager? = null
     private var orbContainer: LinearLayout? = null
     private var orbCanvasView: FloatingOrbCanvasView? = null
-    private var transcriptPillView: TextView? = null
-    private var expandedPanelView: LinearLayout? = null
-    private var panelAyraSpeakingView: TextView? = null
-    private var panelUserHearingView: TextView? = null
-    private var panelTaskProgressView: TextView? = null
-    private var panelPauseResumeBtn: TextView? = null
-    private var isPanelExpanded: Boolean = false
     private var isDestroyedBySystem: Boolean = false
     private var layoutParams: WindowManager.LayoutParams? = null
     private var edgeSnapAnimator: ValueAnimator? = null
@@ -369,6 +362,7 @@ class FloatingOrbService : Service() {
                 getString(R.string.orb_mode_silent)
             snapshot.isMicrophoneLive || snapshot.phase == AssistantPhase.LISTENING ->
                 "মাইক্রোফোন সক্রিয় • কথা বলুন"
+            snapshot.phase == AssistantPhase.USER_INTERRUPTING -> "নতুন কথায় থামানো হয়েছে • শুনছি"
             snapshot.phase == AssistantPhase.INTERRUPTED -> "বাধা দেওয়া হয়েছে • নতুন নির্দেশ শুনছি"
             snapshot.phase == AssistantPhase.RECOVERING -> "মাইক্রোফোন পুনরায় সংযোগ হচ্ছে..."
             snapshot.phase == AssistantPhase.TRANSCRIBING -> "ভয়েস মেসেজ লেখা হচ্ছে..."
@@ -418,61 +412,6 @@ class FloatingOrbService : Service() {
         }
         ensureOrbAttached()
         orbCanvasView?.updateSnapshot(snapshot)
-        updateFloatingTranscriptPill(snapshot)
-    }
-
-    private fun updateFloatingTranscriptPill(snapshot: AssistantSessionSnapshot) {
-        val pill = transcriptPillView ?: return
-        val formattedTranscript = AssistantSessionStateHolder.buildTranscriptCardText(snapshot)
-        val displayText = when {
-            formattedTranscript.isNotBlank() -> formattedTranscript
-            snapshot.queuedCommandsCount > 0 ->
-                "অপেক্ষমাণ: ${snapshot.queuedCommandsCount}টি • ${snapshot.queuedCommandPreview}"
-            snapshot.phase == AssistantPhase.LISTENING -> "কথা বলুন"
-            snapshot.phase == AssistantPhase.INTERRUPTED -> "নতুন নির্দেশ শুনছি..."
-            snapshot.phase == AssistantPhase.RECOVERING -> "মাইক্রোফোন রিকভার হচ্ছে..."
-            snapshot.phase == AssistantPhase.TRANSCRIBING -> "ভয়েস লেখা হচ্ছে..."
-            snapshot.phase == AssistantPhase.THINKING -> "চিন্তা করছি..."
-            snapshot.phase == AssistantPhase.WAITING -> snapshot.statusText.ifBlank { "অপেক্ষা করছে..." }
-            snapshot.phase == AssistantPhase.PAUSED -> snapshot.statusText.ifBlank { "বিরতিতে আছে" }
-            snapshot.phase == AssistantPhase.EXECUTING -> snapshot.statusText.ifBlank { "কাজ চলছে..." }
-            snapshot.phase == AssistantPhase.SPEAKING ->
-                snapshot.liveCaptionText.ifBlank { snapshot.statusText }.take(90)
-            snapshot.phase == AssistantPhase.ERROR ->
-                snapshot.errorText?.take(80).orEmpty()
-            else -> ""
-        }
-        if (displayText.isBlank() && !isPanelExpanded) {
-            pill.visibility = View.GONE
-        } else {
-            pill.text = if (isPanelExpanded) "AYRA প্যানেল ▲" else "${displayText.ifBlank { "AYRA নিয়ন্ত্রণ" }} ▾"
-            pill.visibility = View.VISIBLE
-        }
-
-        // Keep 3 expandable panel sections synced: AYRA বলছে / আপনি বলছেন / চলমান কাজ
-        val ayraSays = snapshot.liveCaptionText.ifBlank {
-            if (snapshot.phase == AssistantPhase.SPEAKING) snapshot.statusText else "প্রস্তুত"
-        }
-        val userHearing = snapshot.livePartialTranscript.ifBlank {
-            snapshot.liveFinalTranscript.ifBlank {
-                if (snapshot.phase == AssistantPhase.LISTENING) "শুনছি..." else "—"
-            }
-        }
-        val runningTask = when {
-            snapshot.phase == AssistantPhase.EXECUTING -> snapshot.statusText.ifBlank { "কাজ চলছে..." }
-            snapshot.phase == AssistantPhase.INTERRUPTED -> "বাধা শনাক্ত — পুনরায় শুনছে"
-            snapshot.phase == AssistantPhase.RECOVERING -> "মাইক্রোফোন অটো-রিকভারি চলছে..."
-            snapshot.phase == AssistantPhase.PAUSED -> "বিরতিতে: ${snapshot.statusText}"
-            snapshot.phase == AssistantPhase.TRANSCRIBING -> "ভয়েস মেসেজ ট্রান্সক্রাইব হচ্ছে..."
-            snapshot.phase == AssistantPhase.WAITING -> snapshot.statusText.ifBlank { "অপেক্ষা করছে..." }
-            snapshot.queuedCommandsCount > 0 -> "অপেক্ষমাণ (${snapshot.queuedCommandsCount}): ${snapshot.queuedCommandPreview}"
-            snapshot.isTaskRunning -> snapshot.statusText.ifBlank { "স্বয়ংক্রিয় কাজ সক্রিয়" }
-            else -> "কোনো সক্রিয় টাস্ক নেই"
-        }
-        panelAyraSpeakingView?.text = "AYRA বলছে: $ayraSays"
-        panelUserHearingView?.text = "আপনি বলছেন: $userHearing"
-        panelTaskProgressView?.text = "চলমান কাজ: $runningTask"
-        panelPauseResumeBtn?.text = if (snapshot.phase == AssistantPhase.PAUSED) "▶ চালু" else "⏸ বিরতি"
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -517,130 +456,8 @@ class FloatingOrbService : Service() {
             layoutParams = LinearLayout.LayoutParams(orbSizePx, orbSizePx)
         }
 
-        val transcriptBg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 14f * density
-            setColor(Color.parseColor("#DC0E1428"))
-            setStroke((1.2f * density).toInt(), Color.parseColor("#995CE1FF"))
-        }
-
-        val expandedPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 16f * density
-                setColor(Color.parseColor("#F00C1226"))
-                setStroke((1.4f * density).toInt(), Color.parseColor("#AA9378FF"))
-            }
-            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                (236 * density).toInt(),
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (6 * density).toInt()
-            }
-        }
-
-        fun makePanelSectionText(colorHex: String): TextView = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Color.parseColor(colorHex))
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, (2 * density).toInt(), 0, (4 * density).toInt())
-        }
-
-        val ayraSec = makePanelSectionText("#E0F2FE").apply { text = "AYRA বলছে: প্রস্তুত" }
-        val userSec = makePanelSectionText("#67E8F9").apply { text = "আপনি বলছেন: —" }
-        val taskSec = makePanelSectionText("#C4B5FD").apply { text = "চলমান কাজ: কোনো সক্রিয় টাস্ক নেই" }
-
-        val controlsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (4 * density).toInt()
-            }
-        }
-
-        fun makeActionChip(label: String, strokeHex: String, onClickAction: () -> Unit): TextView {
-            return TextView(this).apply {
-                text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                minWidth = minTouchPx
-                minHeight = minTouchPx
-                setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = 10f * density
-                    setColor(Color.parseColor("#CC1E293B"))
-                    setStroke((1f * density).toInt(), Color.parseColor(strokeHex))
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    minTouchPx,
-                    1f
-                ).apply {
-                    marginEnd = (4 * density).toInt()
-                }
-                setOnClickListener { onClickAction() }
-            }
-        }
-
-        val pauseResumeBtn = makeActionChip("⏸ বিরতি", "#F59E0B") {
-            val app = application as? AYRAAIApplication ?: return@makeActionChip
-            if (app.sessionStateHolder.snapshot.value.phase == AssistantPhase.PAUSED) {
-                app.assistantCoordinator.resumeFromPause()
-            } else {
-                app.assistantCoordinator.pauseVoiceSession()
-            }
-        }
-        val stopTaskBtn = makeActionChip("⏹ থামান", "#F87171") {
-            val app = application as? AYRAAIApplication ?: return@makeActionChip
-            app.assistantCoordinator.stopActiveAutomationTask()
-            app.assistantCoordinator.interruptSpeaking()
-        }
-
-        // Permanent Orb Persistence: no Close / Stop Service button inside Floating Orb overlay
-        controlsRow.addView(pauseResumeBtn)
-        controlsRow.addView(stopTaskBtn)
-        expandedPanel.addView(ayraSec)
-        expandedPanel.addView(userSec)
-        expandedPanel.addView(taskSec)
-        expandedPanel.addView(controlsRow)
-
-        val transcriptPill = TextView(this).apply {
-            visibility = View.GONE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Color.parseColor("#F1F5F9"))
-            maxWidth = (220 * density).toInt()
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER
-            minHeight = minTouchPx
-            setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
-            background = transcriptBg
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (4 * density).toInt()
-            }
-            setOnClickListener {
-                isPanelExpanded = !isPanelExpanded
-                expandedPanel.visibility = if (isPanelExpanded) View.VISIBLE else View.GONE
-                val app = application as? AYRAAIApplication
-                app?.sessionStateHolder?.snapshot?.value?.let { updateFloatingTranscriptPill(it) }
-            }
-        }
-
+        // Pure textless floating microphone orb: zero text labels & zero close buttons below the orb
         container.addView(orbView)
-        container.addView(transcriptPill)
-        container.addView(expandedPanel)
 
         var initialX = 0
         var initialY = 0
@@ -783,12 +600,6 @@ class FloatingOrbService : Service() {
             wm.addView(container, params)
             orbContainer = container
             orbCanvasView = orbView
-            transcriptPillView = transcriptPill
-            expandedPanelView = expandedPanel
-            panelAyraSpeakingView = ayraSec
-            panelUserHearingView = userSec
-            panelTaskProgressView = taskSec
-            panelPauseResumeBtn = pauseResumeBtn
             layoutParams = params
             orbView.startAnimation()
             AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = true)
@@ -808,13 +619,6 @@ class FloatingOrbService : Service() {
         }
         orbContainer = null
         orbCanvasView = null
-        transcriptPillView = null
-        expandedPanelView = null
-        panelAyraSpeakingView = null
-        panelUserHearingView = null
-        panelTaskProgressView = null
-        panelPauseResumeBtn = null
-        isPanelExpanded = false
         AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = false)
     }
 
@@ -936,6 +740,7 @@ class FloatingOrbService : Service() {
                 AssistantPhase.THINKING -> maxR * 0.76f
                 AssistantPhase.SPEAKING -> maxR * (0.74f + 0.15f * snapshot.speakingEnergy)
                 AssistantPhase.EXECUTING -> maxR * 0.75f
+                AssistantPhase.USER_INTERRUPTING -> maxR * (0.76f + 0.08f * sin(angleRad * 3f))
                 AssistantPhase.INTERRUPTED -> maxR * (0.75f + 0.05f * sin(angleRad * 3f))
                 AssistantPhase.RECOVERING -> maxR * (0.73f + 0.04f * sin(angleRad * 2f))
                 AssistantPhase.WAITING -> maxR * (0.73f + 0.03f * sin(angleRad))
@@ -953,6 +758,7 @@ class FloatingOrbService : Service() {
                 AssistantPhase.THINKING -> intArrayOf(Color.parseColor("#C084FC"), Color.parseColor("#7C3AED"), Color.parseColor("#0A0F24"))
                 AssistantPhase.SPEAKING -> intArrayOf(Color.parseColor("#D946EF"), Color.parseColor("#428DFF"), Color.parseColor("#0A0F24"))
                 AssistantPhase.EXECUTING -> intArrayOf(Color.parseColor("#5CE1FF"), Color.parseColor("#9378FF"), Color.parseColor("#0A0F24"))
+                AssistantPhase.USER_INTERRUPTING -> intArrayOf(Color.parseColor("#F43F5E"), Color.parseColor("#7C3AED"), Color.parseColor("#0A0F24"))
                 AssistantPhase.INTERRUPTED -> intArrayOf(Color.parseColor("#F43F5E"), Color.parseColor("#9333EA"), Color.parseColor("#0A0F24"))
                 AssistantPhase.RECOVERING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#0EA5E9"), Color.parseColor("#0A0F24"))
                 AssistantPhase.WAITING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#6366F1"), Color.parseColor("#0A0F24"))
@@ -981,6 +787,7 @@ class FloatingOrbService : Service() {
                 AssistantPhase.THINKING -> Color.parseColor("#B5A7FF")
                 AssistantPhase.SPEAKING -> Color.parseColor("#5CE1FF")
                 AssistantPhase.EXECUTING -> Color.parseColor("#5CE1FF")
+                AssistantPhase.USER_INTERRUPTING -> Color.parseColor("#FB7185")
                 AssistantPhase.INTERRUPTED -> Color.parseColor("#FB7185")
                 AssistantPhase.RECOVERING -> Color.parseColor("#38BDF8")
                 AssistantPhase.WAITING -> Color.parseColor("#38BDF8")
@@ -995,7 +802,6 @@ class FloatingOrbService : Service() {
 
             when (snapshot.phase) {
                 AssistantPhase.IDLE -> {
-                    // Minimal Animated Microphone + subtle cyan pulse ring (NO 'A' letter or face)
                     canvas.drawCircle(cx, cy, baseRadius + 1.5f, ringPaint)
                     secondaryRingPaint.color = Color.parseColor("#665CE1FF")
                     val breatheR = baseRadius * (1.08f + 0.04f * sin(angleRad))
@@ -1003,41 +809,31 @@ class FloatingOrbService : Service() {
                     drawMinimalMicrophone(canvas, cx, cy, baseRadius, alphaVal = 240)
                 }
 
-                AssistantPhase.LISTENING, AssistantPhase.INTERRUPTED -> {
-                    // Minimal Animated Microphone + concentric acoustic waveform arcs
+                AssistantPhase.LISTENING, AssistantPhase.USER_INTERRUPTING, AssistantPhase.INTERRUPTED -> {
                     canvas.drawCircle(cx, cy, baseRadius + 2f, ringPaint)
-                    val energy = if (snapshot.phase == AssistantPhase.INTERRUPTED) 0.35f else snapshot.micRmsNormalized
-                    val rippleExpand = baseRadius * (1.08f + energy * 0.18f)
-                    arcPaint.color = Color.parseColor("#995CE1FF")
+                    val energy = if (snapshot.phase == AssistantPhase.LISTENING) snapshot.micRmsNormalized else 0.42f
+                    val rippleExpand = baseRadius * (1.08f + energy * 0.20f)
+                    arcPaint.color = if (snapshot.phase == AssistantPhase.USER_INTERRUPTING) {
+                        Color.parseColor("#BBFB7185")
+                    } else {
+                        Color.parseColor("#995CE1FF")
+                    }
                     arcPaint.strokeWidth = 2.8f
                     arcRect.set(cx - rippleExpand, cy - rippleExpand, cx + rippleExpand, cy + rippleExpand)
-                    canvas.drawArc(arcRect, -38f, 76f, false, arcPaint)
-                    canvas.drawArc(arcRect, 142f, 76f, false, arcPaint)
+                    canvas.drawArc(arcRect, -42f, 84f, false, arcPaint)
+                    canvas.drawArc(arcRect, 138f, 84f, false, arcPaint)
                     drawMinimalMicrophone(canvas, cx, cy, baseRadius)
                 }
 
                 AssistantPhase.SPEAKING -> {
-                    // Live vertical audio waveform bars + orbital glow ring
                     canvas.drawCircle(cx, cy, baseRadius + 2f, ringPaint)
-                    canvas.save()
-                    canvas.rotate(-18f, cx, cy)
-                    secondaryRingPaint.color = Color.parseColor("#5CE1FF")
-                    val rx = baseRadius * (1.16f + snapshot.speakingEnergy * 0.08f)
-                    ovalRect.set(cx - rx, cy - baseRadius * 0.36f, cx + rx, cy + baseRadius * 0.36f)
-                    canvas.drawOval(ovalRect, secondaryRingPaint)
-                    canvas.restore()
-
-                    glyphPaint.color = Color.WHITE
-                    glyphPaint.alpha = 255
-                    glyphPaint.strokeWidth = (baseRadius * 0.11f).coerceAtLeast(2.8f)
-                    val offsets = floatArrayOf(-0.42f, -0.21f, 0f, 0.21f, 0.42f)
-                    val weights = floatArrayOf(0.45f, 0.75f, 1.0f, 0.75f, 0.45f)
-                    for (i in offsets.indices) {
-                        val bx = cx + offsets[i] * baseRadius
-                        val pulse = 0.55f + 0.45f * abs(sin(angleRad * 2f + i * 0.8f))
-                        val halfH = baseRadius * (0.14f + snapshot.speakingEnergy * 0.34f) * weights[i] * pulse
-                        canvas.drawLine(bx, cy - halfH, bx, cy + halfH, glyphPaint)
-                    }
+                    val speakWaveR = baseRadius * (1.10f + snapshot.speakingEnergy * 0.20f)
+                    arcPaint.color = Color.parseColor("#CCF0ABFC")
+                    arcPaint.strokeWidth = 3.0f
+                    arcRect.set(cx - speakWaveR, cy - speakWaveR, cx + speakWaveR, cy + speakWaveR)
+                    canvas.drawArc(arcRect, -45f + (phaseTick * 120f), 90f, false, arcPaint)
+                    canvas.drawArc(arcRect, 135f + (phaseTick * 120f), 90f, false, arcPaint)
+                    drawMinimalMicrophone(canvas, cx, cy, baseRadius, alphaVal = 250)
                 }
 
                 AssistantPhase.THINKING -> {
@@ -1048,7 +844,7 @@ class FloatingOrbService : Service() {
                         val py = cy + (baseRadius + 5f) * sin(theta)
                         canvas.drawCircle(px, py, 3.5f, particlePaint)
                     }
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.86f, alphaVal = 200)
+                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.88f, alphaVal = 220)
                 }
 
                 AssistantPhase.EXECUTING, AssistantPhase.TRANSCRIBING, AssistantPhase.WAITING, AssistantPhase.RECOVERING -> {
@@ -1061,32 +857,22 @@ class FloatingOrbService : Service() {
                     val r = baseRadius + 5f
                     arcRect.set(cx - r, cy - r, cx + r, cy + r)
                     canvas.drawArc(arcRect, phaseTick * 360f, 140f, false, arcPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.88f, alphaVal = 215)
+                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.88f, alphaVal = 225)
                 }
 
                 AssistantPhase.PAUSED -> {
                     canvas.drawCircle(cx, cy, baseRadius + 3f, ringPaint)
-                    glyphPaint.color = Color.WHITE
-                    glyphPaint.alpha = 255
-                    glyphPaint.strokeWidth = (baseRadius * 0.14f).coerceAtLeast(3.2f)
-                    val barHalf = baseRadius * 0.28f
-                    val barOffset = baseRadius * 0.20f
-                    canvas.drawLine(cx - barOffset, cy - barHalf, cx - barOffset, cy + barHalf, glyphPaint)
-                    canvas.drawLine(cx + barOffset, cy - barHalf, cx + barOffset, cy + barHalf, glyphPaint)
+                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.85f, alphaVal = 175)
                 }
 
                 AssistantPhase.SUCCESS -> {
                     canvas.drawCircle(cx, cy, baseRadius + 4f, ringPaint)
-                    glyphPaint.color = Color.WHITE
-                    glyphPaint.alpha = 255
-                    glyphPaint.strokeWidth = (baseRadius * 0.13f).coerceAtLeast(3f)
-                    canvas.drawLine(cx - baseRadius * 0.28f, cy + baseRadius * 0.02f, cx - baseRadius * 0.05f, cy + baseRadius * 0.25f, glyphPaint)
-                    canvas.drawLine(cx - baseRadius * 0.05f, cy + baseRadius * 0.25f, cx + baseRadius * 0.30f, cy - baseRadius * 0.20f, glyphPaint)
+                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.90f, alphaVal = 245)
                 }
 
                 AssistantPhase.ERROR -> {
                     canvas.drawCircle(cx, cy, baseRadius + 4f, ringPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.86f, alphaVal = 180)
+                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.86f, alphaVal = 185)
                 }
 
                 AssistantPhase.SILENT, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {

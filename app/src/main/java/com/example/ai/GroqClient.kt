@@ -318,16 +318,16 @@ class GroqClient(
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            NetworkResilience.executeCancellableCall(client, req) { resp ->
                 captureRateLimitHeaders(resp)
                 if (!resp.isSuccessful) {
                     val body = resp.body?.string().orEmpty()
-                    return@withContext Result.failure(
+                    return@executeCancellableCall Result.failure(
                         IllegalStateException(mapHttpError(resp.code, body, apiKey, "Groq স্ট্রিম ব্যর্থ"))
                     )
                 }
                 val stream = resp.body?.byteStream()
-                    ?: return@withContext Result.failure(IllegalStateException("Groq স্ট্রিম খালি।"))
+                    ?: return@executeCancellableCall Result.failure(IllegalStateException("Groq স্ট্রিম খালি।"))
 
                 val acc = StringBuilder()
                 stream.bufferedReader().use { reader ->

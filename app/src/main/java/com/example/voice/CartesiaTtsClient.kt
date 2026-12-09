@@ -1180,6 +1180,16 @@ class CartesiaTtsClient(
         }
     }
 
+    fun setPlaybackDucked(ducked: Boolean) {
+        val vol = if (ducked) 0.12f else 1.0f
+        activeAudioTrack?.let { track ->
+            runCatching { track.setVolume(vol) }
+        }
+        activeMediaPlayer?.let { player ->
+            runCatching { player.setVolume(vol, vol) }
+        }
+    }
+
     fun stopPlayback() {
         stopRequested = true
         playbackEpoch.incrementAndGet()

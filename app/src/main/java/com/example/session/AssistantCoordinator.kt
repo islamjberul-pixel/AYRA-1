@@ -340,6 +340,9 @@ class AssistantCoordinator(
     private var lastSelectedMediaUri: Uri? = null
     private var lastSelectedMediaIsVideo: Boolean = false
     private val emptyScreenTracker = ScreenUnderstandingEngine.EmptyScreenAwarenessTracker()
+    private var activeAiTurnJob: Job? = null
+    private var lastProcessedCommandText: String = ""
+    private var lastProcessedCommandAtMs: Long = 0L
 
     fun initializeOnce() {
         if (initialized) return
@@ -348,6 +351,9 @@ class AssistantCoordinator(
         voiceEngine.onBeforeStartListening = {
             ambientWakeAudioEngine.pauseForRecognition()
         }
+        voiceEngine.onTtsPlaybackStarted = { firstAudioMs ->
+            aiEngine.recordTtsStartLatency(firstAudioMs)
+        }
         voiceEngine.onRecognitionEnded = {
             syncAmbientAndWakeWordMonitor(settings.value)
             val errState = voiceEngine.state.value
@@ -355,19 +361,23 @@ class AssistantCoordinator(
                 systemHealthMonitor?.recordError("SpeechRecognizer", errState.message)
                 val cat = voiceEngine.lastRecognitionErrorCategory
                 val snapNow = sessionState.snapshot.value
+                // Root-cause fix: NEVER treat active THINKING or SPEAKING as permanent voice-loop blockers;
+                // maybeResumeVoiceLoopAfterReply() will restart listening right after the active reply finishes.
                 val blockedForever = cat in setOf(
                     AudioErrorCategory.PERMISSION_DENIED,
                     AudioErrorCategory.OS_PRIVACY_BLOCKED,
                     AudioErrorCategory.FATAL
                 ) || snapNow.shutdownComplete ||
                     snapNow.phase in setOf(AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) ||
-                    settings.value.silentModeEnabled ||
-                    _isThinking.value ||
-                    voiceEngine.isCurrentlySpeaking
+                    settings.value.silentModeEnabled
 
                 if (blockedForever || !voiceConversationLoopActive) {
                     voiceConversationLoopActive = false
                     sessionState.setVoiceConversationActive(false)
+                } else if (_isThinking.value || voiceEngine.isCurrentlySpeaking) {
+                    // Active AI turn / TTS playback in progress — preserve voiceConversationLoopActive = true
+                    // so maybeResumeVoiceLoopAfterReply() restarts the mic immediately after speaking completes.
+                    sessionState.setVoiceConversationActive(true)
                 } else {
                     consecutiveVoiceLoopErrors++
                     if (consecutiveVoiceLoopErrors >= 8) {
@@ -378,9 +388,7 @@ class AssistantCoordinator(
                         voiceEngine.markRecoveryCycleStarted()
                         sessionState.setRecovering("মাইক্রোফোন পুনরায় চালু হচ্ছে...")
                         scope.launch {
-                            if (cat == AudioErrorCategory.AUDIO_HARDWARE) {
-                                delay(25L)
-                            }
+                            delay(if (cat == AudioErrorCategory.AUDIO_HARDWARE) 35L else 20L)
                             val latest = sessionState.snapshot.value
                             if (voiceConversationLoopActive &&
                                 !settings.value.silentModeEnabled &&
@@ -588,6 +596,7 @@ class AssistantCoordinator(
 
         if ((!wantAmbient && !wantWake && !wantFullDuplexBargeIn) || !permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
             ambientWakeAudioEngine.stopMonitoring()
+            sessionState.pulseUserMicMonitoringRms(0f, active = false)
             sessionState.updateOperationalFlags(
                 isAmbientListening = false,
                 isWakeWordActive = false
@@ -616,6 +625,9 @@ class AssistantCoordinator(
                 scope.launch {
                     handleAmbientOrWakeSpeechOnset()
                 }
+            },
+            onLiveRms = { rmsNorm ->
+                sessionState.pulseUserMicMonitoringRms(rmsNorm, active = true)
             }
         )
         sessionState.updateOperationalFlags(
@@ -634,21 +646,41 @@ class AssistantCoordinator(
         val isSpeakingNow = voiceEngine.isCurrentlySpeaking || cur.phase == AssistantPhase.SPEAKING
         val shouldStopSpeakingFirst = isSpeakingNow && st.interruptPolicy == InterruptPolicy.ANY_SPEECH_INTERRUPTS
 
+        if (shouldStopSpeakingFirst) {
+            sessionState.setUserInterrupting("ব্যবহারকারীর কথায় থামছি — শুনছি...")
+            activeAiTurnJob?.cancel()
+            activeAiTurnJob = null
+            _isThinking.value = false
+            _streamingText.value = null
+            clearCommandQueue()
+        } else if (isSpeakingNow) {
+            // Explicit-stop-only policy: duck AI speaker volume cleanly while listening for stop phrase
+            voiceEngine.setPlaybackDucked(true)
+        }
+
         voiceEngine.startListening(
             preferredLocaleTag = "bn-BD",
             forceRestart = false,
             interruptSpeaking = shouldStopSpeakingFirst
         ) { recognizedText, _ ->
             val clean = recognizedText.trim()
-            if (clean.isBlank()) return@startListening
+            if (clean.isBlank()) {
+                voiceEngine.setPlaybackDucked(false)
+                return@startListening
+            }
             val snapshotNow = sessionState.snapshot.value
             val stillSpeaking = voiceEngine.isCurrentlySpeaking || snapshotNow.phase == AssistantPhase.SPEAKING
             if (stillSpeaking) {
                 if (VoiceEngine.shouldInterruptSpeaking(clean, st.interruptPolicy) ||
                     VoiceEngine.isExplicitInterruptPhrase(clean)
                 ) {
+                    sessionState.setUserInterrupting("নতুন নির্দেশে থামানো হয়েছে")
+                    activeAiTurnJob?.cancel()
+                    activeAiTurnJob = null
                     voiceEngine.stopSpeaking()
                     sendMessage(clean, fromVoiceTurn = true)
+                } else {
+                    voiceEngine.setPlaybackDucked(false)
                 }
             } else if (VoiceEngine.isExplicitInterruptPhrase(clean)) {
                 sendMessage(clean, fromVoiceTurn = true)
@@ -663,7 +695,7 @@ class AssistantCoordinator(
                     } else {
                         scope.launch {
                             saveAndSpeakAssistantReply(
-                                "জি শাহী! বলো, তোমার জন্য কী করতে পারি?",
+                                "বলো, কী করতে পারি?",
                                 "bn",
                                 actionSummary = "Hey AYRA সক্রিয়"
                             )
@@ -1474,43 +1506,50 @@ class AssistantCoordinator(
     }
 
     fun sendMessage(rawInput: String, fromVoiceTurn: Boolean = false) {
-        lastUserInteractionAtMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        lastUserInteractionAtMs = now
         val text = rawInput.trim()
         val attachment = _pendingAttachment.value
         if (text.isBlank() && attachment == null) return
 
-        // Smart Full-Duplex Barge-In gated by user InterruptPolicy (preserves conversation context & unrelated background tasks)
-        if (attachment == null && voiceEngine.isCurrentlySpeaking &&
-            VoiceEngine.shouldInterruptSpeaking(text, settings.value.interruptPolicy)
+        // Guard against duplicate immediate voice triggers
+        if (fromVoiceTurn &&
+            attachment == null &&
+            text.equals(lastProcessedCommandText, ignoreCase = true) &&
+            (now - lastProcessedCommandAtMs) < 1000L
         ) {
-            sessionState.setInterrupted("বাধা দেওয়া হয়েছে — নতুন কথা শুনছি")
+            return
+        }
+
+        val currentPolicy = settings.value.interruptPolicy
+        val wantsInterrupt = attachment == null && (
+            VoiceEngine.isExplicitInterruptPhrase(text) ||
+                ((voiceEngine.isCurrentlySpeaking || _isThinking.value) &&
+                    VoiceEngine.shouldInterruptSpeaking(text, currentPolicy))
+            )
+
+        // Smart Full-Duplex Barge-In: immediately cancel active HTTP stream + stop TTS
+        if (wantsInterrupt) {
+            sessionState.setUserInterrupting("নতুন কথায় থামানো হয়েছে")
+            activeAiTurnJob?.cancel()
+            activeAiTurnJob = null
+            _isThinking.value = false
+            _streamingText.value = null
             voiceEngine.stopSpeaking()
             clearCommandQueue()
             if (VoiceEngine.isExplicitInterruptPhrase(text)) {
                 _toastBanner.value = "কথা বলা থামানো হয়েছে"
-                if (!_isThinking.value) {
+                sessionState.setInterrupted("কথা বলা থামানো হয়েছে")
+                if (fromVoiceTurn || voiceConversationLoopActive) {
+                    startVoiceListeningLoopTurn(forceRestart = true)
+                } else {
                     sessionState.setIdle()
-                    if (fromVoiceTurn || voiceConversationLoopActive) {
-                        startVoiceListeningLoopTurn(forceRestart = true)
-                    }
                 }
                 return
             }
-            // Fall through immediately to process the interrupting user turn with preserved context!
-        } else if (attachment == null && VoiceEngine.isExplicitInterruptPhrase(text)) {
-            sessionState.setInterrupted("কথা বলা থামানো হয়েছে")
-            voiceEngine.stopSpeaking()
-            clearCommandQueue()
-            _toastBanner.value = "কথা বলা থামানো হয়েছে"
-            if (!_isThinking.value) {
-                sessionState.setIdle()
-                if (fromVoiceTurn || voiceConversationLoopActive) {
-                    startVoiceListeningLoopTurn(forceRestart = true)
-                }
-            }
-            return
+            // Fall through immediately to execute the new interrupting prompt with preserved conversation history
         } else if (_isThinking.value || voiceEngine.isCurrentlySpeaking) {
-            // Queue commands when user didn't interrupt (e.g., Queue policy)
+            // Queue commands when user didn't interrupt (e.g., Explicit-stop policy)
             val isDup = commandQueue.lastOrNull()?.text?.equals(text, ignoreCase = true) == true
             if (!isDup && commandQueue.size < 5) {
                 if (attachment != null) {
@@ -1524,6 +1563,8 @@ class AssistantCoordinator(
         }
 
         _pendingAttachment.value = null
+        lastProcessedCommandText = text
+        lastProcessedCommandAtMs = now
         processTurnExecution(
             text = text,
             fromVoiceTurn = fromVoiceTurn,
@@ -1554,7 +1595,7 @@ class AssistantCoordinator(
         val currentSettings = settings.value
         val effectiveText = when {
             text.isNotBlank() -> text
-            attachment?.isImage == true -> "এই ছবিটি বিশ্লেষণ করে বাংলায় বিস্তারিত বলো।"
+            attachment?.isImage == true -> "এই ছবিটি বিশ্লেষণ করে বাংলায় সংক্ষেপে বলো।"
             else -> "এই ডকুমেন্টটি সংক্ষেপে বাংলায় বুঝিয়ে দাও: ${attachment?.displayName.orEmpty()}"
         }
 
@@ -1565,7 +1606,8 @@ class AssistantCoordinator(
             DetectedLanguage.ENGLISH -> "en"
         }
 
-        scope.launch {
+        activeAiTurnJob?.cancel()
+        activeAiTurnJob = scope.launch {
             conversationRepo.addMessage(
                 ChatMessageEntity(
                     role = "user",
@@ -1687,6 +1729,8 @@ class AssistantCoordinator(
                     }
                 }
             } catch (ce: CancellationException) {
+                _isThinking.value = false
+                _streamingText.value = null
                 throw ce
             } catch (e: Exception) {
                 val safeErr = SecretRedactor.sanitize(
@@ -1864,9 +1908,10 @@ class AssistantCoordinator(
                 val target = plan.targetAppOrContact.ifBlank { plan.urlOrQuery }
                 when (val match = actionEngine.resolveLaunchableAppCandidate(target)) {
                     is ActionEngine.AppLaunchResolution.Matched -> {
-                        speakAckIfEnabled("ঠিক আছে $preferredUser, ${match.appLabel} খুলছি।")
+                        // Execute Android launch intent immediately without waiting for TTS synthesis/playback
+                        val outcome = actionEngine.launchAppByName(target)
                         maybeAutoActivateFloatingOrb("${match.appLabel} খোলা হয়েছে")
-                        when (val outcome = actionEngine.launchAppByName(target)) {
+                        when (outcome) {
                             is ActionOutcome.Executed -> {
                                 actionSummary = outcome.message
                                 finalReply = outcome.message
@@ -1912,14 +1957,10 @@ class AssistantCoordinator(
                         status = "RUNNING"
                     )
                 )
-                val ackText = if (plan.urlOrQuery.isNotBlank()) {
-                    "ঠিক আছে $preferredUser, ইউটিউবে খুঁজছি।"
-                } else {
-                    "ঠিক আছে $preferredUser, ইউটিউব খুলছি।"
-                }
-                speakAckIfEnabled(ackText)
+                // Execute YouTube action immediately; short voice response follows concurrently
+                val outcome = actionEngine.openYouTube(plan.urlOrQuery, ordinalIndex = ordinalIdx)
                 maybeAutoActivateFloatingOrb("YouTube খোলা হয়েছে")
-                when (val outcome = actionEngine.openYouTube(plan.urlOrQuery, ordinalIndex = ordinalIdx)) {
+                when (outcome) {
                     is ActionOutcome.Executed -> {
                         actionSummary = outcome.message
                         finalReply = outcome.message
@@ -2176,7 +2217,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.READ_SCREEN -> {
-                speakAckIfEnabled("ঠিক আছে $preferredUser, তোমার স্ক্রিনটি পরীক্ষা করছি।")
+                scope.launch { speakAckIfEnabled("স্ক্রিন পরীক্ষা করছি।") }
                 handleScreenUnderstanding(plan.screenTargetText.ifBlank { plan.replyText })
                 return
             }
@@ -2281,9 +2322,10 @@ class AssistantCoordinator(
 
             AyraIntentType.WEB_SEARCH -> {
                 val query = plan.urlOrQuery.ifBlank { plan.targetAppOrContact }
-                speakAckIfEnabled("ঠিক আছে $preferredUser, ওয়েবে খুঁজে দেখছি।")
+                val ackJob = scope.launch { speakAckIfEnabled("খুঁজে দেখছি।") }
                 when (val searchRes = webSearchService.search(query, settings.value)) {
                     is WebSearchResult.Success -> {
+                        ackJob.cancel()
                         val lines = searchRes.hits.joinToString("\n\n") { hit ->
                             "• ${hit.title}\n${hit.snippet}\n${hit.url}"
                         }
@@ -2292,11 +2334,13 @@ class AssistantCoordinator(
                         showSuccess = true
                     }
                     is WebSearchResult.NotConfigured -> {
+                        ackJob.cancel()
                         _lastBrowserSearchUrl.value = searchRes.browserSearchUrl
                         actionSummary = "ব্রাউজারে সার্চ করুন"
                         finalReply = "${plan.replyText}\n\nসরাসরি ওয়েবে দেখতে নিচের 'ব্রাউজারে খুলুন' বাটন ট্যাপ করো।"
                     }
                     is WebSearchResult.Error -> {
+                        ackJob.cancel()
                         _lastBrowserSearchUrl.value = searchRes.browserSearchUrl
                         actionSummary = "সার্চ ব্যর্থ"
                         finalReply = "ওয়েব সার্চ করা যায়নি। সরাসরি সার্চ করতে নিচের 'ব্রাউজারে খুলুন' বাটন ট্যাপ করো।"
@@ -2305,7 +2349,6 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.TIKTOK_AUTO_SCROLL -> {
-                speakAckIfEnabled("ঠিক আছে $preferredUser, টিকটক খুলছি।")
                 maybeAutoActivateFloatingOrb("TikTok অটো-স্ক্রল")
                 startTikTokAutoScrollLoop()
                 return
@@ -2323,14 +2366,16 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.WEATHER_INFO -> {
-                speakAckIfEnabled("ঠিক আছে $preferredUser, লাইভ আবহাওয়া পরীক্ষা করছি।")
+                val ackJob = scope.launch { speakAckIfEnabled("আবহাওয়া দেখছি।") }
                 when (val weatherRes = liveInfoService.fetchLiveWeather(plan.urlOrQuery.ifBlank { plan.replyText })) {
                     is LiveWeatherResult.Success -> {
+                        ackJob.cancel()
                         actionSummary = "লাইভ আবহাওয়া (${weatherRes.locationLabel})"
                         finalReply = weatherRes.bengaliSummary
                         showSuccess = true
                     }
                     is LiveWeatherResult.Error -> {
+                        ackJob.cancel()
                         actionSummary = "আবহাওয়া ত্রুটি"
                         finalReply = weatherRes.bengaliMessage
                         sessionState.setError(weatherRes.bengaliMessage)
@@ -2345,7 +2390,7 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.NEWS_INFO -> {
-                speakAckIfEnabled("ঠিক আছে $preferredUser, সর্বশেষ সংবাদ দেখছি।")
+                val ackJob = scope.launch { speakAckIfEnabled("সর্বশেষ সংবাদ দেখছি।") }
                 when (val newsRes = liveInfoService.fetchLiveNews(plan.urlOrQuery, settings.value)) {
                     is LiveNewsResult.Success -> {
                         actionSummary = "সর্বশেষ সংবাদ"
@@ -2445,8 +2490,9 @@ class AssistantCoordinator(
             }
 
             AyraIntentType.SYSTEM_HEALTH_CHECK -> {
-                speakAckIfEnabled("ঠিক আছে $preferredUser, তোমার ফোনের প্রয়োজনীয় সিস্টেম স্ট্যাটাস পরীক্ষা করছি।")
+                val ackJob = scope.launch { speakAckIfEnabled("সিস্টেম স্ট্যাটাস পরীক্ষা করছি।") }
                 handleSystemHealthCheck(attemptRecovery = true)
+                ackJob.cancel()
                 return
             }
 

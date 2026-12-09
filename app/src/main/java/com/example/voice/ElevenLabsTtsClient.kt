@@ -377,6 +377,12 @@ class ElevenLabsTtsClient(
         }
     }
 
+    fun setPlaybackDucked(ducked: Boolean) {
+        val vol = if (ducked) 0.12f else 1.0f
+        val track = synchronized(lock) { activeTrack }
+        track?.let { runCatching { it.setVolume(vol) } }
+    }
+
     fun stopPlayback() {
         playbackEpoch.incrementAndGet()
         val (call, track, focusReq) = synchronized(lock) {

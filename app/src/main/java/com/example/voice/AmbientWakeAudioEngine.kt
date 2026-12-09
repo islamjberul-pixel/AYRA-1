@@ -91,8 +91,8 @@ class AmbientWakeAudioEngine(
             }
             activeAudioRecord = null
         }
-        // Small hardware settle delay on Android 11 / Nokia C30 before SpeechRecognizer starts
-        delay(70L)
+        // Small hardware settle delay before SpeechRecognizer starts
+        delay(45L)
     }
 
     fun isPausedForRecognition(): Boolean = pausedForRecognition
@@ -103,6 +103,7 @@ class AmbientWakeAudioEngine(
         wakeWordMode: Boolean,
         isSpeakingOrBusy: () -> Boolean,
         isSpeakingProvider: () -> Boolean = { false },
+        onLiveRms: (Float) -> Unit = {},
         onSpeechOnsetDetected: () -> Unit
     ): Boolean {
         if (!SharedMicSessionController.isOwnedBy(MicOwner.AMBIENT_WAKE)) {
@@ -122,6 +123,7 @@ class AmbientWakeAudioEngine(
             wakeWordMode = wakeWordMode,
             isSpeakingOrBusy = isSpeakingOrBusy,
             isSpeakingProvider = isSpeakingProvider,
+            onLiveRms = onLiveRms,
             onSpeechOnsetDetected = onSpeechOnsetDetected
         )
         return started
@@ -133,6 +135,7 @@ class AmbientWakeAudioEngine(
         wakeWordMode: Boolean,
         isSpeakingOrBusy: () -> Boolean,
         isSpeakingProvider: () -> Boolean = { false },
+        onLiveRms: (Float) -> Unit = {},
         onSpeechOnsetDetected: () -> Unit
     ): Boolean {
         pausedForRecognition = false
@@ -247,24 +250,26 @@ class AmbientWakeAudioEngine(
                     val read = audioRecord.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         val rms = computeAudioFrameRms(buffer, read)
+                        onLiveRms((rms * 4.5f).coerceIn(0f, 1f))
                         if (rms >= threshold) {
                             consecutiveVoiceFrames++
                             if (consecutiveVoiceFrames >= REQUIRED_CONSECUTIVE_FRAMES) {
                                 consecutiveVoiceFrames = 0
-                                suppressTemporarily(DEFAULT_COOLDOWN_MS)
+                                suppressTemporarily(BARGE_IN_COOLDOWN_MS)
                                 onSpeechOnsetDetected()
                             }
                         } else {
                             consecutiveVoiceFrames = 0
                         }
                     } else {
-                        delay(120L)
+                        delay(100L)
                     }
-                    delay(50L)
+                    delay(45L)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Ambient VAD monitor stopped cleanly", e)
             } finally {
+                onLiveRms(0f)
                 runCatching { audioRecord.stop() }
                 runCatching { ns?.release() }
                 runCatching { aec?.release() }
@@ -303,10 +308,11 @@ class AmbientWakeAudioEngine(
     }
 
     companion object {
-        internal const val SPEECH_ONSET_THRESHOLD = 0.065f
-        internal const val SPEAKING_BARGE_IN_THRESHOLD = 0.14f
+        internal const val SPEECH_ONSET_THRESHOLD = 0.060f
+        internal const val SPEAKING_BARGE_IN_THRESHOLD = 0.135f
         internal const val REQUIRED_CONSECUTIVE_FRAMES = 3
         internal const val DEFAULT_COOLDOWN_MS = 4500L
+        internal const val BARGE_IN_COOLDOWN_MS = 2200L
 
         fun computeAudioFrameRms(samples: ShortArray, count: Int): Float {
             if (count <= 0) return 0f

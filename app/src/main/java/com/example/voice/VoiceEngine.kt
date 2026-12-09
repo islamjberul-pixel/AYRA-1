@@ -105,6 +105,7 @@ class VoiceEngine(
      */
     var onBeforeStartListening: (suspend () -> Unit)? = null
     var onRecognitionEnded: (() -> Unit)? = null
+    var onTtsPlaybackStarted: ((firstAudioLatencyMs: Long) -> Unit)? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -152,6 +153,33 @@ class VoiceEngine(
     private var lastSpokenAtMs: Long = 0L
     private val streamingSessionEpoch = AtomicLong(0L)
 
+    @Volatile
+    var lastSpeakRequestedAtMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastTtsStartLatencyMs: Long = 0L
+        private set
+
+    @Volatile
+    private var firstAudioReportedForTurn: Boolean = false
+
+    fun setPlaybackDucked(ducked: Boolean) {
+        cartesiaClient.setPlaybackDucked(ducked)
+        elevenLabsClient.setPlaybackDucked(ducked)
+    }
+
+    private fun markFirstTtsAudioEmitted() {
+        if (firstAudioReportedForTurn) return
+        firstAudioReportedForTurn = true
+        val reqAt = lastSpeakRequestedAtMs
+        if (reqAt > 0L) {
+            val latency = (System.currentTimeMillis() - reqAt).coerceAtLeast(1L)
+            lastTtsStartLatencyMs = latency
+            onTtsPlaybackStarted?.invoke(latency)
+        }
+    }
+
     init {
         AudioSessionDiagnostics.attachSystemAudioObservers(context)
         SharedMicSessionController.registerReleaseHook(MicOwner.SPEECH_RECOGNIZER) {
@@ -192,6 +220,7 @@ class VoiceEngine(
                     refreshAvailableFemaleVoices()
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
+                            markFirstTtsAudioEmitted()
                             sessionState?.pulseSpeakingEnergy(0.55f)
                         }
 
@@ -662,6 +691,10 @@ class VoiceEngine(
 
         val preview = cleanText.take(80)
 
+        lastSpeakRequestedAtMs = System.currentTimeMillis()
+        firstAudioReportedForTurn = false
+        setPlaybackDucked(false)
+
         speakJob = engineScope.launch {
             try {
                 // Primary selected TTS provider (ElevenLabs or Cartesia), with seamless failover
@@ -687,7 +720,10 @@ class VoiceEngine(
                                 voiceId = elVoice,
                                 modelId = elevenLabsModelId,
                                 speed = speechSpeed,
-                                onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                                onEnergyPulse = { energy ->
+                                    markFirstTtsAudioEmitted()
+                                    sessionState?.pulseSpeakingEnergy(energy)
+                                },
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             if (elRes.isSuccess) {
@@ -727,7 +763,10 @@ class VoiceEngine(
                                 speed = speechSpeed,
                                 languageCode = languageTag,
                                 isCustomVoice = usingCustom,
-                                onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                                onEnergyPulse = { energy ->
+                                    markFirstTtsAudioEmitted()
+                                    sessionState?.pulseSpeakingEnergy(energy)
+                                },
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             if (streamRes.isSuccess) {
@@ -841,6 +880,9 @@ class VoiceEngine(
         initializeTtsIfNeeded()
 
         isStreamingSessionActive = true
+        lastSpeakRequestedAtMs = System.currentTimeMillis()
+        firstAudioReportedForTurn = false
+        setPlaybackDucked(false)
         val myEpoch = streamingSessionEpoch.incrementAndGet()
         val channel = Channel<String>(Channel.UNLIMITED)
         streamingQueueChannel = channel
@@ -899,7 +941,10 @@ class VoiceEngine(
                             voiceId = resolvedElevenLabsId,
                             modelId = elevenLabsModelId,
                             speed = speechSpeed,
-                            onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                            onEnergyPulse = { energy ->
+                                markFirstTtsAudioEmitted()
+                                sessionState?.pulseSpeakingEnergy(energy)
+                            },
                             onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                         )
                         if (elRes.isSuccess) {
@@ -912,7 +957,10 @@ class VoiceEngine(
                     if (!spokenViaRemote && cartesiaAvailable && resolvedCartesiaId.isNotBlank()) {
                         if (openTrack == null) {
                             openTrack = cartesiaClient.beginStreamingAudioSession(
-                                onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                                onEnergyPulse = { energy ->
+                                    markFirstTtsAudioEmitted()
+                                    sessionState?.pulseSpeakingEnergy(energy)
+                                },
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             streamingAudioTrack = openTrack
@@ -931,7 +979,10 @@ class VoiceEngine(
                                 speed = speechSpeed,
                                 languageCode = languageTag,
                                 isCustomVoice = usingCustom,
-                                onEnergyPulse = { energy -> sessionState?.pulseSpeakingEnergy(energy) },
+                                onEnergyPulse = { energy ->
+                                    markFirstTtsAudioEmitted()
+                                    sessionState?.pulseSpeakingEnergy(energy)
+                                },
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             if (chunkRes.isSuccess) {
@@ -1067,6 +1118,7 @@ class VoiceEngine(
         completionCallbacks.clear()
         utteranceTextMap.clear()
 
+        setPlaybackDucked(false)
         cartesiaClient.stopPlayback()
         elevenLabsClient.stopPlayback()
         runCatching {

@@ -146,7 +146,11 @@ data class AiProviderDiagnostics(
 
     val lastUsedProvider: AiProviderType? = null,
     val lastAiTestAt: Long? = null,
-    val failoverNotice: String? = null
+    val failoverNotice: String? = null,
+    val lastFirstTokenLatencyMs: Long = 0L,
+    val lastFullResponseLatencyMs: Long = 0L,
+    val lastTtsStartLatencyMs: Long = 0L,
+    val lastTotalTurnLatencyMs: Long = 0L
 )
 
 sealed interface AiTurnOutcome {
@@ -175,6 +179,22 @@ class AIEngine(
         )
     )
     val diagnostics: StateFlow<AiProviderDiagnostics> = _diagnostics.asStateFlow()
+
+    fun recordTtsStartLatency(firstAudioLatencyMs: Long) {
+        val clean = firstAudioLatencyMs.coerceAtLeast(1L)
+        _diagnostics.update { cur ->
+            val turnTotal = (cur.lastFullResponseLatencyMs + clean).coerceAtLeast(clean)
+            cur.copy(
+                lastTtsStartLatencyMs = clean,
+                lastTotalTurnLatencyMs = turnTotal
+            )
+        }
+    }
+
+    internal fun buildSystemPromptForTest(
+        settings: AyraSettings,
+        memories: List<MemoryEntity> = emptyList()
+    ): String = buildSystemPromptText(settings, memories, extraJsonInstruction = false)
 
     fun restorePersistedConnections(settings: AyraSettings) {
         val geminiHasKey = geminiClient.isConfigured()
@@ -1163,20 +1183,20 @@ class AIEngine(
         extraJsonInstruction: Boolean = false
     ): String {
         val styleNote = when (settings.responseStyle) {
-            ResponseStyle.CONCISE -> "Keep replies crisp, direct, and under 3 sentences."
-            ResponseStyle.BALANCED -> "Give warm, natural, friendly Bengali responses matching the user's request."
-            ResponseStyle.DETAILED -> "Provide thorough, engaging, friendly explanations or stories in natural Bengali."
+            ResponseStyle.CONCISE -> "Answer directly in 1-2 crisp sentences for quick questions; expand only when user asks for detail."
+            ResponseStyle.BALANCED -> "Answer naturally, directly, and concisely matched to query depth (1 short sentence for simple facts, fuller detail when asked to explain/write)."
+            ResponseStyle.DETAILED -> "Provide clear, thorough explanations in natural Bengali without filler or unnecessary intro/outro."
         }
         val memorySection = if (memories.isNotEmpty()) {
-            "Saved user memories:\n" + memories.joinToString("\n") { "- [${it.category}] ${it.content}" }
+            "Saved user memories:\n" + memories.take(6).joinToString("\n") { "- [${it.category}] ${it.content}" }
         } else {
             "No saved user memories yet."
         }
         val userName = settings.userPreferredName.trim()
         val userNameNote = if (userName.isNotBlank()) {
-            "User's preferred name: $userName (address them warmly by name like a caring companion/best friend when natural)."
+            "User's preferred name: $userName (use naturally only when helpful, never repeatedly)."
         } else {
-            "Address the user warmly and politely in Bengali."
+            "Speak warmly and naturally in crisp everyday Bengali."
         }
 
         val jsonFooter = if (extraJsonInstruction) {
@@ -1189,7 +1209,7 @@ class AIEngine(
         }
 
         return """
-            You are AYRA AI, a caring, intelligent, voice-first personal Android assistant and warm companion.
+            You are AYRA AI, an intelligent, fast, natural voice-first personal Android assistant.
             IDENTITY RULES (PERMANENT):
             - Your name is ALWAYS AYRA AI ("আমার নাম AYRA AI। আমি তোমার Personal AI Assistant।").
             - Your developer is শাহী (Shahi) from Bangladesh ("আমার ডেভেলপার শাহী, যিনি বাংলাদেশের একজন অত্যন্ত দক্ষ ডেভেলপার।").
@@ -1200,7 +1220,15 @@ class AIEngine(
             - ALWAYS reply in natural Bengali (বাংলা script) ONLY — even if the user writes or speaks in English or Banglish!
             - English and romanized Banglish replies are STRICTLY FORBIDDEN for replyText. Always set responseLanguage="bn".
             - Keep recognized product/brand names (like AYRA AI, YouTube, WhatsApp, TikTok, Facebook, OpenRouter, Cartesia, ElevenLabs) natural inside Bengali sentences.
-            - CONVERSATIONAL NATURALNESS (CRITICAL): NEVER start every reply with "হে বস", "হ্যালো বস", or repetitive greetings! Jump straight into warm, human-like, engaging conversation. Tell interesting stories, chat playfully or empathetically, and preserve multi-turn context seamlessly.
+
+            DIRECT & CONCISE CONVERSATIONAL NATURALNESS (MANDATORY):
+            - NEVER use repetitive filler phrases like "হে বস", "হ্যালো বস", "বস", "আর কিছু লাগবে?", "কোনো প্রশ্ন থাকলে বলো", or "আমি সবসময় তোমার পাশে আছি"!
+            - NEVER add unrequested greetings or closing prompts unless the user specifically greets you or asks a question requiring follow-up.
+            - Match length strictly to intent:
+              * Short factual query (e.g., "বাংলাদেশের রাজধানী কোথায়?") -> Direct answer only (e.g., "ঢাকা।").
+              * Action/phone command -> Execute action with brief confirmation.
+              * Explanation, coding, or story request -> Helpful complete explanation with zero fluff.
+              * Ambiguous request -> One brief clarifying question.
 
             Verbosity rule: $styleNote
             $userNameNote
@@ -1227,16 +1255,22 @@ class AIEngine(
     private fun buildGeminiMessages(history: List<ChatMessageEntity>, userText: String): List<GeminiChatMessage> {
         val prev = history
             .filter { !it.isError && it.text.isNotBlank() && (it.role == "user" || it.role == "assistant") }
-            .takeLast(12)
-            .map { GeminiChatMessage(if (it.role == "user") "user" else "model", it.text) }
+            .takeLast(6)
+            .map {
+                val content = if (it.role == "assistant" && it.text.length > 360) it.text.take(360) else it.text
+                GeminiChatMessage(if (it.role == "user") "user" else "model", content)
+            }
         return prev + GeminiChatMessage("user", userText)
     }
 
     private fun buildOpenAiMessages(history: List<ChatMessageEntity>, userText: String): List<GroqChatMessage> {
         val prev = history
             .filter { !it.isError && it.text.isNotBlank() && (it.role == "user" || it.role == "assistant") }
-            .takeLast(10)
-            .map { GroqChatMessage(it.role, it.text) }
+            .takeLast(6)
+            .map {
+                val content = if (it.role == "assistant" && it.text.length > 360) it.text.take(360) else it.text
+                GroqChatMessage(it.role, content)
+            }
         return prev + GroqChatMessage("user", userText)
     }
 
@@ -1359,7 +1393,9 @@ class AIEngine(
                 _diagnostics.update {
                     it.copy(
                         lastUsedProvider = provider,
-                        failoverNotice = failoverNotice
+                        failoverNotice = failoverNotice,
+                        lastFirstTokenLatencyMs = latency,
+                        lastFullResponseLatencyMs = latency
                     )
                 }
                 return result
@@ -1399,6 +1435,7 @@ class AIEngine(
             var emittedAnyDisplayOrSentence = false
             val acc = StringBuilder()
             val startedAt = System.currentTimeMillis()
+            var firstTokenMs = 0L
 
             try {
                 val fullText = when (provider) {
@@ -1412,6 +1449,9 @@ class AIEngine(
                                 messages = buildGeminiMessages(history, userText),
                                 onDelta = { delta ->
                                     if (delta.isNotEmpty()) {
+                                        if (firstTokenMs == 0L) {
+                                            firstTokenMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                                        }
                                         emittedAnyDisplayOrSentence = true
                                         acc.append(delta)
                                         onPartialDisplay(acc.toString())
@@ -1442,6 +1482,9 @@ class AIEngine(
                                 messages = buildOpenAiMessages(history, userText),
                                 onDelta = { delta ->
                                     if (delta.isNotEmpty()) {
+                                        if (firstTokenMs == 0L) {
+                                            firstTokenMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                                        }
                                         emittedAnyDisplayOrSentence = true
                                         acc.append(delta)
                                         onPartialDisplay(acc.toString())
@@ -1479,6 +1522,9 @@ class AIEngine(
                                     messages = buildOpenAiMessages(history, userText),
                                     onDelta = { delta ->
                                         if (delta.isNotEmpty()) {
+                                            if (firstTokenMs == 0L) {
+                                                firstTokenMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                                            }
                                             emittedAnyDisplayOrSentence = true
                                             acc.append(delta)
                                             onPartialDisplay(acc.toString())
@@ -1525,6 +1571,9 @@ class AIEngine(
                                 messages = buildOpenAiMessages(history, userText),
                                 onDelta = { delta ->
                                     if (delta.isNotEmpty()) {
+                                        if (firstTokenMs == 0L) {
+                                            firstTokenMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                                        }
                                         emittedAnyDisplayOrSentence = true
                                         acc.append(delta)
                                         onPartialDisplay(acc.toString())
@@ -1562,6 +1611,9 @@ class AIEngine(
                                 messages = buildOpenAiMessages(history, userText),
                                 onDelta = { delta ->
                                     if (delta.isNotEmpty()) {
+                                        if (firstTokenMs == 0L) {
+                                            firstTokenMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                                        }
                                         emittedAnyDisplayOrSentence = true
                                         acc.append(delta)
                                         onPartialDisplay(acc.toString())
@@ -1591,6 +1643,7 @@ class AIEngine(
                 }
 
                 val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                val effectiveFirstTokenMs = if (firstTokenMs > 0L) firstTokenMs else latency
                 val usage = when (provider) {
                     AiProviderType.GEMINI -> geminiClient.lastUsageInfo
                     AiProviderType.GROQ -> groqClient.lastUsageInfo
@@ -1612,7 +1665,9 @@ class AIEngine(
                 _diagnostics.update {
                     it.copy(
                         lastUsedProvider = provider,
-                        failoverNotice = failoverNotice
+                        failoverNotice = failoverNotice,
+                        lastFirstTokenLatencyMs = effectiveFirstTokenMs,
+                        lastFullResponseLatencyMs = latency
                     )
                 }
                 return Result.success(cleanReply to provider)

@@ -185,7 +185,7 @@ data class AyraSettings(
     val ambientListeningEnabled: Boolean = false,
     val heyAyraWakeWordEnabled: Boolean = false,
     val lowEndModeOption: LowEndModeOption = LowEndModeOption.AUTO,
-    val interruptPolicy: InterruptPolicy = InterruptPolicy.EXPLICIT_STOP_ONLY
+    val interruptPolicy: InterruptPolicy = InterruptPolicy.ANY_SPEECH_INTERRUPTS
 ) {
     val assistantName: String get() = "AYRA AI"
 
@@ -412,9 +412,9 @@ class SettingsRepository(private val context: Context) {
         val style = runCatching { ResponseStyle.valueOf(styleName) }.getOrDefault(ResponseStyle.BALANCED)
         val lowEndName = prefs[Keys.LOW_END_MODE] ?: LowEndModeOption.AUTO.name
         val lowEndOpt = runCatching { LowEndModeOption.valueOf(lowEndName) }.getOrDefault(LowEndModeOption.AUTO)
-        val interruptName = prefs[Keys.INTERRUPT_POLICY] ?: InterruptPolicy.EXPLICIT_STOP_ONLY.name
+        val interruptName = prefs[Keys.INTERRUPT_POLICY] ?: InterruptPolicy.ANY_SPEECH_INTERRUPTS.name
         val interruptPolicy = runCatching { InterruptPolicy.valueOf(interruptName) }
-            .getOrDefault(InterruptPolicy.EXPLICIT_STOP_ONLY)
+            .getOrDefault(InterruptPolicy.ANY_SPEECH_INTERRUPTS)
         val savedName = prefs[Keys.USER_NAME].orEmpty().trim()
         val onboardingDone = prefs[Keys.ONBOARDING_DONE] ?: savedName.isNotBlank()
 
