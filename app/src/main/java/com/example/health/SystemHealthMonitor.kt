@@ -56,7 +56,8 @@ data class SubsystemCheckResult(
     val status: SubsystemHealthStatus,
     val detailBn: String,
     val fixHintBn: String = "",
-    val settingsIntentKind: PermissionKind? = null
+    val settingsIntentKind: PermissionKind? = null,
+    val errorId: String = ""
 )
 
 data class DiagnosticLogEntry(
@@ -146,14 +147,16 @@ class SystemHealthMonitor(
                 status = SubsystemHealthStatus.ERROR,
                 detailBn = "মাইক্রোফোন অনুমতি বন্ধ আছে, তাই AYRA কথা শুনতে পারছে না।",
                 fixHintBn = "অনুমতি ট্যাব থেকে মাইক্রোফোন চালু করো।",
-                settingsIntentKind = PermissionKind.RUNTIME
+                settingsIntentKind = PermissionKind.RUNTIME,
+                errorId = "ERR_MIC_PERMISSION_01"
             )
             audioDiag.osMicPrivacyBlocked -> SubsystemCheckResult(
                 id = "mic",
                 titleBn = "মাইক্রোফোন ও প্রাইভেসি",
                 status = SubsystemHealthStatus.ERROR,
                 detailBn = "অ্যান্ড্রয়েড সিস্টেমের Microphone Privacy Toggle অথবা সিস্টেম মাইক মিউট চালু আছে।",
-                fixHintBn = "ফোনের Quick Settings থেকে Mic Access চালু করো।"
+                fixHintBn = "ফোনের Quick Settings থেকে Mic Access চালু করো।",
+                errorId = "ERR_MIC_PRIVACY_02"
             )
             else -> SubsystemCheckResult(
                 id = "mic",
@@ -254,12 +257,23 @@ class SystemHealthMonitor(
         val openRouterSlot = diag.providerStatuses[AiProviderType.OPENROUTER]
         checks += evaluateProviderCheck(
             id = "openrouter",
-            title = "OpenRouter AI",
+            title = "Primary OpenRouter AI",
             configured = aiEngine.openAiCompatClient.isConfigured(AiProviderType.OPENROUTER),
             enabled = settings.openRouterEnabled,
             modelId = settings.openRouterModelId.ifBlank { openRouterSlot?.selectedModel.orEmpty() },
             health = openRouterSlot?.health ?: ProviderHealthStatus.Unconfigured,
             lastError = openRouterSlot?.lastError
+        )
+
+        // 6B. Independent Backup OpenRouter AI Status
+        checks += evaluateProviderCheck(
+            id = "backup_openrouter",
+            title = "Backup OpenRouter AI",
+            configured = aiEngine.openAiCompatClient.isBackupOpenRouterConfigured(),
+            enabled = settings.openRouterBackupKeyEnabled,
+            modelId = settings.openRouterBackupKeyModelId.ifBlank { diag.openRouterBackupSelectedModel },
+            health = diag.openRouterBackupHealth,
+            lastError = diag.openRouterBackupLastError
         )
 
         // 7. Cartesia AI Status
@@ -732,7 +746,9 @@ class SystemHealthMonitor(
                 titleBn = title,
                 status = if (id == "gemini") SubsystemHealthStatus.WARNING else SubsystemHealthStatus.ERROR,
                 detailBn = "সমস্যা: ${safeErr.ifBlank { (health as? ProviderHealthStatus.Failed)?.error.orEmpty() }}" +
-                    if (modelId.isNotBlank()) " (মডেল: $modelId)" else ""
+                    if (modelId.isNotBlank()) " (মডেল: $modelId)" else "",
+                fixHintBn = "সেটিংস থেকে API Key, মডেল বা ব্যালেন্স পরীক্ষা করুন।",
+                errorId = "ERR_${id.uppercase()}"
             )
             modelId.isNotBlank() -> SubsystemCheckResult(
                 id = id,
@@ -744,7 +760,9 @@ class SystemHealthMonitor(
                 id = id,
                 titleBn = title,
                 status = SubsystemHealthStatus.WARNING,
-                detailBn = "API Key সংযুক্ত আছে, কিন্তু সক্রিয় মডেল নির্বাচিত নয়।"
+                detailBn = "API Key সংযুক্ত আছে, কিন্তু সক্রিয় মডেল নির্বাচিত নয়।",
+                fixHintBn = "Model Picker থেকে একটি মডেল নির্বাচন করুন।",
+                errorId = "WARN_${id.uppercase()}_MODEL"
             )
         }
     }

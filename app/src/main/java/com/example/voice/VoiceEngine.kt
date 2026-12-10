@@ -162,6 +162,14 @@ class VoiceEngine(
         private set
 
     @Volatile
+    var activeTtsSpokenText: String = ""
+        private set
+
+    @Volatile
+    var lastTtsFinishedAtMs: Long = 0L
+        private set
+
+    @Volatile
     private var firstAudioReportedForTurn: Boolean = false
 
     fun setPlaybackDucked(ducked: Boolean) {
@@ -269,6 +277,8 @@ class VoiceEngine(
 
         val stillPending = activeNativeUtteranceDeferreds.isNotEmpty() || isStreamingSessionActive
         if (!stillPending) {
+            activeTtsSpokenText = ""
+            lastTtsFinishedAtMs = System.currentTimeMillis()
             _state.update { current ->
                 if (current is VoiceUiState.Speaking) VoiceUiState.Idle else current
             }
@@ -383,6 +393,9 @@ class VoiceEngine(
             AudioSessionDiagnostics.recordDuplicateSessionPrevented()
             onFinalSpeechResult = onResult
             return
+        }
+        if (forceRestart && pendingRecoveryStartMs == 0L) {
+            markRecoveryCycleStarted()
         }
 
         val envCheck = AudioSessionDiagnostics.refreshEnvironmentChecks(context)
@@ -548,7 +561,7 @@ class VoiceEngine(
                 if (speechEndReceived) {
                     delay(4200L)
                     if (speechEndReceived) {
-                        val salvaged = lastNonBlankPartial.trim()
+                        val salvaged = LiveTranscriptProcessor.processFinal(lastNonBlankPartial)
                         Log.w(TAG, "SpeechRecognizer stalled after onEndOfSpeech; salvaged='$salvaged'")
                         speechEndReceived = false
                         isRecognitionActive = false
@@ -692,6 +705,7 @@ class VoiceEngine(
         val preview = cleanText.take(80)
 
         lastSpeakRequestedAtMs = System.currentTimeMillis()
+        activeTtsSpokenText = cleanText
         firstAudioReportedForTurn = false
         setPlaybackDucked(false)
 
@@ -727,6 +741,8 @@ class VoiceEngine(
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             if (elRes.isSuccess) {
+                                activeTtsSpokenText = ""
+                                lastTtsFinishedAtMs = System.currentTimeMillis()
                                 AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "IDLE")
                                 sessionState?.pulseLipSyncFrame(LipSyncFrame())
                                 _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
@@ -770,6 +786,8 @@ class VoiceEngine(
                                 onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
                             )
                             if (streamRes.isSuccess) {
+                                activeTtsSpokenText = ""
+                                lastTtsFinishedAtMs = System.currentTimeMillis()
                                 AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "IDLE")
                                 sessionState?.pulseLipSyncFrame(LipSyncFrame())
                                 _state.update { if (it is VoiceUiState.Speaking) VoiceUiState.Idle else it }
@@ -1025,6 +1043,8 @@ class VoiceEngine(
                 AudioSessionDiagnostics.recordOutputState(AudioOutputState.INTERRUPTED, "INTERRUPTED")
             } finally {
                 isStreamingSessionActive = false
+                activeTtsSpokenText = ""
+                lastTtsFinishedAtMs = System.currentTimeMillis()
                 cartesiaClient.finishStreamingAudioSession(openTrack)
                 streamingAudioTrack = null
                 AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "IDLE")
@@ -1042,6 +1062,7 @@ class VoiceEngine(
     fun enqueueStreamingSentence(sentence: String) {
         val clean = sanitizeSpeechText(sentence)
         if (clean.isNotBlank()) {
+            activeTtsSpokenText = (activeTtsSpokenText + " " + clean).trim().takeLast(320)
             streamingQueueChannel?.trySend(clean)
         }
     }
@@ -1103,6 +1124,8 @@ class VoiceEngine(
     fun stopSpeaking() {
         streamingSessionEpoch.incrementAndGet()
         isStreamingSessionActive = false
+        activeTtsSpokenText = ""
+        lastTtsFinishedAtMs = System.currentTimeMillis()
         streamingQueueChannel?.close()
         streamingQueueChannel = null
         streamingConsumerJob?.cancel()
@@ -1151,7 +1174,7 @@ class VoiceEngine(
             val recStart = pendingRecoveryStartMs
             if (recStart > 0L) {
                 pendingRecoveryStartMs = 0L
-                val latency = (System.currentTimeMillis() - recStart).coerceAtLeast(0L)
+                val latency = (System.currentTimeMillis() - recStart).coerceAtLeast(1L)
                 AudioSessionDiagnostics.recordRecoverySuccess(latency)
             } else {
                 AudioSessionDiagnostics.recordInputState(AudioInputState.LISTENING, "READY_FOR_SPEECH")
@@ -1168,6 +1191,7 @@ class VoiceEngine(
 
         override fun onRmsChanged(rmsdB: Float) {
             val currentPartial = (_state.value as? VoiceUiState.Listening)?.partialText.orEmpty()
+                .ifBlank { lastNonBlankPartial }
             _state.update { current ->
                 if (current is VoiceUiState.Listening) current.copy(rmsDb = rmsdB) else current
             }
@@ -1212,7 +1236,7 @@ class VoiceEngine(
             }
 
             // On Nokia C30 / Android 11, Google STT sometimes emits NO_MATCH/TIMEOUT even though a valid partial exists
-            val salvagedPartial = lastNonBlankPartial.trim()
+            val salvagedPartial = LiveTranscriptProcessor.processFinal(lastNonBlankPartial)
             if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
                 salvagedPartial.length >= 2
             ) {
@@ -1278,7 +1302,7 @@ class VoiceEngine(
 
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val primary = matches?.firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
-            val best = deduplicateIncrementalTranscript(
+            val best = LiveTranscriptProcessor.processFinal(
                 primary.ifBlank { lastNonBlankPartial }
             )
             lastNonBlankPartial = ""
@@ -1309,7 +1333,7 @@ class VoiceEngine(
                 ?.firstOrNull { !it.isNullOrBlank() }
                 ?.trim()
                 .orEmpty()
-            val cleanPartial = deduplicateIncrementalTranscript(rawPartial)
+            val cleanPartial = LiveTranscriptProcessor.processPartial(rawPartial)
             if (cleanPartial.isNotBlank()) {
                 lastNonBlankPartial = cleanPartial
                 val lastRms = (_state.value as? VoiceUiState.Listening)?.rmsDb ?: 0f
@@ -1359,7 +1383,7 @@ class VoiceEngine(
         )
 
         fun deduplicateIncrementalTranscript(raw: String): String {
-            return AssistantSessionStateHolder.normalizePartialTranscript(raw)
+            return LiveTranscriptProcessor.processPartial(raw)
         }
 
         fun normalizeBrandPronunciation(text: String): String {
@@ -1368,6 +1392,19 @@ class VoiceEngine(
                 .replace(AYRA_SPOKEN_REGEX, "আয়রা")
                 .replace(AYRA_BAD_BENGALI_REGEX, "আয়রা")
                 .replace("আয়রা", "আয়রা")
+        }
+
+        fun isLikelyOwnTtsEcho(captured: String, activeTtsText: String): Boolean {
+            val cleanCaptured = captured.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+            val cleanTts = activeTtsText.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+            if (cleanCaptured.length < 3 || cleanTts.length < 3) return false
+            if (isExplicitInterruptPhrase(cleanCaptured)) return false
+            if (cleanCaptured.length >= 6 && cleanTts.contains(cleanCaptured)) return true
+            val capTokens = cleanCaptured.split(' ').filter { it.length >= 2 }.toSet()
+            val ttsTokens = cleanTts.split(' ').filter { it.length >= 2 }.toSet()
+            if (capTokens.isEmpty() || ttsTokens.isEmpty()) return false
+            val hits = capTokens.count { it in ttsTokens }
+            return hits.toFloat() / capTokens.size.toFloat() >= 0.65f
         }
 
         fun isExplicitInterruptPhrase(input: String): Boolean {

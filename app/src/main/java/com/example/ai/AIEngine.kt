@@ -144,6 +144,16 @@ data class AiProviderDiagnostics(
     val openRouterModelInfos: List<OpenRouterModelInfo> = emptyList(),
     val openRouterHasPositiveBalance: Boolean = false,
 
+    val openRouterBackupHealth: ProviderHealthStatus = ProviderHealthStatus.Unconfigured,
+    val openRouterBackupSelectedModel: String = "",
+    val openRouterBackupAvailableModels: List<String> = emptyList(),
+    val openRouterBackupModelInfos: List<OpenRouterModelInfo> = emptyList(),
+    val openRouterBackupHasPositiveBalance: Boolean = false,
+    val openRouterBackupLastTestedAt: Long? = null,
+    val openRouterBackupLastError: String? = null,
+    val openRouterBackupUsageOrCredits: String = OpenAiCompatibleProviderClient.NO_QUOTA_INFO_BN,
+    val activeRespondingAiRole: RespondingAiRole = RespondingAiRole.PRIMARY,
+
     val lastUsedProvider: AiProviderType? = null,
     val lastAiTestAt: Long? = null,
     val failoverNotice: String? = null,
@@ -168,14 +178,16 @@ class AIEngine(
     val groqClient: GroqClient = GroqClient(),
     val optionalClient: UniversalOptionalAiClient = UniversalOptionalAiClient(),
     val openAiCompatClient: OpenAiCompatibleProviderClient = OpenAiCompatibleProviderClient(),
-    val providerManager: MultiAiProviderManager = MultiAiProviderManager()
+    val providerManager: MultiAiProviderManager = MultiAiProviderManager(),
+    val arbitrationController: DualAiArbitrationController = DualAiArbitrationController()
 ) {
 
     private val _diagnostics = MutableStateFlow(
         AiProviderDiagnostics(
             geminiHealth = if (geminiClient.isConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured,
             groqHealth = if (groqClient.isConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured,
-            optionalHealth = if (optionalClient.isConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured
+            optionalHealth = if (optionalClient.isConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured,
+            openRouterBackupHealth = if (openAiCompatClient.isBackupOpenRouterConfigured()) ProviderHealthStatus.Ready else ProviderHealthStatus.Unconfigured
         )
     )
     val diagnostics: StateFlow<AiProviderDiagnostics> = _diagnostics.asStateFlow()
@@ -311,6 +323,33 @@ class AIEngine(
                 openRouterModelInfos = current.openRouterModelInfos.ifEmpty {
                     val freeSet = settings.openRouterFreeModels.toSet()
                     settings.openRouterAvailableModels.map { id ->
+                        OpenRouterModelInfo(
+                            id = id,
+                            name = id,
+                            isFree = id in freeSet || OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, id),
+                            supportsToolCalling = OpenAiCompatibleProviderClient.isModelToolCapable(AiProviderType.OPENROUTER, id)
+                        )
+                    }
+                },
+                openRouterBackupHealth = run {
+                    val backupHasKey = openAiCompatClient.isBackupOpenRouterConfigured()
+                    when {
+                        !backupHasKey -> ProviderHealthStatus.Unconfigured
+                        current.openRouterBackupHealth is ProviderHealthStatus.Failed -> current.openRouterBackupHealth
+                        settings.openRouterBackupKeyModelId.isNotBlank() && settings.openRouterBackupKeyConnectedMeta ->
+                            ProviderHealthStatus.Connected("Backup OpenRouter (${settings.openRouterBackupKeyModelId})")
+                        else -> ProviderHealthStatus.Ready
+                    }
+                },
+                openRouterBackupSelectedModel = if (openAiCompatClient.isBackupOpenRouterConfigured()) {
+                    settings.openRouterBackupKeyModelId
+                } else "",
+                openRouterBackupAvailableModels = if (openAiCompatClient.isBackupOpenRouterConfigured()) {
+                    current.openRouterBackupAvailableModels.ifEmpty { settings.openRouterBackupKeyAvailableModels }
+                } else emptyList(),
+                openRouterBackupModelInfos = current.openRouterBackupModelInfos.ifEmpty {
+                    val freeSet = settings.openRouterBackupKeyFreeModels.toSet()
+                    settings.openRouterBackupKeyAvailableModels.map { id ->
                         OpenRouterModelInfo(
                             id = id,
                             name = id,
@@ -1065,12 +1104,150 @@ class AIEngine(
         }
     }
 
+    // =========================================================================
+    // 5. Independent Backup OpenRouter AI Slot (Second API Key + Second Model)
+    // =========================================================================
+    suspend fun connectBackupOpenRouter(
+        apiKeyOverride: String? = null,
+        preferredModelId: String = ""
+    ): Result<DedicatedProviderConnectionResult> {
+        _diagnostics.update {
+            it.copy(openRouterBackupHealth = ProviderHealthStatus.Checking, openRouterBackupLastError = null)
+        }
+        val res = openAiCompatClient.connectAndDetectBackupOpenRouter(
+            apiKeyOverride = apiKeyOverride,
+            preferredModel = preferredModelId
+        )
+        return res.fold(
+            onSuccess = { conn ->
+                _diagnostics.update { cur ->
+                    cur.copy(
+                        openRouterBackupHealth = ProviderHealthStatus.Connected("Backup OpenRouter (${conn.selectedModel})"),
+                        openRouterBackupSelectedModel = conn.selectedModel,
+                        openRouterBackupAvailableModels = conn.availableModels,
+                        openRouterBackupModelInfos = conn.openRouterModels.ifEmpty { cur.openRouterBackupModelInfos },
+                        openRouterBackupHasPositiveBalance = conn.openRouterKeyStatus?.hasPositiveBalance ?: cur.openRouterBackupHasPositiveBalance,
+                        openRouterBackupLastTestedAt = conn.testedAtMs,
+                        openRouterBackupLastError = null,
+                        openRouterBackupUsageOrCredits = conn.usageOrCredits,
+                        lastAiTestAt = conn.testedAtMs
+                    )
+                }
+                Result.success(conn)
+            },
+            onFailure = { err ->
+                val safeMsg = sanitizeAgainstAllKeys(err.localizedMessage ?: "Backup OpenRouter সংযোগ ব্যর্থ হয়েছে।", apiKeyOverride.orEmpty())
+                val now = System.currentTimeMillis()
+                _diagnostics.update { cur ->
+                    cur.copy(
+                        openRouterBackupHealth = ProviderHealthStatus.Failed(safeMsg),
+                        openRouterBackupLastTestedAt = now,
+                        openRouterBackupLastError = safeMsg,
+                        lastAiTestAt = now
+                    )
+                }
+                Result.failure(IllegalStateException(safeMsg))
+            }
+        )
+    }
+
+    suspend fun refreshBackupOpenRouterModels(preferredModel: String = ""): Result<List<String>> {
+        if (!openAiCompatClient.isBackupOpenRouterConfigured()) {
+            return Result.failure(IllegalStateException("Backup OpenRouter API Key সংযুক্ত নেই।"))
+        }
+        val res = openAiCompatClient.fetchBackupOpenRouterModelsDetailed()
+        return res.map { infos ->
+            val list = infos.map { it.id }
+            val keyStatus = openAiCompatClient.queryBackupOpenRouterKeyStatus()
+            if (list.isNotEmpty()) {
+                val pool = if (preferredModel.isBlank() && keyStatus?.hasPositiveBalance != true) {
+                    list.filter { OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, it) }.ifEmpty { list }
+                } else list
+                val chosen = OpenAiCompatibleProviderClient.selectBestModel(AiProviderType.OPENROUTER, pool, preferredModel)
+                _diagnostics.update { cur ->
+                    cur.copy(
+                        openRouterBackupSelectedModel = chosen,
+                        openRouterBackupAvailableModels = list,
+                        openRouterBackupModelInfos = infos,
+                        openRouterBackupHasPositiveBalance = keyStatus?.hasPositiveBalance ?: cur.openRouterBackupHasPositiveBalance,
+                        openRouterBackupUsageOrCredits = keyStatus?.usageSummary ?: cur.openRouterBackupUsageOrCredits,
+                        openRouterBackupLastTestedAt = System.currentTimeMillis(),
+                        openRouterBackupLastError = null
+                    )
+                }
+            }
+            list
+        }.onFailure { err ->
+            val safe = sanitizeAgainstAllKeys(err.localizedMessage.orEmpty())
+            _diagnostics.update { it.copy(openRouterBackupLastError = safe) }
+        }
+    }
+
+    suspend fun testBackupOpenRouterConnection(settings: AyraSettings): Result<String> {
+        if (!openAiCompatClient.isBackupOpenRouterConfigured()) {
+            val msg = "Backup OpenRouter API Key সংযুক্ত নেই।"
+            _diagnostics.update { it.copy(openRouterBackupHealth = ProviderHealthStatus.Unconfigured, openRouterBackupLastError = msg) }
+            return Result.failure(IllegalStateException(msg))
+        }
+        val preferred = settings.openRouterBackupKeyModelId.trim().ifBlank { _diagnostics.value.openRouterBackupSelectedModel }
+        return connectBackupOpenRouter(preferredModelId = preferred).map { conn ->
+            "Backup OpenRouter সংযুক্ত: ${conn.selectedModel} (${conn.latencyMs}ms)"
+        }
+    }
+
+    fun disconnectBackupOpenRouter() {
+        _diagnostics.update {
+            it.copy(
+                openRouterBackupHealth = ProviderHealthStatus.Unconfigured,
+                openRouterBackupSelectedModel = "",
+                openRouterBackupAvailableModels = emptyList(),
+                openRouterBackupModelInfos = emptyList(),
+                openRouterBackupHasPositiveBalance = false,
+                openRouterBackupLastError = null,
+                openRouterBackupUsageOrCredits = OpenAiCompatibleProviderClient.NO_QUOTA_INFO_BN
+            )
+        }
+    }
+
+    fun selectBackupOpenRouterModelDiagnostics(modelId: String) {
+        _diagnostics.update { cur ->
+            val updated = if (cur.openRouterBackupHealth is ProviderHealthStatus.Connected) {
+                ProviderHealthStatus.Connected("Backup OpenRouter ($modelId)")
+            } else cur.openRouterBackupHealth
+            cur.copy(openRouterBackupHealth = updated, openRouterBackupSelectedModel = modelId)
+        }
+    }
+
+    suspend fun probeBackupOpenRouterModel(modelId: String, settings: AyraSettings): Result<String> {
+        val clean = modelId.trim()
+        if (clean.isBlank()) return Result.failure(IllegalArgumentException("মডেল নাম খালি।"))
+        if (OpenAiCompatibleProviderClient.hasFreeTierConstraintConflict(
+                provider = AiProviderType.OPENROUTER,
+                currentModelId = settings.openRouterBackupKeyModelId,
+                candidateModelId = clean,
+                paidSwitchApproved = settings.openRouterBackupKeyPaidSwitchApproved,
+                hasPositiveBalance = _diagnostics.value.openRouterBackupHasPositiveBalance
+            )
+        ) {
+            return Result.failure(IllegalStateException("Backup OpenRouter-এ ফ্রি থেকে পেইড মডেলে পরিবর্তনের আগে নিশ্চিত করুন।"))
+        }
+        return connectBackupOpenRouter(preferredModelId = clean).map { it.selectedModel }
+    }
+
+    fun isBackupOpenRouterReady(settings: AyraSettings): Boolean {
+        val model = settings.openRouterBackupKeyModelId.trim().ifBlank { _diagnostics.value.openRouterBackupSelectedModel }
+        return settings.openRouterBackupKeyEnabled &&
+            openAiCompatClient.isBackupOpenRouterConfigured() &&
+            model.isNotBlank()
+    }
+
     private fun sanitizeAgainstAllKeys(raw: String, extraKey: String = ""): String {
         val keys = buildList {
             if (extraKey.isNotBlank()) add(extraKey)
             add(geminiClient.configuredApiKey())
             add(groqClient.configuredApiKey())
             add(optionalClient.configuredApiKey())
+            add(openAiCompatClient.configuredBackupOpenRouterKey())
             AiProviderType.DEDICATED_SIX.forEach { p ->
                 if (p != AiProviderType.GEMINI && p != AiProviderType.GROQ) {
                     add(openAiCompatClient.configuredApiKey(p))
@@ -1223,6 +1400,9 @@ class AIEngine(
 
             DIRECT & CONCISE CONVERSATIONAL NATURALNESS (MANDATORY):
             - NEVER use repetitive filler phrases like "হে বস", "হ্যালো বস", "বস", "আর কিছু লাগবে?", "কোনো প্রশ্ন থাকলে বলো", or "আমি সবসময় তোমার পাশে আছি"!
+            - NEVER mention your developer's name ("আমার ডেভেলপার শাহী...") unprompted unless the user explicitly asks who built/created you!
+            - Keep app/screen action confirmations ultra-short and natural (e.g., "YouTube খুলছি।", "নিচে স্ক্রল করছি।").
+            - If a voice input is garbled, noisy, or incomprehensible, respond briefly: "দুঃখিত, আমি বুঝতে পারছি না। আরেকবার বলবে?"
             - NEVER add unrequested greetings or closing prompts unless the user specifically greets you or asks a question requiring follow-up.
             - Match length strictly to intent:
               * Short factual query (e.g., "বাংলাদেশের রাজধানী কোথায়?") -> Direct answer only (e.g., "ঢাকা।").
@@ -1405,6 +1585,217 @@ class AIEngine(
             }
         }
         return lastError ?: AiTurnOutcome.Error("এই মুহূর্তে কোনো AI প্রোভাইডার থেকে উত্তর পাওয়া যায়নি।")
+    }
+
+    /**
+     * Dual OpenRouter AI Arbitrated Plan Execution:
+     * - Primary AI answers first unless `preferBackupAi = true` or Primary fails/times out.
+     * - Full conversation history & memories are preserved seamlessly across switch.
+     */
+    suspend fun processTurnArbitrated(
+        userText: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntity>,
+        settings: AyraSettings,
+        requiresToolCalling: Boolean = true,
+        preferBackupAi: Boolean = false,
+        actionId: String = arbitrationController.createActionId()
+    ): DualAiTurnResult {
+        val backupReady = isBackupOpenRouterReady(settings)
+        val result = arbitrationController.arbitratePlanTurn(
+            hasBackupReady = backupReady,
+            preferBackupAi = preferBackupAi,
+            actionId = actionId,
+            runPrimary = { processTurn(userText, history, memories, settings, requiresToolCalling) },
+            runBackup = { runBackupOpenRouterTurnPlan(userText, history, memories, settings) }
+        )
+        _diagnostics.update { cur ->
+            cur.copy(
+                activeRespondingAiRole = result.respondingRole,
+                failoverNotice = if (result.failoverTriggered && result.outcome is AiTurnOutcome.PlanSuccess) {
+                    "Primary AI ব্যর্থ হওয়ায় Backup AI দিয়ে উত্তর দেওয়া হয়েছে।"
+                } else cur.failoverNotice
+            )
+        }
+        return result
+    }
+
+    private suspend fun runBackupOpenRouterTurnPlan(
+        userText: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntity>,
+        settings: AyraSettings
+    ): AiTurnOutcome {
+        val backupKey = openAiCompatClient.configuredBackupOpenRouterKey()
+        if (backupKey.isBlank()) {
+            return AiTurnOutcome.Error("Backup OpenRouter API Key সংযুক্ত নেই।", isAppCheckOrConfig = true)
+        }
+        val modelId = settings.openRouterBackupKeyModelId.trim()
+            .ifBlank { _diagnostics.value.openRouterBackupSelectedModel.trim() }
+        if (modelId.isBlank()) {
+            return AiTurnOutcome.Error("Backup OpenRouter মডেল নির্ধারিত নেই।", isAppCheckOrConfig = true)
+        }
+        val sysText = buildSystemPromptText(settings, memories, extraJsonInstruction = true)
+        return try {
+            val startedAt = System.currentTimeMillis()
+            val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                openAiCompatClient.requestStructuredJson(
+                    provider = AiProviderType.OPENROUTER,
+                    modelId = modelId,
+                    systemPrompt = sysText,
+                    messages = buildOpenAiMessages(history, userText),
+                    apiKeyOverride = backupKey
+                )
+            }
+            res.fold(
+                onSuccess = { (jsonStr, usage) ->
+                    val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                    val parsed = parseTurnPlanJson(jsonStr, settings, AiProviderType.OPENROUTER)
+                    if (parsed is AiTurnOutcome.PlanSuccess) {
+                        _diagnostics.update {
+                            it.copy(
+                                openRouterBackupHealth = ProviderHealthStatus.Connected("Backup OpenRouter ($modelId)"),
+                                openRouterBackupSelectedModel = modelId,
+                                openRouterBackupLastError = null,
+                                openRouterBackupUsageOrCredits = usage,
+                                lastFirstTokenLatencyMs = latency,
+                                lastFullResponseLatencyMs = latency
+                            )
+                        }
+                    }
+                    parsed
+                },
+                onFailure = { err ->
+                    val classified = classifyError(err)
+                    _diagnostics.update {
+                        it.copy(
+                            openRouterBackupHealth = ProviderHealthStatus.Failed(classified.message),
+                            openRouterBackupLastError = classified.message
+                        )
+                    }
+                    classified
+                }
+            )
+        } catch (_: TimeoutCancellationException) {
+            val err = "Backup OpenRouter ($modelId) উত্তর দিতে সময় বেশি নিয়েছে।"
+            _diagnostics.update { it.copy(openRouterBackupHealth = ProviderHealthStatus.Failed(err), openRouterBackupLastError = err) }
+            AiTurnOutcome.Error(err)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val classified = classifyError(e)
+            _diagnostics.update { it.copy(openRouterBackupHealth = ProviderHealthStatus.Failed(classified.message), openRouterBackupLastError = classified.message) }
+            classified
+        }
+    }
+
+    suspend fun streamConversationalReplyArbitrated(
+        userText: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntity>,
+        settings: AyraSettings,
+        preferBackupAi: Boolean = false,
+        actionId: String = arbitrationController.createActionId(),
+        onPartialDisplay: (String) -> Unit,
+        onSentenceReady: suspend (String) -> Unit
+    ): DualAiStreamResult {
+        val backupReady = isBackupOpenRouterReady(settings)
+        val res = arbitrationController.arbitrateStreamingTurn(
+            hasBackupReady = backupReady,
+            preferBackupAi = preferBackupAi,
+            actionId = actionId,
+            runPrimary = {
+                streamConversationalReply(userText, history, memories, settings, onPartialDisplay, onSentenceReady)
+            },
+            runBackup = {
+                streamBackupOpenRouterReply(userText, history, memories, settings, onPartialDisplay, onSentenceReady)
+            }
+        )
+        _diagnostics.update { cur ->
+            cur.copy(
+                activeRespondingAiRole = res.respondingRole,
+                failoverNotice = if (res.failoverTriggered && res.result.isSuccess) {
+                    "Primary AI ব্যর্থ হওয়ায় Backup AI দিয়ে উত্তর দেওয়া হয়েছে।"
+                } else cur.failoverNotice
+            )
+        }
+        return res
+    }
+
+    private suspend fun streamBackupOpenRouterReply(
+        userText: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntity>,
+        settings: AyraSettings,
+        onPartialDisplay: (String) -> Unit,
+        onSentenceReady: suspend (String) -> Unit
+    ): Result<Pair<String, AiProviderType>> {
+        val backupKey = openAiCompatClient.configuredBackupOpenRouterKey()
+        val modelId = settings.openRouterBackupKeyModelId.trim()
+            .ifBlank { _diagnostics.value.openRouterBackupSelectedModel.trim() }
+        if (backupKey.isBlank() || modelId.isBlank()) {
+            return Result.failure(IllegalStateException("Backup OpenRouter সংযুক্ত নেই।"))
+        }
+        val sysText = buildSystemPromptText(settings, memories, extraJsonInstruction = false)
+        val splitter = SentenceStreamSplitter()
+        val acc = StringBuilder()
+        var emitted = false
+        val startedAt = System.currentTimeMillis()
+        var firstTokenMs = 0L
+        return try {
+            val res = withTimeout(FALLBACK_TIMEOUT_MS) {
+                openAiCompatClient.streamChatCompletion(
+                    provider = AiProviderType.OPENROUTER,
+                    modelId = modelId,
+                    systemPrompt = sysText,
+                    messages = buildOpenAiMessages(history, userText),
+                    apiKeyOverride = backupKey,
+                    onDelta = { delta ->
+                        if (delta.isNotEmpty()) {
+                            if (firstTokenMs == 0L) firstTokenMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                            emitted = true
+                            acc.append(delta)
+                            onPartialDisplay(acc.toString())
+                            splitter.append(delta).forEach { onSentenceReady(it) }
+                        }
+                    }
+                )
+            }
+            val (out, usage) = res.getOrThrow()
+            val trailing = splitter.flushRemaining()
+            if (trailing.isNotBlank()) {
+                emitted = true
+                onSentenceReady(trailing)
+            }
+            val latency = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            val cleanReply = sanitizeAssistantReplyText(
+                raw = if (containsBengaliScript(out)) out.trim() else translateToBengaliIfNeeded(out, settings),
+                userQuery = userText
+            )
+            _diagnostics.update {
+                it.copy(
+                    openRouterBackupHealth = ProviderHealthStatus.Connected("Backup OpenRouter ($modelId)"),
+                    openRouterBackupSelectedModel = modelId,
+                    openRouterBackupLastError = null,
+                    openRouterBackupUsageOrCredits = usage,
+                    lastFirstTokenLatencyMs = if (firstTokenMs > 0L) firstTokenMs else latency,
+                    lastFullResponseLatencyMs = latency
+                )
+            }
+            Result.success(cleanReply to AiProviderType.OPENROUTER)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val safeMsg = sanitizeAgainstAllKeys(e.localizedMessage ?: "Backup OpenRouter ব্যর্থ হয়েছে।")
+            _diagnostics.update {
+                it.copy(openRouterBackupHealth = ProviderHealthStatus.Failed(safeMsg), openRouterBackupLastError = safeMsg)
+            }
+            if (emitted || e is AlreadyStreamedException) {
+                Result.failure(AlreadyStreamedException(safeMsg))
+            } else {
+                Result.failure(IllegalStateException(safeMsg))
+            }
+        }
     }
 
     /**
@@ -2455,6 +2846,33 @@ class AIEngine(
                 "মডেল", "model", "আগের কাজ", "অসমাপ্ত", "resume", "নম্বর ভিডিও", "আপলোড", "upload"
             )
             return actionHints.none { it in lower }
+        }
+
+        fun sanitizeAssistantReplyText(raw: String, userQuery: String = ""): String {
+            var cleaned = raw.replace("**", "").trim()
+            val bannedPrefixes = listOf(
+                "হে বস,", "হে বস!", "হে বস।", "হে বস ",
+                "হ্যালো বস,", "হ্যালো বস!", "হ্যালো বস।", "হ্যালো বস ",
+                "হ্যালো বোস,", "হে বোস,"
+            )
+            bannedPrefixes.forEach { prefix ->
+                if (cleaned.startsWith(prefix)) {
+                    cleaned = cleaned.removePrefix(prefix).trimStart(' ', ',', '!', '।')
+                }
+            }
+            val bannedClosingPatterns = listOf(
+                Regex("\\s*(আর কিছু লাগবে\\??|আর কিছু করতে হবে\\??|আপনি কি আরও কিছু জানতে চান\\??|আর কোনো সাহায্য লাগবে\\??|কিছু বলার আছে\\??)\\s*$")
+            )
+            bannedClosingPatterns.forEach { pattern ->
+                cleaned = pattern.replace(cleaned, "").trim()
+            }
+            val queryLower = userQuery.lowercase()
+            val askedAboutDeveloper = "developer" in queryLower || "ডেভেলপার" in queryLower ||
+                "বানিয়ে" in queryLower || "বানাই" in queryLower || "তৈরি" in queryLower || "creator" in queryLower || "shahi" in queryLower || "শাহী" in queryLower
+            if (!askedAboutDeveloper && "আমার ডেভেলপার শাহী" in cleaned) {
+                cleaned = cleaned.replace(Regex("আমার ডেভেলপার শাহী[^।!?]*[।!?]?"), "").trim()
+            }
+            return cleaned.ifBlank { "আমি সাহায্য করতে প্রস্তুত।" }
         }
     }
 }

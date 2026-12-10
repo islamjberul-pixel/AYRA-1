@@ -101,7 +101,9 @@ import com.example.health.SystemHealthReport
 import com.example.session.VoiceCloneUiState
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
+import com.example.ui.components.BackupOpenRouterApiCard
 import com.example.ui.components.DedicatedProviderApiCard
+import com.example.ui.components.OpenRouterModelPickerDialog
 import com.example.ui.theme.AyraCyanHighlight
 import com.example.ui.theme.AyraError
 import com.example.ui.theme.AyraGlassBorder
@@ -262,6 +264,15 @@ fun SettingsBackendScreen(
     systemHealthReport: SystemHealthReport? = null,
     onRunSystemHealthCheck: (Boolean) -> Unit = {},
     onClearSystemDiagnostics: () -> Unit = {},
+    backupOpenRouterKeyMasked: String = "",
+    onUpdateBackupOpenRouterEnabled: (Boolean) -> Unit = {},
+    onSaveBackupOpenRouterKeyOnly: (String) -> Unit = {},
+    onConnectBackupOpenRouterApi: (String) -> Unit = {},
+    onTestBackupOpenRouterConnection: () -> Unit = {},
+    onRefreshBackupOpenRouterModels: () -> Unit = {},
+    onSelectBackupOpenRouterModel: (String, Boolean) -> Unit = { _, _ -> },
+    onDisconnectBackupOpenRouterApi: () -> Unit = {},
+    onOpenProductivity: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val uriHandler = LocalUriHandler.current
@@ -483,6 +494,13 @@ fun SettingsBackendScreen(
                                             value = "${check.status.labelBn} — ${check.detailBn}",
                                             valueColor = checkColor
                                         )
+                                        if (check.status == SubsystemHealthStatus.ERROR || check.status == SubsystemHealthStatus.WARNING) {
+                                            Text(
+                                                text = "Error ID: ${check.errorId.ifBlank { check.id.uppercase() }} • কারণ: ${check.detailBn} • সমাধান: ${check.fixHintBn}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = checkColor
+                                            )
+                                        }
                                     }
                                 }
                                 if (report.recentLogs.isNotEmpty()) {
@@ -612,7 +630,26 @@ fun SettingsBackendScreen(
                                 }
                             )
 
-                            // OpenRouter Intelligent Multi-Model Slots & Paid Protection
+                            // 1B. Backup OpenRouter AI (Independent 2nd Key + Model + Failover Arbitration)
+                            BackupOpenRouterApiCard(
+                                settings = settings,
+                                aiDiagnostics = aiDiagnostics,
+                                maskedSavedKey = backupOpenRouterKeyMasked,
+                                onToggleEnabled = onUpdateBackupOpenRouterEnabled,
+                                onSaveKeyOnly = onSaveBackupOpenRouterKeyOnly,
+                                onConnectOrTest = { typedKey ->
+                                    if (typedKey.isNotBlank()) {
+                                        onConnectBackupOpenRouterApi(typedKey)
+                                    } else {
+                                        onTestBackupOpenRouterConnection()
+                                    }
+                                },
+                                onDetectModels = onRefreshBackupOpenRouterModels,
+                                onSelectModel = onSelectBackupOpenRouterModel,
+                                onDisconnect = onDisconnectBackupOpenRouterApi
+                            )
+
+                            // OpenRouter Intelligent Failover Summary & Free-Tier Protection
                             Surface(
                                 color = AyraGraphiteElevated.copy(alpha = 0.72f),
                                 border = BorderStroke(1.dp, AyraCyanHighlight.copy(alpha = 0.35f)),
@@ -630,65 +667,16 @@ fun SettingsBackendScreen(
                                         style = MaterialTheme.typography.labelLarge,
                                         color = AyraCyanHighlight
                                     )
-                                    val availablePool = settings.openRouterAvailableModels
-                                    val freePool = settings.openRouterFreeModels
-                                    DashboardLine("Primary মডেল", settings.openRouterModelId.ifBlank { "অনির্বাচিত" })
-                                    DashboardLine("Secondary মডেল", settings.openRouterSecondaryModelId.ifBlank { "স্বয়ংক্রিয়" })
-                                    DashboardLine("Backup মডেল", settings.openRouterBackupModelId.ifBlank { "স্বয়ংক্রিয় (:free)" })
-                                    DashboardLine("উপলব্ধ Free মডেল", "${freePool.size}টি (মোট ${availablePool.size}টি)")
-
-                                    if (availablePool.size > 1) {
-                                        Text(
-                                            text = "দ্রুত Secondary মডেল নির্বাচন:",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            availablePool.filter { it != settings.openRouterModelId }.take(6).forEachIndexed { idx, candidate ->
-                                                FilterChip(
-                                                    selected = settings.openRouterSecondaryModelId == candidate,
-                                                    onClick = {
-                                                        val nextBackup = settings.openRouterBackupModelId
-                                                            .takeIf { it.isNotBlank() && it != candidate }
-                                                            ?: freePool.firstOrNull { it != settings.openRouterModelId && it != candidate }.orEmpty()
-                                                        onUpdateOpenRouterModelSlots(
-                                                            settings.openRouterModelId,
-                                                            candidate,
-                                                            nextBackup
-                                                        )
-                                                    },
-                                                    label = { Text("2nd: $candidate", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                                    modifier = Modifier.testTag("openrouter_secondary_chip_$idx")
-                                                )
-                                            }
-                                        }
-
-                                        val backupPool = freePool.ifEmpty { availablePool }
-                                            .filter { it != settings.openRouterModelId && it != settings.openRouterSecondaryModelId }
-                                        if (backupPool.isNotEmpty()) {
-                                            Text(
-                                                text = "দ্রুত Backup মডেল নির্বাচন (:free নিরাপদ ফলব্যাক):",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                backupPool.take(6).forEachIndexed { idx, candidate ->
-                                                    FilterChip(
-                                                        selected = settings.openRouterBackupModelId == candidate,
-                                                        onClick = {
-                                                            onUpdateOpenRouterModelSlots(
-                                                                settings.openRouterModelId,
-                                                                settings.openRouterSecondaryModelId,
-                                                                candidate
-                                                            )
-                                                        },
-                                                        label = { Text("3rd: $candidate", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                                        modifier = Modifier.testTag("openrouter_backup_chip_$idx")
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
+                                    DashboardLine("Primary AI মডেল", settings.openRouterModelId.ifBlank { "অনির্বাচিত" })
+                                    DashboardLine("Backup AI (Key 2) মডেল", settings.openRouterBackupKeyModelId.ifBlank { "অনির্বাচিত" })
+                                    DashboardLine(
+                                        "সক্রিয় উত্তরদাতা",
+                                        aiDiagnostics.activeRespondingAiRole.labelBn
+                                    )
+                                    DashboardLine(
+                                        "উপলব্ধ Free / মোট মডেল",
+                                        "${settings.openRouterFreeModels.size}টি / ${settings.openRouterAvailableModels.size}টি"
+                                    )
 
                                     SettingToggleRow(
                                         title = "Free মডেল ব্যর্থ হলে Paid মডেলে সুইচ অনুমোদন",
@@ -1757,6 +1745,16 @@ fun SettingsBackendScreen(
                                 Icon(Icons.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("ডেভেলপারের সাথে WhatsApp (01796103936)")
+                            }
+
+                            OutlinedButton(
+                                onClick = onOpenProductivity,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("open_productivity_button")
+                            ) {
+                                Text("নোট, রিমাইন্ডার ও স্মৃতি (কাজ) খুলুন")
                             }
                         }
                     }

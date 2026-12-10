@@ -63,11 +63,18 @@ private const val TAG = "FloatingOrbService"
 class FloatingOrbService : Service() {
 
     private var windowManager: WindowManager? = null
-    private var orbContainer: LinearLayout? = null
-    private var orbCanvasView: FloatingOrbCanvasView? = null
+    private var primaryOrbContainer: LinearLayout? = null
+    private var primaryOrbCanvasView: FloatingWaveformCanvasView? = null
+    private var primaryLayoutParams: WindowManager.LayoutParams? = null
+    private var primaryEdgeSnapAnimator: ValueAnimator? = null
+
+    private var backupOrbContainer: LinearLayout? = null
+    private var backupOrbCanvasView: FloatingWaveformCanvasView? = null
+    private var backupLayoutParams: WindowManager.LayoutParams? = null
+    private var backupEdgeSnapAnimator: ValueAnimator? = null
+
     private var isDestroyedBySystem: Boolean = false
-    private var layoutParams: WindowManager.LayoutParams? = null
-    private var edgeSnapAnimator: ValueAnimator? = null
+    private var overlayHiddenByUser: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -82,18 +89,28 @@ class FloatingOrbService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                overlayHiddenByUser = false
                 app?.assistantCoordinator?.endAssistantSession()
                 detachOrbOverlay()
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_HIDE_ORB -> {
+                // Hide floating waveforms ONLY without ending active voice conversation session
+                overlayHiddenByUser = true
                 app?.assistantCoordinator?.hideFloatingOrbOnly()
                 detachOrbOverlay()
+                val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
+                if (snap.isSessionActive && snap.phase != AssistantPhase.SHUTDOWN && !snap.shutdownComplete) {
+                    syncForegroundTypeAndNotification(snap)
+                    ensureSessionObserver(app)
+                    return START_STICKY
+                }
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_END_SESSION -> {
+                overlayHiddenByUser = false
                 app?.assistantCoordinator?.endAssistantSession()
                 detachOrbOverlay()
                 updateNotification(app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot())
@@ -130,7 +147,8 @@ class FloatingOrbService : Service() {
                 syncOrbVisibility(snap)
             }
             ACTION_TAP_TO_TALK -> {
-                handleTapToTalk(app)
+                val preferBackup = intent.getBooleanExtra(EXTRA_PREFER_BACKUP_AI, false)
+                handleTapToTalk(app, preferBackupAi = preferBackup)
             }
             ACTION_SYNC_SESSION -> {
                 val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
@@ -138,6 +156,7 @@ class FloatingOrbService : Service() {
                 syncOrbVisibility(snap)
             }
             else -> {
+                overlayHiddenByUser = false
                 val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
                 syncForegroundTypeAndNotification(snap)
                 syncOrbVisibility(snap)
@@ -149,7 +168,7 @@ class FloatingOrbService : Service() {
         return START_STICKY
     }
 
-    private fun handleTapToTalk(app: AYRAAIApplication?) {
+    private fun handleTapToTalk(app: AYRAAIApplication?, preferBackupAi: Boolean = false) {
         if (app == null) return
         val coordinator = app.assistantCoordinator
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -160,6 +179,7 @@ class FloatingOrbService : Service() {
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_START_LISTENING, true)
+                putExtra(EXTRA_PREFER_BACKUP_AI, preferBackupAi)
             }
             runCatching { startActivity(openIntent) }
             syncForegroundTypeAndNotification(coordinator.sessionState.snapshot.value)
@@ -167,20 +187,19 @@ class FloatingOrbService : Service() {
             return
         }
 
-        // Request microphone FGS type only when explicitly activated by user tap/long-press
         val micFgsOk = tryPromoteToMicrophoneForeground()
         if (!micFgsOk) {
-            // Android 14+ fallback: bring MainActivity to foreground so mic capture is permitted
             coordinator.sessionState.startSession()
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_START_LISTENING, true)
+                putExtra(EXTRA_PREFER_BACKUP_AI, preferBackupAi)
             }
             runCatching { startActivity(openIntent) }
             return
         }
 
-        coordinator.startVoiceSession(greetIfFirstTurn = true)
+        coordinator.startVoiceSession(greetIfFirstTurn = true, preferBackupAi = preferBackupAi)
         val snap = coordinator.sessionState.snapshot.value
         syncOrbVisibility(snap)
         updateNotification(snap)
@@ -202,7 +221,7 @@ class FloatingOrbService : Service() {
                 isSessionActive = true,
                 phase = AssistantPhase.LISTENING,
                 isMicrophoneLive = true,
-                statusText = "কথা বলুন"
+                statusText = "শুনছি"
             )
         )
         return try {
@@ -302,6 +321,7 @@ class FloatingOrbService : Service() {
 
         val talkIntent = Intent(this, FloatingOrbService::class.java).apply {
             action = ACTION_TAP_TO_TALK
+            putExtra(EXTRA_PREFER_BACKUP_AI, false)
         }
         val talkPending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             PendingIntent.getForegroundService(
@@ -319,27 +339,25 @@ class FloatingOrbService : Service() {
             )
         }
 
-        val secondaryAction = when {
-            snapshot.phase == AssistantPhase.PAUSED -> ACTION_RESUME_SESSION
-            snapshot.phase == AssistantPhase.SPEAKING -> ACTION_STOP_READING
-            snapshot.isTaskRunning -> ACTION_STOP_TASK
-            else -> ACTION_PAUSE_SESSION
+        val pauseIntent = Intent(this, FloatingOrbService::class.java).apply {
+            action = ACTION_PAUSE_SESSION
         }
-        val secondaryIntent = Intent(this, FloatingOrbService::class.java).apply {
-            action = secondaryAction
-        }
-        val secondaryPending = PendingIntent.getService(
+        val pausePending = PendingIntent.getService(
             this,
-            1005,
-            secondaryIntent,
+            1004,
+            pauseIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val secondaryLabel = when (secondaryAction) {
-            ACTION_RESUME_SESSION -> getString(R.string.orb_resume_action)
-            ACTION_STOP_READING -> getString(R.string.orb_stop_reading_action)
-            ACTION_STOP_TASK -> getString(R.string.orb_stop_task_action)
-            else -> getString(R.string.orb_pause_action)
+
+        val resumeIntent = Intent(this, FloatingOrbService::class.java).apply {
+            action = ACTION_RESUME_SESSION
         }
+        val resumePending = PendingIntent.getService(
+            this,
+            1005,
+            resumeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
         val stopIntent = Intent(this, FloatingOrbService::class.java).apply {
             action = ACTION_STOP
@@ -387,7 +405,8 @@ class FloatingOrbService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPending)
             .addAction(0, getString(R.string.orb_tap_to_talk_action), talkPending)
-            .addAction(0, secondaryLabel, secondaryPending)
+            .addAction(0, getString(R.string.orb_pause_action), pausePending)
+            .addAction(0, getString(R.string.orb_resume_action), resumePending)
             .addAction(0, getString(R.string.orb_stop_action), stopPending)
             .build()
     }
@@ -402,7 +421,8 @@ class FloatingOrbService : Service() {
     }
 
     private fun syncOrbVisibility(snapshot: AssistantSessionSnapshot) {
-        if (!snapshot.isSessionActive ||
+        if (overlayHiddenByUser ||
+            !snapshot.isSessionActive ||
             snapshot.phase == AssistantPhase.SHUTDOWN ||
             snapshot.shutdownComplete ||
             !Settings.canDrawOverlays(this)
@@ -410,23 +430,70 @@ class FloatingOrbService : Service() {
             detachOrbOverlay()
             return
         }
-        ensureOrbAttached()
-        orbCanvasView?.updateSnapshot(snapshot)
+        ensureOrbsAttached()
+        primaryOrbCanvasView?.updateSnapshot(snapshot)
+        backupOrbCanvasView?.updateSnapshot(snapshot)
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun ensureOrbAttached() {
-        if (orbContainer != null) return
+    private fun ensureOrbsAttached() {
         if (!Settings.canDrawOverlays(this)) return
-
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        windowManager = wm
+        val wm = (windowManager ?: getSystemService(Context.WINDOW_SERVICE) as WindowManager).also {
+            windowManager = it
+        }
         val metrics = resources.displayMetrics
         val density = metrics.density
         val orbSizePx = (66 * density).toInt()
         val edgeMarginPx = (12 * density).toInt()
-        val minTouchPx = (48 * density).toInt()
 
+        if (primaryOrbContainer == null) {
+            val attached = attachWaveformWindow(
+                wm = wm,
+                isBackupRole = false,
+                orbSizePx = orbSizePx,
+                edgeMarginPx = edgeMarginPx,
+                initialX = edgeMarginPx,
+                initialY = (200 * density).toInt(),
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels
+            )
+            if (attached != null) {
+                primaryOrbContainer = attached.first
+                primaryOrbCanvasView = attached.second
+                primaryLayoutParams = attached.third
+            }
+        }
+
+        if (backupOrbContainer == null) {
+            val rightX = (metrics.widthPixels - orbSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+            val attached = attachWaveformWindow(
+                wm = wm,
+                isBackupRole = true,
+                orbSizePx = orbSizePx,
+                edgeMarginPx = edgeMarginPx,
+                initialX = rightX,
+                initialY = (290 * density).toInt(),
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels
+            )
+            if (attached != null) {
+                backupOrbContainer = attached.first
+                backupOrbCanvasView = attached.second
+                backupLayoutParams = attached.third
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachWaveformWindow(
+        wm: WindowManager,
+        isBackupRole: Boolean,
+        orbSizePx: Int,
+        edgeMarginPx: Int,
+        initialX: Int,
+        initialY: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Triple<LinearLayout, FloatingWaveformCanvasView, WindowManager.LayoutParams>? {
         val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -442,8 +509,8 @@ class FloatingOrbService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = edgeMarginPx
-            y = (200 * density).toInt()
+            x = initialX
+            y = initialY
         }
 
         val container = LinearLayout(this).apply {
@@ -451,16 +518,20 @@ class FloatingOrbService : Service() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        val orbView = FloatingOrbCanvasView(this).apply {
-            contentDescription = "AYRA AI ভাসমান অর্ভ — ট্যাপ করে কথা বলুন, ডাবল ট্যাপে অ্যাপ খুলুন"
+        val waveformView = FloatingWaveformCanvasView(this, isBackupRole = isBackupRole).apply {
+            contentDescription = if (isBackupRole) {
+                "AYRA AI Backup ওয়েভফর্ম — ট্যাপ করে Backup AI-তে কথা বলুন"
+            } else {
+                "AYRA AI Primary ওয়েভফর্ম — ট্যাপ করে Primary AI-তে কথা বলুন"
+            }
             layoutParams = LinearLayout.LayoutParams(orbSizePx, orbSizePx)
         }
 
-        // Pure textless floating microphone orb: zero text labels & zero close buttons below the orb
-        container.addView(orbView)
+        // Pure textless floating waveform: zero TextViews and zero close/shutdown buttons
+        container.addView(waveformView)
 
-        var initialX = 0
-        var initialY = 0
+        var downX = 0
+        var downY = 0
         var touchX = 0f
         var touchY = 0f
         var moved = false
@@ -473,7 +544,7 @@ class FloatingOrbService : Service() {
                 longPressed = true
                 pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
                 pendingSingleTap = null
-                orbView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                waveformView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 val app = application as? AYRAAIApplication
                 val currentPhase = app?.sessionStateHolder?.snapshot?.value?.phase
                 if (currentPhase == AssistantPhase.SPEAKING) {
@@ -484,12 +555,13 @@ class FloatingOrbService : Service() {
             }
         }
 
-        orbView.setOnTouchListener { _, event ->
+        waveformView.setOnTouchListener { _, event ->
+            val currentAnim = if (isBackupRole) backupEdgeSnapAnimator else primaryEdgeSnapAnimator
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    edgeSnapAnimator?.cancel()
-                    initialX = params.x
-                    initialY = params.y
+                    currentAnim?.cancel()
+                    downX = params.x
+                    downY = params.y
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
@@ -504,22 +576,20 @@ class FloatingOrbService : Service() {
                         moved = true
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
-                    params.x = (initialX + dx).coerceIn(0, (metrics.widthPixels - orbSizePx).coerceAtLeast(0))
-                    params.y = (initialY + dy).coerceIn(0, (metrics.heightPixels - orbSizePx - 80).coerceAtLeast(0))
+                    params.x = (downX + dx).coerceIn(0, (screenWidth - orbSizePx).coerceAtLeast(0))
+                    params.y = (downY + dy).coerceIn(0, (screenHeight - orbSizePx - 80).coerceAtLeast(0))
                     runCatching { wm.updateViewLayout(container, params) }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (moved) {
-                        val screenW = metrics.widthPixels
-                        val targetX = if (params.x + (orbSizePx / 2) < screenW / 2) {
+                        val targetX = if (params.x + (orbSizePx / 2) < screenWidth / 2) {
                             edgeMarginPx
                         } else {
-                            (screenW - orbSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+                            (screenWidth - orbSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
                         }
-                        edgeSnapAnimator?.cancel()
-                        edgeSnapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
+                        val snapAnim = ValueAnimator.ofInt(params.x, targetX).apply {
                             duration = 220L
                             interpolator = DecelerateInterpolator()
                             addUpdateListener { anim ->
@@ -528,10 +598,14 @@ class FloatingOrbService : Service() {
                             }
                             start()
                         }
+                        if (isBackupRole) {
+                            backupEdgeSnapAnimator = snapAnim
+                        } else {
+                            primaryEdgeSnapAnimator = snapAnim
+                        }
                     } else if (!longPressed) {
                         val now = System.currentTimeMillis()
                         if (now - lastTapUpAtMs <= 280L) {
-                            // Double-tap -> open MainActivity cleanly
                             lastTapUpAtMs = 0L
                             pendingSingleTap?.let { mainHandler.removeCallbacks(it) }
                             pendingSingleTap = null
@@ -541,25 +615,23 @@ class FloatingOrbService : Service() {
                             }
                             runCatching { startActivity(openIntent) }
                         } else {
-                            // Single-tap -> directly toggle Listening over current app without leaving it!
                             lastTapUpAtMs = now
                             val tapRunnable = Runnable {
                                 pendingSingleTap = null
-                                orbView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                waveformView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 val app = application as? AYRAAIApplication
                                 val coordinator = app?.assistantCoordinator
-                                val phase = app?.sessionStateHolder?.snapshot?.value?.phase
-                                when (phase) {
-                                    AssistantPhase.LISTENING -> coordinator?.stopVoiceInput()
-                                    AssistantPhase.SPEAKING -> {
-                                        // Full-duplex smart interruption: listen for interrupt phrase or next queued command
-                                        handleTapToTalk(app)
-                                    }
-                                    AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {
+                                val snap = app?.sessionStateHolder?.snapshot?.value
+                                val phase = snap?.phase
+                                val sameRoleListening = phase == AssistantPhase.LISTENING &&
+                                    snap.activeBackupMicSelected == isBackupRole
+                                when {
+                                    sameRoleListening -> coordinator?.stopVoiceInput()
+                                    phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN -> {
                                         coordinator?.wakeUpFromSleepOrShutdown()
-                                        handleTapToTalk(app)
+                                        handleTapToTalk(app, preferBackupAi = isBackupRole)
                                     }
-                                    else -> handleTapToTalk(app)
+                                    else -> handleTapToTalk(app, preferBackupAi = isBackupRole)
                                 }
                             }
                             pendingSingleTap = tapRunnable
@@ -582,43 +654,54 @@ class FloatingOrbService : Service() {
                 val app = application as? AYRAAIApplication ?: return
                 val snap = app.sessionStateHolder.snapshot.value
                 if (!isDestroyedBySystem &&
+                    !overlayHiddenByUser &&
                     snap.isSessionActive &&
                     snap.phase != AssistantPhase.SHUTDOWN &&
                     !snap.shutdownComplete &&
                     Settings.canDrawOverlays(this@FloatingOrbService) &&
-                    orbContainer === container
+                    (primaryOrbContainer === container || backupOrbContainer === container)
                 ) {
                     mainHandler.postDelayed({
-                        orbContainer = null
+                        if (primaryOrbContainer === container) primaryOrbContainer = null
+                        if (backupOrbContainer === container) backupOrbContainer = null
                         syncOrbVisibility(app.sessionStateHolder.snapshot.value)
                     }, 350L)
                 }
             }
         })
 
-        runCatching {
+        return runCatching {
             wm.addView(container, params)
-            orbContainer = container
-            orbCanvasView = orbView
-            layoutParams = params
-            orbView.startAnimation()
+            waveformView.startAnimation()
             AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = true)
+            Triple(container, waveformView, params)
         }.onFailure {
             AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = false)
-            Log.w(TAG, "Could not attach overlay orb", it)
-        }
+            Log.w(TAG, "Could not attach overlay waveform (backup=$isBackupRole)", it)
+        }.getOrNull()
     }
 
     private fun detachOrbOverlay() {
         mainHandler.removeCallbacksAndMessages(null)
-        edgeSnapAnimator?.cancel()
-        edgeSnapAnimator = null
-        orbCanvasView?.stopAnimation()
-        orbContainer?.let { view ->
+        primaryEdgeSnapAnimator?.cancel()
+        primaryEdgeSnapAnimator = null
+        backupEdgeSnapAnimator?.cancel()
+        backupEdgeSnapAnimator = null
+
+        primaryOrbCanvasView?.stopAnimation()
+        primaryOrbContainer?.let { view ->
             runCatching { windowManager?.removeView(view) }
         }
-        orbContainer = null
-        orbCanvasView = null
+        primaryOrbContainer = null
+        primaryOrbCanvasView = null
+
+        backupOrbCanvasView?.stopAnimation()
+        backupOrbContainer?.let { view ->
+            runCatching { windowManager?.removeView(view) }
+        }
+        backupOrbContainer = null
+        backupOrbCanvasView = null
+
         AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = false)
     }
 
@@ -637,7 +720,10 @@ class FloatingOrbService : Service() {
         super.onDestroy()
     }
 
-    private class FloatingOrbCanvasView(context: Context) : View(context) {
+    private class FloatingWaveformCanvasView(
+        context: Context,
+        private val isBackupRole: Boolean = false
+    ) : View(context) {
         private var snapshot = AssistantSessionSnapshot(isSessionActive = true)
         private var phaseTick = 0f
         private var lastFrameDrawMs = 0L
@@ -646,44 +732,23 @@ class FloatingOrbService : Service() {
             am?.isLowRamDevice == true
         }.getOrDefault(false)
 
+        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3.5f
+            strokeWidth = 3.2f
         }
-        private val secondaryRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.6f
-        }
-        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeWidth = 4.5f
-        }
-        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val glyphFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
+            strokeCap = Paint.Cap.ROUND
         }
-        private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            alpha = 220
-        }
-        private val arcRect = RectF()
-        private val ovalRect = RectF()
-
+        private val barRect = RectF()
         private var animator: ValueAnimator? = null
 
         fun startAnimation() {
             if (animator != null) return
             val frameIntervalMs = if (isLowRamDevice) 85L else 33L
             animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 2400L
+                duration = 2000L
                 repeatCount = ValueAnimator.INFINITE
                 interpolator = LinearInterpolator()
                 addUpdateListener {
@@ -708,177 +773,86 @@ class FloatingOrbService : Service() {
             invalidate()
         }
 
-        private fun drawMinimalMicrophone(canvas: Canvas, cx: Float, cy: Float, baseRadius: Float, alphaVal: Int = 255) {
-            val mw = baseRadius * 0.21f
-            val mh = baseRadius * 0.30f
-            glyphFillPaint.color = Color.WHITE
-            glyphFillPaint.alpha = alphaVal
-            ovalRect.set(cx - mw, cy - mh * 1.05f, cx + mw, cy + mh * 0.35f)
-            canvas.drawRoundRect(ovalRect, mw, mw, glyphFillPaint)
-
-            glyphPaint.color = Color.WHITE
-            glyphPaint.alpha = alphaVal
-            glyphPaint.strokeWidth = (baseRadius * 0.10f).coerceAtLeast(2.4f)
-            val standR = mw * 1.45f
-            ovalRect.set(cx - standR, cy - mh * 0.2f, cx + standR, cy + mh * 0.78f)
-            canvas.drawArc(ovalRect, 12f, 156f, false, glyphPaint)
-            canvas.drawLine(cx, cy + mh * 0.78f, cx, cy + mh * 1.15f, glyphPaint)
-            canvas.drawLine(cx - mw * 0.9f, cy + mh * 1.15f, cx + mw * 0.9f, cy + mh * 1.15f, glyphPaint)
-        }
-
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            val maxR = (minOf(width, height) / 2f) - 6f
+            val maxR = (minOf(width, height) / 2f) - 4f
             val angleRad = phaseTick * (2f * Math.PI.toFloat())
+            val isThisRoleActive = snapshot.activeBackupMicSelected == isBackupRole
 
-            val baseRadius = when (snapshot.phase) {
-                AssistantPhase.IDLE -> maxR * (0.76f + 0.04f * sin(angleRad))
-                AssistantPhase.LISTENING -> maxR * (0.72f + 0.14f * snapshot.micRmsNormalized)
-                AssistantPhase.TRANSCRIBING -> maxR * (0.74f + 0.04f * sin(angleRad * 2f))
-                AssistantPhase.THINKING -> maxR * 0.76f
-                AssistantPhase.SPEAKING -> maxR * (0.74f + 0.15f * snapshot.speakingEnergy)
-                AssistantPhase.EXECUTING -> maxR * 0.75f
-                AssistantPhase.USER_INTERRUPTING -> maxR * (0.76f + 0.08f * sin(angleRad * 3f))
-                AssistantPhase.INTERRUPTED -> maxR * (0.75f + 0.05f * sin(angleRad * 3f))
-                AssistantPhase.RECOVERING -> maxR * (0.73f + 0.04f * sin(angleRad * 2f))
-                AssistantPhase.WAITING -> maxR * (0.73f + 0.03f * sin(angleRad))
-                AssistantPhase.PAUSED -> maxR * 0.71f
-                AssistantPhase.SUCCESS -> maxR * (0.78f + 0.04f * sin(angleRad * 2f))
-                AssistantPhase.ERROR -> maxR * (0.75f + 0.05f * sin(angleRad * 3f))
-                AssistantPhase.SILENT -> maxR * 0.72f
-                AssistantPhase.SLEEPING -> maxR * (0.68f + 0.02f * sin(angleRad * 0.5f))
-                AssistantPhase.SHUTDOWN -> maxR * 0.64f
+            // Strictly 3 canonical state palettes:
+            // Listening/Interrupting = Blue/Cyan, Speaking = Purple, Executing/Thinking/Transcribing = Gold/Amber
+            val (accentHex, deepHex) = when (snapshot.phase) {
+                AssistantPhase.LISTENING,
+                AssistantPhase.USER_INTERRUPTING,
+                AssistantPhase.INTERRUPTED -> "#38BDF8" to "#2563EB"
+                AssistantPhase.SPEAKING -> "#A855F7" to "#7C3AED"
+                AssistantPhase.EXECUTING,
+                AssistantPhase.THINKING,
+                AssistantPhase.TRANSCRIBING,
+                AssistantPhase.RECOVERING -> "#FBBF24" to "#F59E0B"
+                AssistantPhase.ERROR -> "#F59E0B" to "#D97706"
+                AssistantPhase.PAUSED,
+                AssistantPhase.SLEEPING,
+                AssistantPhase.SILENT,
+                AssistantPhase.SHUTDOWN -> "#38BDF8" to "#1E3A8A"
+                AssistantPhase.IDLE,
+                AssistantPhase.WAITING,
+                AssistantPhase.SUCCESS -> if (isBackupRole) "#A855F7" to "#2563EB" else "#38BDF8" to "#2563EB"
             }
 
-            val colors = when (snapshot.phase) {
-                AssistantPhase.LISTENING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#2563EB"), Color.parseColor("#0A0F24"))
-                AssistantPhase.TRANSCRIBING -> intArrayOf(Color.parseColor("#A855F7"), Color.parseColor("#38BDF8"), Color.parseColor("#0A0F24"))
-                AssistantPhase.THINKING -> intArrayOf(Color.parseColor("#C084FC"), Color.parseColor("#7C3AED"), Color.parseColor("#0A0F24"))
-                AssistantPhase.SPEAKING -> intArrayOf(Color.parseColor("#D946EF"), Color.parseColor("#428DFF"), Color.parseColor("#0A0F24"))
-                AssistantPhase.EXECUTING -> intArrayOf(Color.parseColor("#5CE1FF"), Color.parseColor("#9378FF"), Color.parseColor("#0A0F24"))
-                AssistantPhase.USER_INTERRUPTING -> intArrayOf(Color.parseColor("#F43F5E"), Color.parseColor("#7C3AED"), Color.parseColor("#0A0F24"))
-                AssistantPhase.INTERRUPTED -> intArrayOf(Color.parseColor("#F43F5E"), Color.parseColor("#9333EA"), Color.parseColor("#0A0F24"))
-                AssistantPhase.RECOVERING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#0EA5E9"), Color.parseColor("#0A0F24"))
-                AssistantPhase.WAITING -> intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#6366F1"), Color.parseColor("#0A0F24"))
-                AssistantPhase.PAUSED -> intArrayOf(Color.parseColor("#F59E0B"), Color.parseColor("#B45309"), Color.parseColor("#181004"))
-                AssistantPhase.SUCCESS -> intArrayOf(Color.parseColor("#34D399"), Color.parseColor("#5CE1FF"), Color.parseColor("#0A0F24"))
-                AssistantPhase.ERROR -> intArrayOf(Color.parseColor("#FF7B72"), Color.parseColor("#F85149"), Color.parseColor("#1B0C0C"))
-                AssistantPhase.SILENT -> intArrayOf(Color.parseColor("#64748B"), Color.parseColor("#334155"), Color.parseColor("#0A0F24"))
-                AssistantPhase.SLEEPING -> intArrayOf(Color.parseColor("#7C6AF2"), Color.parseColor("#2A225A"), Color.parseColor("#080B18"))
-                AssistantPhase.SHUTDOWN -> intArrayOf(Color.parseColor("#334155"), Color.parseColor("#1E293B"), Color.parseColor("#090C14"))
-                AssistantPhase.IDLE -> intArrayOf(Color.parseColor("#9378FF"), Color.parseColor("#3B82F6"), Color.parseColor("#0A0F24"))
-            }
-
+            val baseRadius = maxR * 0.88f
             corePaint.shader = RadialGradient(
-                cx - baseRadius * 0.24f,
-                cy - baseRadius * 0.24f,
+                cx,
+                cy,
                 baseRadius.coerceAtLeast(1f),
-                colors,
-                floatArrayOf(0f, 0.62f, 1f),
+                intArrayOf(
+                    Color.parseColor("#0B1120"),
+                    Color.parseColor("#0F172A"),
+                    Color.parseColor(deepHex)
+                ),
+                floatArrayOf(0f, 0.72f, 1f),
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(cx, cy, baseRadius, corePaint)
 
-            ringPaint.color = when (snapshot.phase) {
-                AssistantPhase.LISTENING -> Color.parseColor("#5CE1FF")
-                AssistantPhase.TRANSCRIBING -> Color.parseColor("#A855F7")
-                AssistantPhase.THINKING -> Color.parseColor("#B5A7FF")
-                AssistantPhase.SPEAKING -> Color.parseColor("#5CE1FF")
-                AssistantPhase.EXECUTING -> Color.parseColor("#5CE1FF")
-                AssistantPhase.USER_INTERRUPTING -> Color.parseColor("#FB7185")
-                AssistantPhase.INTERRUPTED -> Color.parseColor("#FB7185")
-                AssistantPhase.RECOVERING -> Color.parseColor("#38BDF8")
-                AssistantPhase.WAITING -> Color.parseColor("#38BDF8")
-                AssistantPhase.PAUSED -> Color.parseColor("#F59E0B")
-                AssistantPhase.SUCCESS -> Color.parseColor("#34D399")
-                AssistantPhase.ERROR -> Color.parseColor("#FF6B6B")
-                AssistantPhase.SILENT -> Color.parseColor("#64748B")
-                AssistantPhase.SLEEPING -> Color.parseColor("#6D5CE7")
-                AssistantPhase.SHUTDOWN -> Color.parseColor("#475569")
-                AssistantPhase.IDLE -> Color.parseColor("#5CE1FF")
+            ringPaint.color = Color.parseColor(accentHex)
+            ringPaint.alpha = if (isThisRoleActive) 245 else 155
+            canvas.drawCircle(cx, cy, baseRadius - 1.5f, ringPaint)
+
+            // Draw animated audio-reactive waveform bars ONLY (zero microphone icon)
+            val barCount = 7
+            val totalWaveWidth = baseRadius * 1.24f
+            val slotW = totalWaveWidth / barCount
+            val barW = (slotW * 0.56f).coerceAtLeast(3.5f)
+            val startX = cx - (totalWaveWidth / 2f) + ((slotW - barW) / 2f)
+            val energy = when (snapshot.phase) {
+                AssistantPhase.SPEAKING -> snapshot.speakingEnergy.coerceIn(0.18f, 1f)
+                AssistantPhase.LISTENING,
+                AssistantPhase.USER_INTERRUPTING -> if (isThisRoleActive) snapshot.micRmsNormalized.coerceIn(0.18f, 1f) else 0.14f
+                AssistantPhase.EXECUTING,
+                AssistantPhase.THINKING,
+                AssistantPhase.TRANSCRIBING,
+                AssistantPhase.RECOVERING -> 0.55f
+                else -> 0.16f
             }
 
-            when (snapshot.phase) {
-                AssistantPhase.IDLE -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 1.5f, ringPaint)
-                    secondaryRingPaint.color = Color.parseColor("#665CE1FF")
-                    val breatheR = baseRadius * (1.08f + 0.04f * sin(angleRad))
-                    canvas.drawCircle(cx, cy, breatheR, secondaryRingPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius, alphaVal = 240)
-                }
+            val maxBarH = baseRadius * 1.05f
+            val minBarH = baseRadius * 0.22f
+            barPaint.color = Color.parseColor(accentHex)
+            barPaint.alpha = if (isThisRoleActive || snapshot.phase == AssistantPhase.SPEAKING) 255 else 190
 
-                AssistantPhase.LISTENING, AssistantPhase.USER_INTERRUPTING, AssistantPhase.INTERRUPTED -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 2f, ringPaint)
-                    val energy = if (snapshot.phase == AssistantPhase.LISTENING) snapshot.micRmsNormalized else 0.42f
-                    val rippleExpand = baseRadius * (1.08f + energy * 0.20f)
-                    arcPaint.color = if (snapshot.phase == AssistantPhase.USER_INTERRUPTING) {
-                        Color.parseColor("#BBFB7185")
-                    } else {
-                        Color.parseColor("#995CE1FF")
-                    }
-                    arcPaint.strokeWidth = 2.8f
-                    arcRect.set(cx - rippleExpand, cy - rippleExpand, cx + rippleExpand, cy + rippleExpand)
-                    canvas.drawArc(arcRect, -42f, 84f, false, arcPaint)
-                    canvas.drawArc(arcRect, 138f, 84f, false, arcPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius)
-                }
-
-                AssistantPhase.SPEAKING -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 2f, ringPaint)
-                    val speakWaveR = baseRadius * (1.10f + snapshot.speakingEnergy * 0.20f)
-                    arcPaint.color = Color.parseColor("#CCF0ABFC")
-                    arcPaint.strokeWidth = 3.0f
-                    arcRect.set(cx - speakWaveR, cy - speakWaveR, cx + speakWaveR, cy + speakWaveR)
-                    canvas.drawArc(arcRect, -45f + (phaseTick * 120f), 90f, false, arcPaint)
-                    canvas.drawArc(arcRect, 135f + (phaseTick * 120f), 90f, false, arcPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius, alphaVal = 250)
-                }
-
-                AssistantPhase.THINKING -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 4f, ringPaint)
-                    for (i in 0 until 3) {
-                        val theta = angleRad + (i * 2f * Math.PI.toFloat() / 3f)
-                        val px = cx + (baseRadius + 5f) * cos(theta)
-                        val py = cy + (baseRadius + 5f) * sin(theta)
-                        canvas.drawCircle(px, py, 3.5f, particlePaint)
-                    }
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.88f, alphaVal = 220)
-                }
-
-                AssistantPhase.EXECUTING, AssistantPhase.TRANSCRIBING, AssistantPhase.WAITING, AssistantPhase.RECOVERING -> {
-                    arcPaint.color = when (snapshot.phase) {
-                        AssistantPhase.TRANSCRIBING -> Color.parseColor("#C084FC")
-                        AssistantPhase.RECOVERING -> Color.parseColor("#38BDF8")
-                        else -> Color.parseColor("#5CE1FF")
-                    }
-                    arcPaint.strokeWidth = 4.5f
-                    val r = baseRadius + 5f
-                    arcRect.set(cx - r, cy - r, cx + r, cy + r)
-                    canvas.drawArc(arcRect, phaseTick * 360f, 140f, false, arcPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.88f, alphaVal = 225)
-                }
-
-                AssistantPhase.PAUSED -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 3f, ringPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.85f, alphaVal = 175)
-                }
-
-                AssistantPhase.SUCCESS -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 4f, ringPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.90f, alphaVal = 245)
-                }
-
-                AssistantPhase.ERROR -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 4f, ringPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.86f, alphaVal = 185)
-                }
-
-                AssistantPhase.SILENT, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {
-                    canvas.drawCircle(cx, cy, baseRadius + 1.5f, ringPaint)
-                    drawMinimalMicrophone(canvas, cx, cy, baseRadius * 0.85f, alphaVal = 140)
-                }
+            for (i in 0 until barCount) {
+                val centerWeight = 1f - (abs(i - (barCount - 1) / 2f) / (barCount / 2f)) * 0.45f
+                val waveFactor = 0.42f + 0.58f * abs(sin(angleRad * 2f + i * 0.75f + if (isBackupRole) 1.1f else 0f))
+                val barH = (minBarH + (maxBarH - minBarH) * energy * centerWeight * waveFactor)
+                    .coerceIn(minBarH, maxBarH)
+                val left = startX + i * slotW
+                val top = cy - barH / 2f
+                val bottom = cy + barH / 2f
+                barRect.set(left, top, left + barW, bottom)
+                canvas.drawRoundRect(barRect, barW / 2f, barW / 2f, barPaint)
             }
         }
     }
@@ -897,6 +871,7 @@ class FloatingOrbService : Service() {
         const val ACTION_TAP_TO_TALK = "com.example.overlay.ACTION_TAP_TO_TALK"
         const val ACTION_SYNC_SESSION = "com.example.overlay.ACTION_SYNC_SESSION"
         const val EXTRA_START_LISTENING = "extra_start_listening"
+        const val EXTRA_PREFER_BACKUP_AI = "extra_prefer_backup_ai"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

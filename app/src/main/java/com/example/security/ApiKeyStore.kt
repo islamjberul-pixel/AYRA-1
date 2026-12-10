@@ -24,6 +24,7 @@ enum class ApiProviderKey(val prefKey: String, val label: String) {
     GEMINI("gemini_api_key_enc", "Gemini API"),
     GROQ("groq_api_key_enc", "Groq API"),
     OPENROUTER("openrouter_api_key_enc", "OpenRouter API"),
+    OPENROUTER_BACKUP("openrouter_backup_api_key_enc", "Backup OpenRouter AI"),
     AIMLAPI("aimlapi_api_key_enc", "AIMLAPI"),
     OPENAI("openai_api_key_enc", "OpenAI API"),
     ZAI("zai_api_key_enc", "Z.AI (GLM) API"),

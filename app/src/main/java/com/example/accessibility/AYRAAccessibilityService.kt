@@ -305,6 +305,17 @@ class AYRAAccessibilityService : AccessibilityService() {
             return ScreenActionResult.Failed("হোয়াটসঅ্যাপ এখনো স্ক্রিনে খোলেনি।")
         }
 
+        val ordinal = com.example.action.ActionEngine.parseBengaliOrEnglishOrdinal(query)
+        if (ordinal != null) {
+            val rows = collectClickableContentCards(root)
+            if (ordinal in 1..rows.size) {
+                val (rowNode, label) = rows[ordinal - 1]
+                if (rowNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return ScreenActionResult.Success("${ordinal} নম্বর চ্যাট (\"${label.take(40)}\") খোলা হয়েছে।")
+                }
+            }
+        }
+
         val directMatches = root.findAccessibilityNodeInfosByText(query)
             ?.filter { node ->
                 !node.isPassword && (node.isClickable || findClickableParent(node) != null)
@@ -329,6 +340,15 @@ class AYRAAccessibilityService : AccessibilityService() {
             if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 return ScreenActionResult.Success("\"$query\"-এর হোয়াটসঅ্যাপ চ্যাট খোলা হয়েছে।")
             }
+        }
+
+        val variants = com.example.action.ActionEngine.buildContactSearchVariants(query)
+        val fuzzyRow = collectClickableContentCards(root).firstOrNull { (_, label) ->
+            val lower = label.lowercase()
+            variants.any { v -> v.length >= 2 && v in lower }
+        }
+        if (fuzzyRow != null && fuzzyRow.first.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return ScreenActionResult.Success("\"${fuzzyRow.second.take(40)}\"-এর হোয়াটসঅ্যাপ চ্যাট খোলা হয়েছে।")
         }
 
         val searchNode = findNodeByDescriptionOrId(root, listOf("search"), "menuitem_search")
@@ -502,14 +522,23 @@ class AYRAAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
             ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
 
+        val pkg = root.packageName?.toString().orEmpty()
         val clickableCards = collectClickableContentCards(root)
-        val filtered = if (fallbackKeywords.isNotEmpty()) {
-            val kw = clickableCards.filter { (_, label) ->
-                fallbackKeywords.any { k -> k in label.lowercase() }
-            }
-            kw.ifEmpty { clickableCards }
+        val youtubeFiltered = if (pkg == "com.google.android.youtube") {
+            clickableCards.filter { (_, label) ->
+                val l = label.lowercase()
+                l.length >= 10 && l !in setOf("all", "shorts", "videos", "unwatched", "watched", "recently uploaded", "live")
+            }.ifEmpty { clickableCards }
         } else {
             clickableCards
+        }
+        val filtered = if (fallbackKeywords.isNotEmpty()) {
+            val kw = youtubeFiltered.filter { (_, label) ->
+                fallbackKeywords.any { k -> k in label.lowercase() }
+            }
+            kw.ifEmpty { youtubeFiltered }
+        } else {
+            youtubeFiltered
         }
 
         if (filtered.isEmpty()) {

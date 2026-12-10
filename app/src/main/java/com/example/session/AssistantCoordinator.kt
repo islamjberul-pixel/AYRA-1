@@ -32,6 +32,7 @@ import com.example.ai.LiveWeatherResult
 import com.example.ai.OpenAiCompatibleProviderClient
 import com.example.ai.OptionalAiProtocol
 import com.example.ai.OptionalProviderPreset
+import com.example.ai.RespondingAiRole
 import com.example.ai.WebSearchResult
 import com.example.ai.WebSearchService
 import com.example.data.firebase.BackendStatus
@@ -251,6 +252,9 @@ class AssistantCoordinator(
     private val _openRouterKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.OPENROUTER))
     val openRouterKeyMasked: StateFlow<String> = _openRouterKeyMasked.asStateFlow()
 
+    private val _openRouterBackupKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.OPENROUTER_BACKUP))
+    val openRouterBackupKeyMasked: StateFlow<String> = _openRouterBackupKeyMasked.asStateFlow()
+
     private val _aimlApiKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.AIMLAPI))
     val aimlApiKeyMasked: StateFlow<String> = _aimlApiKeyMasked.asStateFlow()
 
@@ -299,6 +303,9 @@ class AssistantCoordinator(
     private val _pendingMediaRequest = MutableStateFlow<PendingMediaRequest?>(null)
     val pendingMediaRequest: StateFlow<PendingMediaRequest?> = _pendingMediaRequest.asStateFlow()
 
+    private val _lastPickedFileMeta = MutableStateFlow<FileMetadataInfo?>(null)
+    val lastPickedFileMeta: StateFlow<FileMetadataInfo?> = _lastPickedFileMeta.asStateFlow()
+
     private val _permissionItems = MutableStateFlow<List<PermissionItemState>>(emptyList())
     val permissionItems: StateFlow<List<PermissionItemState>> = _permissionItems.asStateFlow()
 
@@ -343,6 +350,13 @@ class AssistantCoordinator(
     private var activeAiTurnJob: Job? = null
     private var lastProcessedCommandText: String = ""
     private var lastProcessedCommandAtMs: Long = 0L
+
+    @Volatile
+    private var preferBackupAiForVoiceSession: Boolean = false
+    private var lastContextApp: String = ""
+    private var lastContextQuery: String = ""
+    private var lastContextOrdinal: Int? = null
+    private var lastContextContact: String = ""
 
     fun initializeOnce() {
         if (initialized) return
@@ -488,7 +502,9 @@ class AssistantCoordinator(
                     sessionState.updateOperationalFlags(
                         isSilentMode = st.silentModeEnabled,
                         isProactiveWatching = st.proactiveScreenAwarenessEnabled && !st.silentModeEnabled && !inShutdown,
-                        activeProviderLabel = diag.lastUsedProvider?.label ?: "OpenRouter AI (অপেক্ষমাণ)"
+                        activeProviderLabel = diag.lastUsedProvider?.label ?: "OpenRouter AI (অপেক্ষমাণ)",
+                        primaryAiEnabled = st.openRouterEnabled || st.geminiEnabled || st.groqEnabled,
+                        backupAiEnabled = st.openRouterBackupKeyEnabled
                     )
                     if (!inShutdown) {
                         syncAmbientAndWakeWordMonitor(st)
@@ -670,6 +686,14 @@ class AssistantCoordinator(
             }
             val snapshotNow = sessionState.snapshot.value
             val stillSpeaking = voiceEngine.isCurrentlySpeaking || snapshotNow.phase == AssistantPhase.SPEAKING
+            val activeTtsText = voiceEngine.activeTtsSpokenText
+            val recentlySpoke = (System.currentTimeMillis() - voiceEngine.lastTtsFinishedAtMs) < 600L
+            if ((stillSpeaking || recentlySpoke) &&
+                VoiceEngine.isLikelyOwnTtsEcho(clean, activeTtsText)
+            ) {
+                voiceEngine.setPlaybackDucked(false)
+                return@startListening
+            }
             if (stillSpeaking) {
                 if (VoiceEngine.shouldInterruptSpeaking(clean, st.interruptPolicy) ||
                     VoiceEngine.isExplicitInterruptPhrase(clean)
@@ -825,8 +849,10 @@ class AssistantCoordinator(
         }
     }
 
-    fun startVoiceSession(greetIfFirstTurn: Boolean = true) {
+    fun startVoiceSession(greetIfFirstTurn: Boolean = true, preferBackupAi: Boolean = false) {
         lastUserInteractionAtMs = System.currentTimeMillis()
+        preferBackupAiForVoiceSession = preferBackupAi
+        sessionState.setActiveAiMicPreference(preferBackupAi)
         val currentSettings = settings.value
         if (!permissionManager.isRuntimeGranted(Manifest.permission.RECORD_AUDIO)) {
             voiceConversationLoopActive = false
@@ -846,6 +872,7 @@ class AssistantCoordinator(
         voiceConversationLoopActive = true
         consecutiveVoiceLoopErrors = 0
         sessionState.setVoiceConversationActive(true)
+        sessionState.setActiveAiMicPreference(preferBackupAi)
 
         val shouldGreet = greetIfFirstTurn &&
             currentSettings.onboardingCompleted &&
@@ -1386,6 +1413,7 @@ class AssistantCoordinator(
         val meta = resolveFileMetadata(uri)
         lastSelectedMediaUri = uri
         lastSelectedMediaIsVideo = false
+        _lastPickedFileMeta.value = meta
         _pendingAttachment.value = PendingAttachment(
             uri = uri,
             displayName = meta.displayName,
@@ -1399,10 +1427,27 @@ class AssistantCoordinator(
         _pendingMediaRequest.value = null
     }
 
+    fun requestDeleteLastPickedFile() {
+        val uri = lastSelectedMediaUri
+        if (uri == null) {
+            _pendingMediaRequest.value = PendingMediaRequest.PickPhoto("delete_target")
+            return
+        }
+        scope.launch {
+            val outcome = actionEngine.prepareMediaDelete(
+                mediaUri = uri,
+                displayName = resolveDisplayName(uri),
+                isVideo = lastSelectedMediaIsVideo
+            )
+            handleActionOutcome(outcome)
+        }
+    }
+
     fun onPickedMediaFromGallery(uri: Uri, isVideo: Boolean, pickIntentQuery: String = "") {
         val meta = resolveFileMetadata(uri)
         lastSelectedMediaUri = uri
         lastSelectedMediaIsVideo = isVideo
+        _lastPickedFileMeta.value = meta
         val name = meta.displayName
         val detailLabel = meta.formattedSummaryBn()
         if (!isVideo && pickIntentQuery != "delete_target") {
@@ -1440,6 +1485,7 @@ class AssistantCoordinator(
         scope.launch {
             if (deleted) {
                 lastSelectedMediaUri = null
+                _lastPickedFileMeta.value = null
                 saveAndSpeakAssistantReply(
                     "\"$displayName\" স্থায়ীভাবে মুছে ফেলা হয়েছে।",
                     "bn",
@@ -1459,6 +1505,9 @@ class AssistantCoordinator(
     fun attachDocumentUri(uri: Uri) {
         scope.launch {
             val meta = resolveFileMetadata(uri)
+            lastSelectedMediaUri = uri
+            lastSelectedMediaIsVideo = false
+            _lastPickedFileMeta.value = meta
             val name = meta.displayName
             val text = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1511,6 +1560,16 @@ class AssistantCoordinator(
         val text = rawInput.trim()
         val attachment = _pendingAttachment.value
         if (text.isBlank() && attachment == null) return
+
+        val stillOrRecentTts = voiceEngine.isCurrentlySpeaking ||
+            (now - voiceEngine.lastTtsFinishedAtMs) < 600L
+        if (fromVoiceTurn &&
+            attachment == null &&
+            stillOrRecentTts &&
+            VoiceEngine.isLikelyOwnTtsEcho(text, voiceEngine.activeTtsSpokenText)
+        ) {
+            return
+        }
 
         // Guard against duplicate immediate voice triggers
         if (fromVoiceTurn &&
@@ -1593,11 +1652,14 @@ class AssistantCoordinator(
 
         val turnTaskId = UUID.randomUUID().toString()
         val currentSettings = settings.value
+        val resolvedCommand = resolveFollowUpCommand(text)
         val effectiveText = when {
-            text.isNotBlank() -> text
+            resolvedCommand.isNotBlank() -> resolvedCommand
             attachment?.isImage == true -> "এই ছবিটি বিশ্লেষণ করে বাংলায় সংক্ষেপে বলো।"
             else -> "এই ডকুমেন্টটি সংক্ষেপে বাংলায় বুঝিয়ে দাও: ${attachment?.displayName.orEmpty()}"
         }
+        val turnActionId = aiEngine.arbitrationController.createActionId()
+        val preferBackup = preferBackupAiForVoiceSession || sessionState.snapshot.value.activeBackupMicSelected
 
         val detectedInputLang = VoiceEngine.detectLanguage(effectiveText)
         val inputLangTag = when (detectedInputLang) {
@@ -1667,7 +1729,7 @@ class AssistantCoordinator(
                 if (!online) {
                     val offlinePlan = actionEngine.tryOfflineCommand(effectiveText, isBengali = true)
                     if (offlinePlan != null) {
-                        executeTurnPlan(offlinePlan)
+                        executeTurnPlan(offlinePlan, actionId = turnActionId)
                     } else {
                         val offlineReply = "তুমি এখন অফলাইনে আছো। ক্লাউড AI উত্তরের জন্য ইন্টারনেট প্রয়োজন, তবে ফোনের অ্যাপ খোলা, ডিভাইস তথ্য, নোট ও রিমাইন্ডার অফলাইনেই চলবে।"
                         saveAndSpeakAssistantReply(offlineReply, "bn", isError = false)
@@ -1681,17 +1743,19 @@ class AssistantCoordinator(
                 // Fast low-latency path: deterministic offline commands run immediately without AI roundtrip
                 val instantLocalPlan = actionEngine.tryOfflineCommand(effectiveText, isBengali = true)
                 if (instantLocalPlan != null) {
-                    executeTurnPlan(instantLocalPlan)
+                    executeTurnPlan(instantLocalPlan, actionId = turnActionId)
                     return@launch
                 }
 
-                // Low-latency conversational streaming path (sentence-by-sentence TTS)
+                // Low-latency dual-AI arbitrated conversational streaming path (sentence-by-sentence TTS)
                 if (AIEngine.looksLikePureConversationalChat(effectiveText)) {
                     when (val streamOutcome = runStreamingConversationalChat(
                         effectiveText = effectiveText,
                         history = history,
                         topMemories = topMemories,
-                        currentSettings = currentSettings
+                        currentSettings = currentSettings,
+                        preferBackupAi = preferBackup,
+                        actionId = turnActionId
                     )) {
                         StreamingChatResult.Success -> {
                             firebaseManager.reportAiResult(success = true)
@@ -1716,16 +1780,33 @@ class AssistantCoordinator(
                     }
                 }
 
-                when (val outcome = aiEngine.processTurn(effectiveText, history, topMemories, currentSettings)) {
+                val arbitrated = aiEngine.processTurnArbitrated(
+                    userText = effectiveText,
+                    history = history,
+                    memories = topMemories,
+                    settings = currentSettings,
+                    preferBackupAi = preferBackup,
+                    actionId = turnActionId
+                )
+                when (val outcome = arbitrated.outcome) {
                     is AiTurnOutcome.PlanSuccess -> {
                         firebaseManager.reportAiResult(success = true)
-                        executeTurnPlan(outcome.plan)
+                        executeTurnPlan(
+                            plan = outcome.plan,
+                            actionId = arbitrated.actionId,
+                            respondingRole = arbitrated.respondingRole
+                        )
                     }
                     is AiTurnOutcome.Error -> {
                         systemHealthMonitor?.recordError("AIEngine", outcome.message)
                         firebaseManager.reportAiResult(success = false, errorMessage = outcome.message)
                         sessionState.setError(outcome.message)
-                        saveAndSpeakAssistantReply(outcome.message, "bn", isError = true)
+                        saveAndSpeakAssistantReply(
+                            outcome.message,
+                            "bn",
+                            isError = true,
+                            respondingRole = arbitrated.respondingRole
+                        )
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1750,6 +1831,29 @@ class AssistantCoordinator(
         }
     }
 
+    private fun resolveFollowUpCommand(raw: String): String {
+        val clean = raw.trim()
+        val lower = clean.lowercase()
+        if (clean.isBlank()) return clean
+        val isOrdinalOnly = (ActionEngine.parseBengaliOrEnglishOrdinal(clean) != null) &&
+            !lower.contains("youtube") && !lower.contains("ইউটিউব") &&
+            !lower.contains("whatsapp") && !lower.contains("হোয়াটস") && !lower.contains("হোয়াটস")
+        if (isOrdinalOnly && lastContextApp.isNotBlank()) {
+            val ord = ActionEngine.parseBengaliOrEnglishOrdinal(clean) ?: 1
+            return when (lastContextApp) {
+                "youtube" -> "YouTube-এ ${lastContextQuery.ifBlank { "ভিডিও" }} সার্চ করে $ord নম্বর ভিডিওটা চালাও"
+                "whatsapp" -> "WhatsApp-এ $ord নম্বর কন্টাক্ট খোলো"
+                else -> clean
+            }
+        }
+        if ((lower == "ওটা চালাও" || lower == "এটা চালাও" || lower == "play that" || lower == "ওটা ওপেন করো") &&
+            lastContextQuery.isNotBlank() && lastContextApp == "youtube"
+        ) {
+            return "YouTube-এ $lastContextQuery সার্চ করে ১ নম্বর ভিডিওটা চালাও"
+        }
+        return clean
+    }
+
     private sealed interface StreamingChatResult {
         data object Success : StreamingChatResult
         data object PreStreamFailure : StreamingChatResult
@@ -1760,70 +1864,83 @@ class AssistantCoordinator(
         effectiveText: String,
         history: List<ChatMessageEntity>,
         topMemories: List<MemoryEntity>,
-        currentSettings: AyraSettings
+        currentSettings: AyraSettings,
+        preferBackupAi: Boolean = false,
+        actionId: String = aiEngine.arbitrationController.createActionId()
     ): StreamingChatResult {
         val speakStreamed = currentSettings.autoSpeakResponses && !currentSettings.silentModeEnabled
-        if (speakStreamed) {
-            voiceEngine.beginStreamingSpeechSession(
-                languageTag = "bn",
-                preferredVoiceName = currentSettings.preferredVoiceName,
-                preferredCartesiaVoiceId = currentSettings.effectiveCartesiaVoiceId(),
-                ttsModelId = currentSettings.cartesiaTtsModelId,
-                isCustomVoiceActive = currentSettings.isCustomVoiceActive,
-                speechSpeed = currentSettings.voiceSpeed,
-                preferredTtsProvider = currentSettings.ttsProviderType,
-                preferredElevenLabsVoiceId = currentSettings.elevenLabsVoiceId,
-                elevenLabsModelId = currentSettings.elevenLabsModelId,
-                onCartesiaDefaultResolved = { chosen ->
-                    scope.launch {
-                        settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
+        val targetRole = if (preferBackupAi && aiEngine.isBackupOpenRouterReady(currentSettings)) {
+            RespondingAiRole.BACKUP
+        } else {
+            RespondingAiRole.PRIMARY
+        }
+        return aiEngine.arbitrationController.withSpeakerLock(targetRole) {
+            if (speakStreamed) {
+                voiceEngine.beginStreamingSpeechSession(
+                    languageTag = "bn",
+                    preferredVoiceName = currentSettings.preferredVoiceName,
+                    preferredCartesiaVoiceId = currentSettings.effectiveCartesiaVoiceId(),
+                    ttsModelId = currentSettings.cartesiaTtsModelId,
+                    isCustomVoiceActive = currentSettings.isCustomVoiceActive,
+                    speechSpeed = currentSettings.voiceSpeed,
+                    preferredTtsProvider = currentSettings.ttsProviderType,
+                    preferredElevenLabsVoiceId = currentSettings.elevenLabsVoiceId,
+                    elevenLabsModelId = currentSettings.elevenLabsModelId,
+                    onCartesiaDefaultResolved = { chosen ->
+                        scope.launch {
+                            settingsRepo.setCartesiaDefaultVoice(chosen.voiceId, chosen.name)
+                        }
+                    }
+                )
+            }
+
+            val arbitrated = aiEngine.streamConversationalReplyArbitrated(
+                userText = effectiveText,
+                history = history,
+                memories = topMemories,
+                settings = currentSettings,
+                preferBackupAi = preferBackupAi,
+                actionId = actionId,
+                onPartialDisplay = { partial -> _streamingText.value = partial },
+                onSentenceReady = { sentence ->
+                    if (speakStreamed) {
+                        voiceEngine.enqueueStreamingSentence(sentence)
+                    }
+                }
+            )
+
+            arbitrated.result.fold(
+                onSuccess = { (rawFinalReply, provider) ->
+                    val finalReply = AIEngine.sanitizeAssistantReplyText(rawFinalReply, effectiveText)
+                    if (speakStreamed) {
+                        voiceEngine.finishStreamingSpeechSession()
+                    }
+                    sessionState.setAiResponse(finalReply, arbitrated.respondingRole)
+                    conversationRepo.addMessage(
+                        ChatMessageEntity(
+                            role = "assistant",
+                            text = finalReply,
+                            languageTag = "bn",
+                            actionSummary = "${arbitrated.respondingRole.badgeText} (${provider.label})"
+                        )
+                    )
+                    sessionState.setIdle()
+                    StreamingChatResult.Success
+                },
+                onFailure = { err ->
+                    if (speakStreamed) {
+                        voiceEngine.stopSpeaking()
+                    }
+                    if (err is AlreadyStreamedException) {
+                        StreamingChatResult.PartialFailure(
+                            err.localizedMessage ?: "স্ট্রিম উত্তর সম্পূর্ণ হওয়ার আগেই সংযোগ বিচ্ছিন্ন হয়েছে।"
+                        )
+                    } else {
+                        StreamingChatResult.PreStreamFailure
                     }
                 }
             )
         }
-
-        val res = aiEngine.streamConversationalReply(
-            userText = effectiveText,
-            history = history,
-            memories = topMemories,
-            settings = currentSettings,
-            onPartialDisplay = { partial -> _streamingText.value = partial },
-            onSentenceReady = { sentence ->
-                if (speakStreamed) {
-                    voiceEngine.enqueueStreamingSentence(sentence)
-                }
-            }
-        )
-
-        return res.fold(
-            onSuccess = { (finalReply, provider) ->
-                if (speakStreamed) {
-                    voiceEngine.finishStreamingSpeechSession()
-                }
-                conversationRepo.addMessage(
-                    ChatMessageEntity(
-                        role = "assistant",
-                        text = finalReply,
-                        languageTag = "bn",
-                        actionSummary = "${provider.label} স্ট্রিমিং"
-                    )
-                )
-                sessionState.setIdle()
-                StreamingChatResult.Success
-            },
-            onFailure = { err ->
-                if (speakStreamed) {
-                    voiceEngine.stopSpeaking()
-                }
-                if (err is AlreadyStreamedException) {
-                    StreamingChatResult.PartialFailure(
-                        err.localizedMessage ?: "স্ট্রিম উত্তর সম্পূর্ণ হওয়ার আগেই সংযোগ বিচ্ছিন্ন হয়েছে।"
-                    )
-                } else {
-                    StreamingChatResult.PreStreamFailure
-                }
-            }
-        )
     }
 
     private suspend fun handleAttachmentTurn(
@@ -1888,13 +2005,21 @@ class AssistantCoordinator(
         )
     }
 
-    private suspend fun executeTurnPlan(plan: AyraTurnPlan) {
+    private suspend fun executeTurnPlan(
+        plan: AyraTurnPlan,
+        actionId: String = aiEngine.arbitrationController.createActionId(),
+        respondingRole: RespondingAiRole = aiDiagnostics.value.activeRespondingAiRole
+    ) {
+        if (plan.intent != AyraIntentType.CHAT && !aiEngine.arbitrationController.tryAcquireActionId(actionId)) {
+            Log.w(TAG, "Duplicate actionId=$actionId suppressed for intent=${plan.intent}")
+            return
+        }
         var actionSummary: String? = null
         var finalReply = plan.replyText
         var showSuccess = false
 
         if (plan.needsClarification) {
-            saveAndSpeakAssistantReply(finalReply, "bn")
+            saveAndSpeakAssistantReply(finalReply, "bn", respondingRole = respondingRole)
             return
         }
 
@@ -1908,6 +2033,7 @@ class AssistantCoordinator(
                 val target = plan.targetAppOrContact.ifBlank { plan.urlOrQuery }
                 when (val match = actionEngine.resolveLaunchableAppCandidate(target)) {
                     is ActionEngine.AppLaunchResolution.Matched -> {
+                        lastContextApp = target.lowercase()
                         // Execute Android launch intent immediately without waiting for TTS synthesis/playback
                         val outcome = actionEngine.launchAppByName(target)
                         maybeAutoActivateFloatingOrb("${match.appLabel} খোলা হয়েছে")
@@ -1942,6 +2068,9 @@ class AssistantCoordinator(
                 val ordinalIdx = ActionEngine.parseBengaliOrEnglishOrdinal(
                     plan.screenTargetText.ifBlank { plan.replyText }
                 )
+                lastContextApp = "youtube"
+                if (plan.urlOrQuery.isNotBlank()) lastContextQuery = plan.urlOrQuery
+                lastContextOrdinal = ordinalIdx
                 val cpTaskId = activeCheckpointTaskId ?: UUID.randomUUID().toString()
                 activeCheckpointTaskId = cpTaskId
                 taskRecoveryRepo?.upsertCheckpoint(
@@ -2589,7 +2718,13 @@ class AssistantCoordinator(
             }
         }
 
-        saveAndSpeakAssistantReply(finalReply, "bn", actionSummary = actionSummary, showSuccessPulse = showSuccess)
+        saveAndSpeakAssistantReply(
+            finalReply,
+            "bn",
+            actionSummary = actionSummary,
+            showSuccessPulse = showSuccess,
+            respondingRole = respondingRole
+        )
     }
 
     private fun parseRequestedProviderType(raw: String): AiProviderType? {
@@ -2941,17 +3076,20 @@ class AssistantCoordinator(
         actionSummary: String? = null,
         isError: Boolean = false,
         showSuccessPulse: Boolean = false,
-        proactive: Boolean = false
+        proactive: Boolean = false,
+        respondingRole: RespondingAiRole = aiDiagnostics.value.activeRespondingAiRole
     ) {
+        val cleanReply = AIEngine.sanitizeAssistantReplyText(reply)
         if (isError) {
-            systemHealthMonitor?.recordError(actionSummary ?: "Assistant", reply)
+            systemHealthMonitor?.recordError(actionSummary ?: "Assistant", cleanReply)
         }
+        sessionState.setAiResponse(cleanReply, respondingRole)
         conversationRepo.addMessage(
             ChatMessageEntity(
                 role = "assistant",
-                text = reply,
+                text = cleanReply,
                 languageTag = languageTag,
-                actionSummary = actionSummary,
+                actionSummary = actionSummary ?: respondingRole.badgeText,
                 isError = isError
             )
         )
@@ -2970,11 +3108,13 @@ class AssistantCoordinator(
                 curSnap.shutdownComplete
             )
         if (currentSettings.autoSpeakResponses && !suppressProactiveVoice) {
-            speakWithSettings(reply, currentSettings) {
-                if (commandQueue.isNotEmpty()) {
-                    drainCommandQueueIfReady()
-                } else if (!proactive) {
-                    maybeResumeVoiceLoopAfterReply(isError)
+            aiEngine.arbitrationController.withSpeakerLock(respondingRole) {
+                speakWithSettings(cleanReply, currentSettings) {
+                    if (commandQueue.isNotEmpty()) {
+                        drainCommandQueueIfReady()
+                    } else if (!proactive) {
+                        maybeResumeVoiceLoopAfterReply(isError)
+                    }
                 }
             }
         } else {
@@ -3295,6 +3435,7 @@ class AssistantCoordinator(
         _geminiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GEMINI)
         _groqKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.GROQ)
         _openRouterKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPENROUTER)
+        _openRouterBackupKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPENROUTER_BACKUP)
         _aimlApiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.AIMLAPI)
         _openAiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPENAI)
         _zAiKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.ZAI)
@@ -4034,6 +4175,116 @@ class AssistantCoordinator(
                     _toastBanner.value = "${provider.label} API সংযোগ বিচ্ছিন্ন করা হয়েছে।"
                 }
             }
+        }
+    }
+
+    // --- Independent Backup OpenRouter AI (Second API Key + Independent Model Picker) ---
+    fun updateBackupOpenRouterEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setOpenRouterBackupKeyEnabled(enabled)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Backup OpenRouter AI: ${if (enabled) "চালু" else "বন্ধ"}"
+        }
+    }
+
+    fun updateBackupOpenRouterPaidSwitchApproved(approved: Boolean) {
+        scope.launch {
+            settingsRepo.setOpenRouterBackupKeyPaidSwitchApproved(approved)
+            _toastBanner.value = if (approved) {
+                "Backup OpenRouter-এ ব্যালেন্স থাকলে পেইড মডেল অনুমোদিত"
+            } else {
+                "Backup OpenRouter ফ্রি-সুরক্ষা মোড চালু"
+            }
+        }
+    }
+
+    fun saveBackupOpenRouterKeyOnly(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Backup OpenRouter API Key দিন।"
+            return
+        }
+        apiKeyStore.saveKey(ApiProviderKey.OPENROUTER_BACKUP, trimmed)
+        refreshMaskedKeyStates()
+        _toastBanner.value = "Backup OpenRouter API Key নিরাপদে সংরক্ষিত হয়েছে।"
+    }
+
+    fun connectBackupOpenRouterApi(rawKey: String) {
+        val trimmed = rawKey.trim().ifBlank { apiKeyStore.getKey(ApiProviderKey.OPENROUTER_BACKUP).orEmpty() }
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক Backup OpenRouter API Key দিন।"
+            return
+        }
+        scope.launch {
+            val res = aiEngine.connectBackupOpenRouter(
+                apiKeyOverride = trimmed,
+                preferredModelId = settings.value.openRouterBackupKeyModelId
+            )
+            res.onSuccess { conn ->
+                apiKeyStore.saveKey(ApiProviderKey.OPENROUTER_BACKUP, trimmed)
+                refreshMaskedKeyStates()
+                val freeIds = conn.openRouterModels.filter { it.isFree }.map { it.id }
+                settingsRepo.saveOpenRouterBackupKeyDiscoveryMetadata(
+                    selectedModelId = conn.selectedModel,
+                    availableModels = conn.availableModels,
+                    freeModels = freeIds,
+                    connected = true
+                )
+                firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+                _toastBanner.value = "Backup OpenRouter সংযুক্ত: ${conn.selectedModel}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Backup OpenRouter সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun testBackupOpenRouterConnection() {
+        scope.launch {
+            val res = aiEngine.testBackupOpenRouterConnection(settings.value)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "Backup OpenRouter পরীক্ষা ব্যর্থ" }
+        }
+    }
+
+    fun refreshBackupOpenRouterModels() {
+        scope.launch {
+            val res = aiEngine.refreshBackupOpenRouterModels(settings.value.openRouterBackupKeyModelId)
+            res.onSuccess { models ->
+                val infos = aiDiagnostics.value.openRouterBackupModelInfos
+                val freeIds = infos.filter { it.isFree }.map { it.id }
+                    .ifEmpty { models.filter { OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, it) } }
+                val chosen = aiDiagnostics.value.openRouterBackupSelectedModel.ifBlank { models.firstOrNull().orEmpty() }
+                settingsRepo.saveOpenRouterBackupKeyDiscoveryMetadata(
+                    selectedModelId = chosen,
+                    availableModels = models,
+                    freeModels = freeIds,
+                    connected = true
+                )
+                _toastBanner.value = "${models.size}টি Backup OpenRouter মডেল পাওয়া গেছে"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "Backup OpenRouter মডেল তালিকা আনা যায়নি।"
+            }
+        }
+    }
+
+    fun selectBackupOpenRouterModel(modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isBlank()) return
+        scope.launch {
+            settingsRepo.setOpenRouterBackupKeyModelId(clean)
+            aiEngine.selectBackupOpenRouterModelDiagnostics(clean)
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Backup OpenRouter মডেল নির্ধারিত: $clean"
+        }
+    }
+
+    fun disconnectBackupOpenRouterApi() {
+        scope.launch {
+            apiKeyStore.clearKey(ApiProviderKey.OPENROUTER_BACKUP)
+            refreshMaskedKeyStates()
+            settingsRepo.clearOpenRouterBackupKeyConnection()
+            aiEngine.disconnectBackupOpenRouter()
+            firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
+            _toastBanner.value = "Backup OpenRouter সংযোগ বিচ্ছিন্ন করা হয়েছে।"
         }
     }
 

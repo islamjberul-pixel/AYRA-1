@@ -128,6 +128,12 @@ data class AyraSettings(
     val openRouterFreeModels: List<String> = emptyList(),
     val openRouterPaidSwitchApproved: Boolean = false,
     val openRouterConnectedMeta: Boolean = false,
+    val openRouterBackupKeyEnabled: Boolean = false,
+    val openRouterBackupKeyModelId: String = "",
+    val openRouterBackupKeyAvailableModels: List<String> = emptyList(),
+    val openRouterBackupKeyFreeModels: List<String> = emptyList(),
+    val openRouterBackupKeyPaidSwitchApproved: Boolean = false,
+    val openRouterBackupKeyConnectedMeta: Boolean = false,
     val aimlApiEnabled: Boolean = false,
     val aimlApiModelId: String = "",
     val aimlApiAvailableModels: List<String> = emptyList(),
@@ -197,6 +203,9 @@ data class AyraSettings(
 
     fun effectiveOpenRouterModelLabel(): String =
         openRouterModelId.ifBlank { "সংযুক্ত নয়" }
+
+    fun effectiveBackupOpenRouterModelLabel(): String =
+        openRouterBackupKeyModelId.ifBlank { "সংযুক্ত নয়" }
 
     fun effectiveAimlApiModelLabel(): String =
         aimlApiModelId.ifBlank { "সংযুক্ত নয়" }
@@ -304,6 +313,12 @@ class SettingsRepository(private val context: Context) {
         val OPENROUTER_FREE_MODELS_JSON = stringPreferencesKey("openrouter_free_models_json")
         val OPENROUTER_PAID_SWITCH_APPROVED = booleanPreferencesKey("openrouter_paid_switch_approved")
         val OPENROUTER_CONNECTED = booleanPreferencesKey("openrouter_connected_meta")
+        val OPENROUTER_BACKUP_KEY_ENABLED = booleanPreferencesKey("openrouter_backup_key_enabled")
+        val OPENROUTER_BACKUP_KEY_MODEL_ID = stringPreferencesKey("openrouter_backup_key_model_id")
+        val OPENROUTER_BACKUP_KEY_MODELS_JSON = stringPreferencesKey("openrouter_backup_key_models_json")
+        val OPENROUTER_BACKUP_KEY_FREE_MODELS_JSON = stringPreferencesKey("openrouter_backup_key_free_models_json")
+        val OPENROUTER_BACKUP_KEY_PAID_SWITCH_APPROVED = booleanPreferencesKey("openrouter_backup_key_paid_switch_approved")
+        val OPENROUTER_BACKUP_KEY_CONNECTED = booleanPreferencesKey("openrouter_backup_key_connected_meta")
 
         val AIMLAPI_ENABLED = booleanPreferencesKey("aimlapi_enabled")
         val AIMLAPI_MODEL_ID = stringPreferencesKey("aimlapi_model_id")
@@ -440,6 +455,12 @@ class SettingsRepository(private val context: Context) {
             openRouterFreeModels = decodeStringList(prefs[Keys.OPENROUTER_FREE_MODELS_JSON]),
             openRouterPaidSwitchApproved = prefs[Keys.OPENROUTER_PAID_SWITCH_APPROVED] ?: false,
             openRouterConnectedMeta = prefs[Keys.OPENROUTER_CONNECTED] ?: false,
+            openRouterBackupKeyEnabled = prefs[Keys.OPENROUTER_BACKUP_KEY_ENABLED] ?: false,
+            openRouterBackupKeyModelId = prefs[Keys.OPENROUTER_BACKUP_KEY_MODEL_ID].orEmpty().trim(),
+            openRouterBackupKeyAvailableModels = decodeStringList(prefs[Keys.OPENROUTER_BACKUP_KEY_MODELS_JSON]),
+            openRouterBackupKeyFreeModels = decodeStringList(prefs[Keys.OPENROUTER_BACKUP_KEY_FREE_MODELS_JSON]),
+            openRouterBackupKeyPaidSwitchApproved = prefs[Keys.OPENROUTER_BACKUP_KEY_PAID_SWITCH_APPROVED] ?: false,
+            openRouterBackupKeyConnectedMeta = prefs[Keys.OPENROUTER_BACKUP_KEY_CONNECTED] ?: false,
             aimlApiEnabled = prefs[Keys.AIMLAPI_ENABLED] ?: false,
             aimlApiModelId = prefs[Keys.AIMLAPI_MODEL_ID].orEmpty().trim(),
             aimlApiAvailableModels = decodeStringList(prefs[Keys.AIMLAPI_MODELS_JSON]),
@@ -839,6 +860,43 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setOpenRouterPaidSwitchApproved(approved: Boolean) {
         context.ayraDataStore.edit { it[Keys.OPENROUTER_PAID_SWITCH_APPROVED] = approved }
+    }
+
+    suspend fun saveOpenRouterBackupKeyDiscoveryMetadata(
+        selectedModelId: String,
+        availableModels: List<String>,
+        freeModels: List<String>,
+        connected: Boolean
+    ) {
+        context.ayraDataStore.edit {
+            it[Keys.OPENROUTER_BACKUP_KEY_ENABLED] = connected
+            it[Keys.OPENROUTER_BACKUP_KEY_MODEL_ID] = selectedModelId.trim()
+            it[Keys.OPENROUTER_BACKUP_KEY_MODELS_JSON] = encodeStringList(availableModels)
+            it[Keys.OPENROUTER_BACKUP_KEY_FREE_MODELS_JSON] = encodeStringList(freeModels)
+            it[Keys.OPENROUTER_BACKUP_KEY_CONNECTED] = connected
+        }
+    }
+
+    suspend fun setOpenRouterBackupKeyModelId(modelId: String) {
+        context.ayraDataStore.edit { it[Keys.OPENROUTER_BACKUP_KEY_MODEL_ID] = modelId.trim() }
+    }
+
+    suspend fun setOpenRouterBackupKeyEnabled(enabled: Boolean) {
+        context.ayraDataStore.edit { it[Keys.OPENROUTER_BACKUP_KEY_ENABLED] = enabled }
+    }
+
+    suspend fun setOpenRouterBackupKeyPaidSwitchApproved(approved: Boolean) {
+        context.ayraDataStore.edit { it[Keys.OPENROUTER_BACKUP_KEY_PAID_SWITCH_APPROVED] = approved }
+    }
+
+    suspend fun clearOpenRouterBackupKeyConnection() {
+        context.ayraDataStore.edit {
+            it[Keys.OPENROUTER_BACKUP_KEY_ENABLED] = false
+            it[Keys.OPENROUTER_BACKUP_KEY_MODEL_ID] = ""
+            it[Keys.OPENROUTER_BACKUP_KEY_MODELS_JSON] = "[]"
+            it[Keys.OPENROUTER_BACKUP_KEY_FREE_MODELS_JSON] = "[]"
+            it[Keys.OPENROUTER_BACKUP_KEY_CONNECTED] = false
+        }
     }
 
     suspend fun setTtsProviderType(provider: TtsProviderType) {

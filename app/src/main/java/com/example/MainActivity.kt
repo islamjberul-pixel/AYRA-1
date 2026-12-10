@@ -115,7 +115,6 @@ data class NavTabItem(
 val ayraNavTabs = listOf(
     NavTabItem(AyraRoutes.VOICE, "ভয়েস", Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq),
     NavTabItem(AyraRoutes.TEXT, "লিখে বলুন", Icons.Filled.EditNote, Icons.Outlined.EditNote),
-    NavTabItem(AyraRoutes.TASKS, "কাজ", Icons.Filled.EventNote, Icons.Outlined.EventNote),
     NavTabItem(AyraRoutes.PERMISSIONS, "অনুমতি", Icons.Filled.Security, Icons.Outlined.Security),
     NavTabItem(AyraRoutes.SETTINGS, "সেটিং", Icons.Filled.Settings, Icons.Outlined.Settings)
 )
@@ -146,7 +145,8 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (isVoiceLaunchIntent(intent)) {
             if (viewModel.settings.value.onboardingCompleted) {
-                viewModel.startVoiceInput()
+                val preferBackup = intent.getBooleanExtra(FloatingOrbService.EXTRA_PREFER_BACKUP_AI, false)
+                if (preferBackup) viewModel.startBackupVoiceInput() else viewModel.startPrimaryVoiceInput()
             }
         } else if (viewModel.settings.value.onboardingCompleted) {
             viewModel.greetOnActivation()
@@ -199,6 +199,7 @@ private fun AyraRootApp(
     val geminiKeyMasked by viewModel.geminiKeyMasked.collectAsStateWithLifecycle()
     val groqKeyMasked by viewModel.groqKeyMasked.collectAsStateWithLifecycle()
     val openRouterKeyMasked by viewModel.openRouterKeyMasked.collectAsStateWithLifecycle()
+    val openRouterBackupKeyMasked by viewModel.openRouterBackupKeyMasked.collectAsStateWithLifecycle()
     val aimlApiKeyMasked by viewModel.aimlApiKeyMasked.collectAsStateWithLifecycle()
     val openAiKeyMasked by viewModel.openAiKeyMasked.collectAsStateWithLifecycle()
     val zAiKeyMasked by viewModel.zAiKeyMasked.collectAsStateWithLifecycle()
@@ -210,6 +211,7 @@ private fun AyraRootApp(
     val elevenLabsKeyMasked by viewModel.elevenLabsKeyMasked.collectAsStateWithLifecycle()
     val audioDiagnostics by viewModel.audioDiagnostics.collectAsStateWithLifecycle()
     val pendingMediaRequest by viewModel.pendingMediaRequest.collectAsStateWithLifecycle()
+    val lastPickedFileMeta by viewModel.lastPickedFileMeta.collectAsStateWithLifecycle()
     val ambientWakeState by viewModel.ambientWakeState.collectAsStateWithLifecycle()
     val callCapabilities by viewModel.callCapabilities.collectAsStateWithLifecycle()
     val notes by viewModel.notes.collectAsStateWithLifecycle()
@@ -412,6 +414,7 @@ private fun AyraRootApp(
                 geminiKeyMasked = geminiKeyMasked,
                 groqKeyMasked = groqKeyMasked,
                 openRouterKeyMasked = openRouterKeyMasked,
+                openRouterBackupKeyMasked = openRouterBackupKeyMasked,
                 aimlApiKeyMasked = aimlApiKeyMasked,
                 openAiKeyMasked = openAiKeyMasked,
                 zAiKeyMasked = zAiKeyMasked,
@@ -422,6 +425,7 @@ private fun AyraRootApp(
                 elevenLabsSubscription = elevenLabsSubscription,
                 elevenLabsKeyMasked = elevenLabsKeyMasked,
                 audioDiagnostics = audioDiagnostics,
+                lastPickedFileMeta = lastPickedFileMeta,
                 ambientWakeState = ambientWakeState,
                 callCapabilities = callCapabilities,
                 notes = notes,
@@ -477,6 +481,7 @@ private fun MainAuthenticatedShell(
     geminiKeyMasked: String,
     groqKeyMasked: String,
     openRouterKeyMasked: String,
+    openRouterBackupKeyMasked: String,
     aimlApiKeyMasked: String,
     openAiKeyMasked: String,
     zAiKeyMasked: String,
@@ -487,6 +492,7 @@ private fun MainAuthenticatedShell(
     elevenLabsSubscription: com.example.voice.ElevenLabsSubscriptionInfo,
     elevenLabsKeyMasked: String,
     audioDiagnostics: com.example.voice.AudioDiagnosticSnapshot,
+    lastPickedFileMeta: com.example.session.FileMetadataInfo?,
     ambientWakeState: com.example.voice.AmbientWakeState,
     callCapabilities: com.example.action.CallControlCapabilities,
     notes: List<com.example.data.local.NoteEntity>,
@@ -622,6 +628,8 @@ private fun MainAuthenticatedShell(
                             ambientWakeState = ambientWakeState,
                             restorableCheckpoint = restorableCheckpoint,
                             onStartVoice = viewModel::startVoiceInput,
+                            onStartPrimaryVoice = viewModel::startPrimaryVoiceInput,
+                            onStartBackupVoice = viewModel::startBackupVoiceInput,
                             onStopVoice = viewModel::stopVoiceInput,
                             onInterruptSpeaking = viewModel::interruptSpeaking,
                             onEndSession = viewModel::endAssistantSession,
@@ -717,7 +725,13 @@ private fun MainAuthenticatedShell(
                             onRequestScreenCapture = { onRequestMediaProjectionPermission() },
                             onStopScreenCapture = viewModel::stopMediaProjectionCapture,
                             onRefreshStatuses = viewModel::refreshPermissions,
-                            onOpenBatteryOptimization = viewModel::openBatteryOptimizationSettings
+                            onOpenBatteryOptimization = viewModel::openBatteryOptimizationSettings,
+                            lastPickedFileMeta = lastPickedFileMeta,
+                            onPickedGalleryMedia = { uri, isVideo ->
+                                viewModel.onPickedMediaFromGallery(uri, isVideo = isVideo, query = "")
+                            },
+                            onAttachDocument = viewModel::attachDocumentUri,
+                            onDeleteLastPickedFile = viewModel::deleteLastPickedFile
                         )
                     }
                     composable(AyraRoutes.SETTINGS) {
@@ -829,7 +843,16 @@ private fun MainAuthenticatedShell(
                             onContactDeveloperWhatsApp = viewModel::openDeveloperWhatsApp,
                             systemHealthReport = systemHealthReport,
                             onRunSystemHealthCheck = viewModel::runSystemHealthCheck,
-                            onClearSystemDiagnostics = viewModel::clearSystemDiagnostics
+                            onClearSystemDiagnostics = viewModel::clearSystemDiagnostics,
+                            backupOpenRouterKeyMasked = openRouterBackupKeyMasked,
+                            onUpdateBackupOpenRouterEnabled = viewModel::updateBackupOpenRouterEnabled,
+                            onSaveBackupOpenRouterKeyOnly = viewModel::saveBackupOpenRouterKeyOnly,
+                            onConnectBackupOpenRouterApi = viewModel::connectBackupOpenRouterApi,
+                            onTestBackupOpenRouterConnection = viewModel::testBackupOpenRouterConnection,
+                            onRefreshBackupOpenRouterModels = viewModel::refreshBackupOpenRouterModels,
+                            onSelectBackupOpenRouterModel = viewModel::selectBackupOpenRouterModel,
+                            onDisconnectBackupOpenRouterApi = viewModel::disconnectBackupOpenRouterApi,
+                            onOpenProductivity = { navigateToTab(AyraRoutes.TASKS) }
                         )
                     }
                 }

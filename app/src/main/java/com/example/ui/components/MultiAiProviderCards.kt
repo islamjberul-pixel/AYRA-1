@@ -290,6 +290,7 @@ fun DedicatedProviderApiCard(
     var modelDraft by remember(provider, resolved.selectedModel) {
         mutableStateOf(resolved.selectedModel)
     }
+    var showOpenRouterPicker by remember(provider) { mutableStateOf(false) }
 
     val isEnabled = settings.isProviderEnabled(provider)
     val isConnected = resolved.health is ProviderHealthStatus.Connected
@@ -597,80 +598,416 @@ fun DedicatedProviderApiCard(
                 }
             }
 
-            // Available Model Chips
-            if (resolved.availableModels.isNotEmpty()) {
-                val orInfoMap = if (provider == AiProviderType.OPENROUTER) {
-                    aiDiagnostics.openRouterModelInfos.associateBy { it.id }
-                } else {
-                    emptyMap()
-                }
-                Text(
-                    text = "নির্বাচিত ও উপলব্ধ মডেল (${resolved.availableModels.size}টি):",
-                    style = MaterialTheme.typography.labelMedium
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+            // Compact Selected Model + Modal Dialog for OpenRouter (NO huge inline list)
+            if (provider == AiProviderType.OPENROUTER) {
+                Surface(
+                    color = AyraGraphiteElevated,
+                    border = BorderStroke(1.dp, AyraCyanHighlight.copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    resolved.availableModels.take(8).forEachIndexed { idx, modelId ->
-                        val info = orInfoMap[modelId]
-                        val toolCapable = info?.supportsToolCalling
-                            ?: OpenAiCompatibleProviderClient.isModelToolCapable(provider, modelId)
-                        val isFree = info?.isFree
-                            ?: OpenAiCompatibleProviderClient.isFreeTierModel(provider, modelId)
-                        val ctxBadge = info?.contextLength?.takeIf { it >= 1000L }?.let { "${it / 1000L}K" }
-                        val bnBadge = if (info != null && info.bengaliScore >= 75) "বাংলা✓" else null
-                        val badgeSuffix = buildString {
-                            append(if (isFree) " • :free" else if (provider == AiProviderType.OPENROUTER) " • Paid" else "")
-                            if (ctxBadge != null) append(" • $ctxBadge")
-                            if (bnBadge != null) append(" • $bnBadge")
-                            append(if (toolCapable) " • Tools✓" else " • Chat")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Default Model Name",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AyraCyanHighlight
+                            )
+                            Text(
+                                text = resolved.selectedModel.ifBlank { "সংযুক্ত নয় (প্রথমে Connect করুন)" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("provider_openrouter_default_model_text")
+                            )
                         }
-                        FilterChip(
-                            selected = resolved.selectedModel == modelId,
-                            onClick = {
-                                modelDraft = modelId
-                                onSelectModel(modelId)
-                            },
-                            label = {
-                                Text(
-                                    text = "$modelId$badgeSuffix",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            modifier = Modifier.testTag("${tagPrefix}_model_chip_$idx")
+                        Button(
+                            onClick = { showOpenRouterPicker = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("provider_openrouter_change_model_button")
+                        ) {
+                            Text("Change Model")
+                        }
+                    }
+                }
+                if (showOpenRouterPicker) {
+                    OpenRouterModelPickerDialog(
+                        title = "Primary OpenRouter মডেল নির্বাচন",
+                        currentModelId = resolved.selectedModel,
+                        modelInfos = aiDiagnostics.openRouterModelInfos,
+                        fallbackModelIds = resolved.availableModels,
+                        paidSwitchApproved = settings.openRouterPaidSwitchApproved,
+                        hasPositiveBalance = aiDiagnostics.openRouterHasPositiveBalance,
+                        onRefreshModels = onDetectModels,
+                        onSelectModel = { modelId, _ ->
+                            modelDraft = modelId
+                            onSelectModel(modelId)
+                        },
+                        onDismiss = { showOpenRouterPicker = false }
+                    )
+                }
+            } else {
+                // Available Model Chips for non-OpenRouter providers
+                if (resolved.availableModels.isNotEmpty()) {
+                    Text(
+                        text = "নির্বাচিত ও উপলব্ধ মডেল (${resolved.availableModels.size}টি):",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        resolved.availableModels.take(8).forEachIndexed { idx, modelId ->
+                            val toolCapable = OpenAiCompatibleProviderClient.isModelToolCapable(provider, modelId)
+                            val isFree = OpenAiCompatibleProviderClient.isFreeTierModel(provider, modelId)
+                            val badgeSuffix = buildString {
+                                if (isFree) append(" • :free")
+                                append(if (toolCapable) " • Tools✓" else " • Chat")
+                            }
+                            FilterChip(
+                                selected = resolved.selectedModel == modelId,
+                                onClick = {
+                                    modelDraft = modelId
+                                    onSelectModel(modelId)
+                                },
+                                label = {
+                                    Text(
+                                        text = "$modelId$badgeSuffix",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier.testTag("${tagPrefix}_model_chip_$idx")
+                            )
+                        }
+                    }
+                }
+
+                // Custom / Direct Model ID Entry
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        label = { Text("${provider.label} Model ID") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("${tagPrefix}_model_input")
+                    )
+                    Button(
+                        onClick = { onSelectModel(modelDraft.trim()) },
+                        enabled = modelDraft.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("${tagPrefix}_set_model_button")
+                    ) {
+                        Text("সেট")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BackupOpenRouterApiCard(
+    settings: AyraSettings,
+    aiDiagnostics: AiProviderDiagnostics,
+    maskedSavedKey: String,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSaveKeyOnly: (String) -> Unit,
+    onConnectOrTest: (String) -> Unit,
+    onDetectModels: () -> Unit,
+    onSelectModel: (modelId: String, approvePaidSwitch: Boolean) -> Unit,
+    onDisconnect: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val uriHandler = LocalUriHandler.current
+    var apiKeyInput by remember { mutableStateOf("") }
+    var keyVisible by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+
+    val health = aiDiagnostics.openRouterBackupHealth
+    val selectedModel = aiDiagnostics.openRouterBackupSelectedModel
+        .ifBlank { settings.openRouterBackupKeyModelId }
+    val availableModels = aiDiagnostics.openRouterBackupAvailableModels
+        .ifEmpty { settings.openRouterBackupKeyAvailableModels }
+
+    val isConnected = health is ProviderHealthStatus.Connected
+    val isChecking = health is ProviderHealthStatus.Checking
+    val isError = health is ProviderHealthStatus.Failed
+
+    val statusColor = when {
+        isConnected -> AyraSuccess
+        isError -> AyraError
+        isChecking -> AyraCyanHighlight
+        health is ProviderHealthStatus.Ready -> AyraWarning
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val statusText = when (health) {
+        is ProviderHealthStatus.Connected -> health.detail
+        is ProviderHealthStatus.Failed -> "ব্যর্থ: ${health.error}"
+        ProviderHealthStatus.Checking -> "Backup OpenRouter যাচাই চলছে..."
+        ProviderHealthStatus.Ready -> "API Key সংরক্ষিত — পরীক্ষা করুন"
+        ProviderHealthStatus.Unconfigured -> "সংযুক্ত নয় (Primary AI ব্যর্থ হলে স্বয়ংক্রিয়ভাবে কাজ করবে)"
+    }
+
+    Surface(
+        color = AyraGraphiteElevated.copy(alpha = 0.72f),
+        border = BorderStroke(
+            1.dp,
+            when {
+                isConnected -> AyraSuccess.copy(alpha = 0.45f)
+                isError -> AyraError.copy(alpha = 0.45f)
+                else -> AyraMetallicPurple.copy(alpha = 0.45f)
+            }
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("backup_openrouter_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SmartToy,
+                    contentDescription = null,
+                    tint = if (isConnected) AyraSuccess else AyraMetallicPurple,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "1B. Backup OpenRouter AI (AI 2)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (maskedSavedKey.isNotBlank()) "সংরক্ষিত: $maskedSavedKey" else "স্বতন্ত্র ২য় OpenRouter API Key",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (maskedSavedKey.isNotBlank()) AyraCyanHighlight else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.openRouterBackupKeyEnabled,
+                    onCheckedChange = onToggleEnabled,
+                    modifier = Modifier.testTag("backup_openrouter_enabled_switch")
+                )
+            }
+
+            Surface(
+                color = statusColor.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = statusColor,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+
+            Text(
+                text = "কোটা / ক্রেডিট: ${aiDiagnostics.openRouterBackupUsageOrCredits}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            OutlinedTextField(
+                value = apiKeyInput,
+                onValueChange = { apiKeyInput = it },
+                label = { Text("sk-or-... (Backup OpenRouter API Key)") },
+                singleLine = true,
+                visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(
+                        onClick = { keyVisible = !keyVisible },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("backup_openrouter_toggle_visibility")
+                    ) {
+                        Icon(
+                            imageVector = if (keyVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (keyVisible) "API Key লুকান" else "API Key দেখুন"
                         )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("backup_openrouter_api_input")
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(role = Role.Button) {
+                        runCatching { uriHandler.openUri(AiProviderType.OPENROUTER.apiKeyDocsUrl) }
+                    }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Filled.Key, contentDescription = null, tint = AyraCyanHighlight, modifier = Modifier.size(15.dp))
+                Text(
+                    text = "Get Backup OpenRouter API Key: ${AiProviderType.OPENROUTER.apiKeyDocsUrl}",
+                    style = MaterialTheme.typography.labelMedium.copy(textDecoration = TextDecoration.Underline),
+                    color = AyraCyanHighlight,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = AyraCyanHighlight, modifier = Modifier.size(15.dp))
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val trimmed = apiKeyInput.trim()
+                        if (trimmed.isNotBlank()) {
+                            onSaveKeyOnly(trimmed)
+                            apiKeyInput = ""
+                        }
+                    },
+                    enabled = !isChecking && apiKeyInput.trim().length >= 8,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("backup_openrouter_save_key_button")
+                ) {
+                    Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Save Key")
+                }
+
+                val canTestOrConnect = !isChecking && (apiKeyInput.isNotBlank() || maskedSavedKey.isNotBlank())
+                Button(
+                    onClick = {
+                        val trimmed = apiKeyInput.trim()
+                        onConnectOrTest(trimmed)
+                        if (trimmed.isNotBlank()) apiKeyInput = ""
+                    },
+                    enabled = canTestOrConnect,
+                    colors = ButtonDefaults.buttonColors(containerColor = AyraMetallicPurple),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("backup_openrouter_test_button")
+                ) {
+                    if (isChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(
+                        when {
+                            isChecking -> "যাচাই হচ্ছে..."
+                            apiKeyInput.isNotBlank() -> "Connect"
+                            else -> "Test Connection"
+                        }
+                    )
+                }
+
+                if (maskedSavedKey.isNotBlank() || isConnected) {
+                    OutlinedButton(
+                        onClick = {
+                            apiKeyInput = ""
+                            onDisconnect()
+                        },
+                        enabled = !isChecking,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("backup_openrouter_disconnect_button")
+                    ) {
+                        Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Disconnect")
                     }
                 }
             }
 
-            // Custom / Direct Model ID Entry
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Surface(
+                color = AyraGraphiteElevated,
+                border = BorderStroke(1.dp, AyraMetallicPurple.copy(alpha = 0.35f)),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedTextField(
-                    value = modelDraft,
-                    onValueChange = { modelDraft = it },
-                    label = { Text("${provider.label} Model ID") },
-                    singleLine = true,
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("${tagPrefix}_model_input")
-                )
-                Button(
-                    onClick = { onSelectModel(modelDraft.trim()) },
-                    enabled = modelDraft.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("${tagPrefix}_set_model_button")
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("সেট")
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Default Model Name",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AyraMetallicPurple
+                        )
+                        Text(
+                            text = selectedModel.ifBlank { "সংযুক্ত নয়" },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("backup_openrouter_default_model_text")
+                        )
+                    }
+                    Button(
+                        onClick = { showModelPicker = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("backup_openrouter_change_model_button")
+                    ) {
+                        Text("Change Model")
+                    }
                 }
+            }
+
+            if (showModelPicker) {
+                OpenRouterModelPickerDialog(
+                    title = "Backup OpenRouter মডেল নির্বাচন",
+                    currentModelId = selectedModel,
+                    modelInfos = aiDiagnostics.openRouterBackupModelInfos,
+                    fallbackModelIds = availableModels,
+                    paidSwitchApproved = settings.openRouterBackupKeyPaidSwitchApproved,
+                    hasPositiveBalance = aiDiagnostics.openRouterBackupHasPositiveBalance,
+                    onRefreshModels = onDetectModels,
+                    onSelectModel = onSelectModel,
+                    onDismiss = { showModelPicker = false }
+                )
             }
         }
     }

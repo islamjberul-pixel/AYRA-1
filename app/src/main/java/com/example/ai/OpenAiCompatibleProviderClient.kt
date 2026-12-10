@@ -44,7 +44,8 @@ data class OpenRouterModelInfo(
     val contextLength: Long = 0L,
     val supportsToolCalling: Boolean = true,
     val supportsStreaming: Boolean = true,
-    val bengaliScore: Int = 50
+    val bengaliScore: Int = 50,
+    val supportsBengaliDetected: Boolean = false
 )
 
 data class OpenRouterKeyStatus(
@@ -104,6 +105,39 @@ class OpenAiCompatibleProviderClient(
 
     fun isConfigured(provider: AiProviderType): Boolean =
         configuredApiKey(provider).isNotBlank()
+
+    fun configuredBackupOpenRouterKey(): String =
+        NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.OPENROUTER_BACKUP))
+
+    fun isBackupOpenRouterConfigured(): Boolean =
+        configuredBackupOpenRouterKey().isNotBlank()
+
+    suspend fun connectAndDetectBackupOpenRouter(
+        apiKeyOverride: String? = null,
+        preferredModel: String = ""
+    ): Result<DedicatedProviderConnectionResult> {
+        val effectiveKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredBackupOpenRouterKey())
+        return connectAndDetect(
+            provider = AiProviderType.OPENROUTER,
+            apiKeyOverride = effectiveKey,
+            preferredModel = preferredModel
+        )
+    }
+
+    suspend fun fetchBackupOpenRouterModelsDetailed(
+        apiKeyOverride: String? = null
+    ): Result<List<OpenRouterModelInfo>> {
+        val effectiveKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredBackupOpenRouterKey())
+        return fetchOpenRouterModelsDetailed(apiKeyOverride = effectiveKey)
+    }
+
+    suspend fun queryBackupOpenRouterKeyStatus(
+        apiKeyOverride: String? = null
+    ): OpenRouterKeyStatus? {
+        val effectiveKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredBackupOpenRouterKey())
+        if (effectiveKey.isBlank()) return null
+        return fetchOpenRouterKeyStatus(effectiveKey)
+    }
 
     suspend fun connectAndDetect(
         provider: AiProviderType,
@@ -804,6 +838,9 @@ class OpenAiCompatibleProviderClient(
                         } else {
                             isModelToolCapable(AiProviderType.OPENROUTER, id)
                         }
+                        val description = item.optString("description", "")
+                        val archModality = item.optJSONObject("architecture")?.optString("modality").orEmpty()
+                        val bengaliReliable = detectReliableBengaliSupport(id, name, description, archModality)
                         add(
                             OpenRouterModelInfo(
                                 id = id,
@@ -812,7 +849,8 @@ class OpenAiCompatibleProviderClient(
                                 contextLength = contextLen,
                                 supportsToolCalling = supportsTools,
                                 supportsStreaming = true,
-                                bengaliScore = computeOpenRouterBengaliScore(id)
+                                bengaliScore = computeOpenRouterBengaliScore(id),
+                                supportsBengaliDetected = bengaliReliable
                             )
                         )
                     }
@@ -846,6 +884,26 @@ class OpenAiCompatibleProviderClient(
                     isFreeTier = isFreeTier
                 )
             }.getOrNull()
+        }
+
+        private fun detectReliableBengaliSupport(
+            modelId: String,
+            name: String,
+            description: String,
+            @Suppress("UNUSED_PARAMETER") modality: String
+        ): Boolean {
+            val haystack = "$modelId $name $description".lowercase()
+            return "bengali" in haystack ||
+                "bangla" in haystack ||
+                "multilingual" in haystack ||
+                "indic" in haystack ||
+                "gemini-2." in haystack ||
+                "claude-3" in haystack ||
+                "claude-sonnet-4" in haystack ||
+                "gpt-4o" in haystack ||
+                "qwen-2.5" in haystack ||
+                "qwen2.5" in haystack ||
+                "qwen3" in haystack
         }
 
         private fun computeOpenRouterBengaliScore(modelId: String): Int {

@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +28,8 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocationOn
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -55,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import com.example.permissions.PermissionItemState
 import com.example.permissions.PermissionKind
 import com.example.permissions.PermissionStatusBadge
+import com.example.session.FileMetadataInfo
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
 import com.example.ui.theme.AyraCyanHighlight
@@ -73,12 +79,37 @@ fun PermissionsScreen(
     onStopScreenCapture: () -> Unit,
     onRefreshStatuses: () -> Unit,
     onOpenBatteryOptimization: () -> Unit = { onOpenSettings(PermissionKind.BATTERY_OPTIMIZATION_SETTINGS) },
+    lastPickedFileMeta: FileMetadataInfo? = null,
+    onPickedGalleryMedia: (Uri, Boolean) -> Unit = { _, _ -> },
+    onAttachDocument: (Uri) -> Unit = {},
+    onDeleteLastPickedFile: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         onRefreshStatuses()
+    }
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickedGalleryMedia(uri, false)
+        }
+    }
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onPickedGalleryMedia(uri, true)
+        }
+    }
+    val safDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onAttachDocument(uri)
+        }
     }
 
     AyraMidnightBackdrop(modifier = modifier.fillMaxSize()) {
@@ -253,6 +284,128 @@ fun PermissionsScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = AyraWarning
                                 )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraCyanHighlight.copy(alpha = 0.45f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("file_access_control_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "নিরাপদ ফাইল ও মিডিয়া অ্যাক্সেস (Photo Picker ও SAF)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "গুগল প্লে নীতি মেনে কোনো ব্রড স্টোরেজ অনুমতি ছাড়াই ছবি, ভিডিও ও ডকুমেন্ট নির্বাচন করুন এবং নিশ্চিতকরণের পর Delete করুন।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        photoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("pick_image_button")
+                                ) {
+                                    Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("ছবি")
+                                }
+                                Button(
+                                    onClick = {
+                                        videoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("pick_video_button")
+                                ) {
+                                    Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("ভিডিও")
+                                }
+                                OutlinedButton(
+                                    onClick = { safDocLauncher.launch(arrayOf("*/*")) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("pick_document_button")
+                                ) {
+                                    Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("ডকুমেন্ট")
+                                }
+                            }
+                            if (lastPickedFileMeta != null) {
+                                Surface(
+                                    color = AyraSuccess.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("picked_file_metadata_text")
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(
+                                            text = "নির্বাচিত ফাইল: ${lastPickedFileMeta.displayName}",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        val sizeStr = if (lastPickedFileMeta.sizeBytes >= 0L) {
+                                            FileMetadataInfo.formatFileSize(lastPickedFileMeta.sizeBytes)
+                                        } else {
+                                            "অজানা"
+                                        }
+                                        val mimeStr = lastPickedFileMeta.mimeType.ifBlank { "অজানা" }
+                                        Text(
+                                            text = "সাইজ: $sizeStr • ধরন: $mimeStr",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onDeleteLastPickedFile,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("delete_picked_file_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = AyraError,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("নির্বাচিত ফাইল Delete করুন", color = AyraError)
                             }
                         }
                     }

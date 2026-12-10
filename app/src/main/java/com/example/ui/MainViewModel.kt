@@ -32,6 +32,7 @@ import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionItemState
 import com.example.permissions.PermissionKind
 import com.example.session.AssistantSessionSnapshot
+import com.example.session.FileMetadataInfo
 import com.example.session.MissingPermissionPrompt
 import com.example.session.PendingAttachment
 import com.example.session.VoiceCloneUiState
@@ -85,6 +86,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val geminiKeyMasked: StateFlow<String> = coordinator.geminiKeyMasked
     val groqKeyMasked: StateFlow<String> = coordinator.groqKeyMasked
     val openRouterKeyMasked: StateFlow<String> = coordinator.openRouterKeyMasked
+    val openRouterBackupKeyMasked: StateFlow<String> = coordinator.openRouterBackupKeyMasked
     val aimlApiKeyMasked: StateFlow<String> = coordinator.aimlApiKeyMasked
     val openAiKeyMasked: StateFlow<String> = coordinator.openAiKeyMasked
     val zAiKeyMasked: StateFlow<String> = coordinator.zAiKeyMasked
@@ -104,6 +106,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val lastBrowserSearchUrl: StateFlow<String?> = coordinator.lastBrowserSearchUrl
     val pendingAttachment: StateFlow<PendingAttachment?> = coordinator.pendingAttachment
     val pendingMediaRequest: StateFlow<PendingMediaRequest?> = coordinator.pendingMediaRequest
+    val lastPickedFileMeta: StateFlow<FileMetadataInfo?> = coordinator.lastPickedFileMeta
     val permissionItems: StateFlow<List<PermissionItemState>> = coordinator.permissionItems
     val toastBanner: StateFlow<String?> = coordinator.toastBanner
     val restorableCheckpoint: StateFlow<TaskCheckpointEntity?> = coordinator.restorableCheckpoint
@@ -129,7 +132,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun completeOnboardingWithName(name: String) = coordinator.completeOnboardingWithName(name)
     fun greetOnActivation() = coordinator.greetIfNewSession()
-    fun startVoiceInput() = coordinator.startVoiceSession(greetIfFirstTurn = true)
+    fun startVoiceInput() = coordinator.startVoiceSession(greetIfFirstTurn = true, preferBackupAi = false)
+    fun startPrimaryVoiceInput() = coordinator.startVoiceSession(greetIfFirstTurn = true, preferBackupAi = false)
+    fun startBackupVoiceInput() = coordinator.startVoiceSession(greetIfFirstTurn = true, preferBackupAi = true)
     fun stopVoiceInput() = coordinator.stopVoiceInput()
     fun interruptSpeaking() = coordinator.interruptSpeaking()
     fun pauseVoiceSession() = coordinator.pauseVoiceSession()
@@ -183,6 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearPendingMediaRequest() = coordinator.clearPendingMediaRequest()
     fun onPickedMediaFromGallery(uri: Uri, isVideo: Boolean, query: String = "") =
         coordinator.onPickedMediaFromGallery(uri, isVideo, query)
+    fun deleteLastPickedFile() = coordinator.requestDeleteLastPickedFile()
     fun onSystemMediaDeleteCompleted(deleted: Boolean, displayName: String) =
         coordinator.onSystemMediaDeleteCompleted(deleted, displayName)
     fun sendMessage(rawInput: String) = coordinator.sendMessage(rawInput)
@@ -306,6 +312,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.selectDedicatedProviderModel(provider, modelId)
     fun disconnectDedicatedProviderApi(provider: AiProviderType) =
         coordinator.disconnectDedicatedProviderApi(provider)
+    fun updateBackupOpenRouterEnabled(enabled: Boolean) =
+        coordinator.updateBackupOpenRouterEnabled(enabled)
+    fun updateBackupOpenRouterPaidSwitchApproved(approved: Boolean) =
+        coordinator.updateBackupOpenRouterPaidSwitchApproved(approved)
+    fun saveBackupOpenRouterKeyOnly(rawKey: String) =
+        coordinator.saveBackupOpenRouterKeyOnly(rawKey)
+    fun connectBackupOpenRouterApi(rawKey: String) =
+        coordinator.connectBackupOpenRouterApi(rawKey)
+    fun testBackupOpenRouterConnection() =
+        coordinator.testBackupOpenRouterConnection()
+    fun refreshBackupOpenRouterModels() =
+        coordinator.refreshBackupOpenRouterModels()
+    fun selectBackupOpenRouterModel(modelId: String, paidApproved: Boolean = false) {
+        if (paidApproved) {
+            coordinator.updateBackupOpenRouterPaidSwitchApproved(true)
+        }
+        coordinator.selectBackupOpenRouterModel(modelId)
+    }
+    fun disconnectBackupOpenRouterApi() =
+        coordinator.disconnectBackupOpenRouterApi()
     fun updateSilentModeEnabled(enabled: Boolean) = coordinator.updateSilentModeEnabled(enabled)
     fun updateProactiveScreenAwareness(enabled: Boolean) = coordinator.updateProactiveScreenAwareness(enabled)
     fun updateAmbientListeningEnabled(enabled: Boolean) = coordinator.updateAmbientListeningEnabled(enabled)

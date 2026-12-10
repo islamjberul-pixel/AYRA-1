@@ -415,11 +415,11 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `navigation has exact 5 Bengali tabs starting on voice home`() {
-        assertEquals(5, ayraNavTabs.size)
+    fun `navigation has exact 4 Bengali tabs starting on voice home`() {
+        assertEquals(4, ayraNavTabs.size)
         assertEquals(AyraRoutes.VOICE, ayraNavTabs.first().route)
         assertEquals(
-            listOf("ভয়েস", "লিখে বলুন", "কাজ", "অনুমতি", "সেটিং"),
+            listOf("ভয়েস", "লিখে বলুন", "অনুমতি", "সেটিং"),
             ayraNavTabs.map { it.label }
         )
     }

@@ -1,7 +1,9 @@
 package com.example.session
 
+import com.example.ai.RespondingAiRole
 import com.example.voice.AudioSessionDiagnostics
 import com.example.voice.LipSyncFrame
+import com.example.voice.LiveTranscriptProcessor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +49,13 @@ data class AssistantSessionSnapshot(
     val liveCaptionText: String = "",
     val livePartialTranscript: String = "",
     val liveFinalTranscript: String = "",
+    val livePrimaryUserTranscript: String = "",
+    val liveBackupUserTranscript: String = "",
+    val aiResponseText: String = "",
+    val respondingAiRole: RespondingAiRole = RespondingAiRole.PRIMARY,
+    val primaryAiEnabled: Boolean = true,
+    val backupAiEnabled: Boolean = false,
+    val activeBackupMicSelected: Boolean = false,
     val isTranscriptFinal: Boolean = false,
     val transcriptHeader: String = "",
     val activeTaskSectionText: String = "",
@@ -116,6 +125,13 @@ class AssistantSessionStateHolder {
                 liveCaptionText = "",
                 livePartialTranscript = "",
                 liveFinalTranscript = "",
+                livePrimaryUserTranscript = "",
+                liveBackupUserTranscript = "",
+                aiResponseText = "",
+                respondingAiRole = current.respondingAiRole,
+                primaryAiEnabled = current.primaryAiEnabled,
+                backupAiEnabled = current.backupAiEnabled,
+                activeBackupMicSelected = false,
                 isTranscriptFinal = false,
                 transcriptHeader = "",
                 activeTaskSectionText = "",
@@ -148,12 +164,33 @@ class AssistantSessionStateHolder {
         _snapshot.update { it.copy(isVoiceConversationActive = active) }
     }
 
+    fun setActiveAiMicPreference(preferBackup: Boolean) {
+        _snapshot.update {
+            it.copy(
+                activeBackupMicSelected = preferBackup,
+                respondingAiRole = if (preferBackup) RespondingAiRole.BACKUP else RespondingAiRole.PRIMARY
+            )
+        }
+    }
+
+    fun setAiResponse(replyText: String, role: RespondingAiRole) {
+        val clean = replyText.trim()
+        _snapshot.update {
+            it.copy(
+                aiResponseText = clean,
+                respondingAiRole = role
+            )
+        }
+    }
+
     fun clearTranscript() {
         finalTranscriptHoldJob?.cancel()
         _snapshot.update {
             it.copy(
                 livePartialTranscript = "",
                 liveFinalTranscript = "",
+                livePrimaryUserTranscript = "",
+                liveBackupUserTranscript = "",
                 isTranscriptFinal = false,
                 transcriptHeader = ""
             )
@@ -165,6 +202,7 @@ class AssistantSessionStateHolder {
         val cleaned = normalizePartialTranscript(text)
         val normalizedRms = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
         updateSnapshot { current ->
+            val syncedText = if (cleaned.isNotBlank()) cleaned else current.livePrimaryUserTranscript
             current.copy(
                 isSessionActive = true,
                 phase = AssistantPhase.LISTENING,
@@ -180,6 +218,8 @@ class AssistantSessionStateHolder {
                 liveCaptionText = "",
                 livePartialTranscript = cleaned,
                 liveFinalTranscript = if (cleaned.isNotBlank()) "" else current.liveFinalTranscript,
+                livePrimaryUserTranscript = syncedText,
+                liveBackupUserTranscript = syncedText,
                 isTranscriptFinal = false,
                 transcriptHeader = if (cleaned.isNotBlank()) HEADER_LISTENING_PARTIAL else "",
                 errorText = null,
@@ -190,11 +230,14 @@ class AssistantSessionStateHolder {
 
     fun finalizeTranscript(text: String, scheduleHoldClear: Boolean = false) {
         finalTranscriptHoldJob?.cancel()
-        val cleaned = normalizePartialTranscript(text)
+        val cleaned = LiveTranscriptProcessor.processFinal(text)
         _snapshot.update { current ->
+            val syncedText = if (cleaned.isNotBlank()) cleaned else current.livePrimaryUserTranscript
             current.copy(
                 livePartialTranscript = "",
                 liveFinalTranscript = cleaned,
+                livePrimaryUserTranscript = syncedText,
+                liveBackupUserTranscript = syncedText,
                 isTranscriptFinal = cleaned.isNotBlank(),
                 transcriptHeader = if (cleaned.isNotBlank()) HEADER_FINAL_COMMAND else "",
                 statusText = if (cleaned.isNotBlank()) cleaned else current.statusText
@@ -248,6 +291,8 @@ class AssistantSessionStateHolder {
                 liveCaptionText = "",
                 livePartialTranscript = nextPartial,
                 liveFinalTranscript = if (enteringListening || nextPartial.isNotBlank()) "" else current.liveFinalTranscript,
+                livePrimaryUserTranscript = nextPartial.ifBlank { current.livePrimaryUserTranscript },
+                liveBackupUserTranscript = nextPartial.ifBlank { current.liveBackupUserTranscript },
                 isTranscriptFinal = if (enteringListening || nextPartial.isNotBlank()) false else current.isTranscriptFinal,
                 transcriptHeader = nextHeader,
                 lipSyncFrame = LipSyncFrame(),
@@ -608,6 +653,9 @@ class AssistantSessionStateHolder {
                 liveCaptionText = "",
                 livePartialTranscript = "",
                 liveFinalTranscript = "",
+                livePrimaryUserTranscript = "",
+                liveBackupUserTranscript = "",
+                aiResponseText = "",
                 isTranscriptFinal = false,
                 transcriptHeader = "",
                 activeTaskSectionText = "",
@@ -665,7 +713,9 @@ class AssistantSessionStateHolder {
         isProactiveWatching: Boolean? = null,
         isTaskRunning: Boolean? = null,
         activeProviderLabel: String? = null,
-        isVoiceConversationActive: Boolean? = null
+        isVoiceConversationActive: Boolean? = null,
+        primaryAiEnabled: Boolean? = null,
+        backupAiEnabled: Boolean? = null
     ) {
         _snapshot.update { current ->
             current.copy(
@@ -675,7 +725,9 @@ class AssistantSessionStateHolder {
                 isProactiveWatching = isProactiveWatching ?: current.isProactiveWatching,
                 isTaskRunning = isTaskRunning ?: current.isTaskRunning,
                 isVoiceConversationActive = isVoiceConversationActive ?: current.isVoiceConversationActive,
-                activeProviderLabel = activeProviderLabel ?: current.activeProviderLabel
+                activeProviderLabel = activeProviderLabel ?: current.activeProviderLabel,
+                primaryAiEnabled = primaryAiEnabled ?: current.primaryAiEnabled,
+                backupAiEnabled = backupAiEnabled ?: current.backupAiEnabled
             )
         }
     }
@@ -718,19 +770,7 @@ class AssistantSessionStateHolder {
         const val TRANSCRIPT_HOLD_DURATION_MS = 1000L
 
         fun normalizePartialTranscript(raw: String): String {
-            val collapsed = raw
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            if (collapsed.isBlank()) return ""
-            val words = collapsed.split(' ')
-            val deduped = ArrayList<String>(words.size)
-            for (word in words) {
-                val prev = deduped.lastOrNull()
-                if (prev == null || !prev.equals(word, ignoreCase = true)) {
-                    deduped.add(word)
-                }
-            }
-            return deduped.joinToString(" ").trim()
+            return LiveTranscriptProcessor.deduplicateWordsAndPhrases(raw)
         }
 
         fun buildTranscriptCardText(snapshot: AssistantSessionSnapshot): String {

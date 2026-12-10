@@ -693,6 +693,32 @@ class ActionEngine(private val context: Context) {
                     }
                 }
             }
+            if (results.isEmpty()) {
+                val variants = buildContactSearchVariants(trimmed)
+                context.contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                )?.use { cursor ->
+                    val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                    val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    while (cursor.moveToNext() && results.size < 8) {
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
+                        val num = if (numIdx >= 0) cursor.getString(numIdx).orEmpty().trim() else ""
+                        val lowerName = name.lowercase()
+                        val matchedVariant = variants.any { v -> v.length >= 2 && v in lowerName }
+                        if (matchedVariant && name.isNotBlank() && num.isNotBlank()) {
+                            val norm = normalizeDigitsTail(num)
+                            val dedupeKey = "${lowerName}|$norm"
+                            if (seenKeys.add(dedupeKey)) {
+                                results.add(ContactMatch(name, num, norm))
+                            }
+                        }
+                    }
+                }
+            }
             Result.success(results)
         } catch (e: Exception) {
             Result.failure(e)
@@ -1468,7 +1494,8 @@ class ActionEngine(private val context: Context) {
                     intent = AyraIntentType.OPEN_YOUTUBE,
                     replyText = reply,
                     responseLanguage = "bn",
-                    urlOrQuery = ytSearchQuery
+                    urlOrQuery = ytSearchQuery,
+                    screenTargetText = input
                 )
             }
 
@@ -1630,13 +1657,24 @@ class ActionEngine(private val context: Context) {
                     "list buttons" in lower ->
                     AyraTurnPlan(AyraIntentType.READ_SCREEN, "ঠিক আছে, বর্তমান স্ক্রিনটি পরীক্ষা করছি।", "bn", screenTargetText = input)
 
-                ("স্ক্রল" in lower || "scroll" in lower) &&
+                (("স্ক্রল" in lower || "scroll" in lower ||
+                    "একটু নিচে" in lower || "আরেকটু নিচে" in lower || "নিচে যাও" in lower || "নিচে নামা" in lower ||
+                    "একটু উপরে" in lower || "আরেকটু উপরে" in lower || "উপরে যাও" in lower || "উপরে উঠ" in lower) &&
                     ("নিচে" in lower || "নিচ" in lower || "উপর" in lower || "উপরে" in lower || "down" in lower || "up" in lower) &&
-                    "tiktok" !in lower && "টিকটক" !in lower ->
+                    "tiktok" !in lower && "টিকটক" !in lower) ->
                     AyraTurnPlan(
                         AyraIntentType.SCREEN_SCROLL,
                         if ("উপর" in lower || "up" in lower) "উপরে স্ক্রল করছি।" else "নিচে স্ক্রল করছি।",
                         "bn",
+                        screenTargetText = input
+                    )
+
+                parseBengaliOrEnglishOrdinal(lower) != null &&
+                    ("ভিডিও" in lower || "video" in lower || "গান" in lower || "চালাও" in lower || "play" in lower) ->
+                    AyraTurnPlan(
+                        intent = AyraIntentType.OPEN_YOUTUBE,
+                        replyText = "YouTube-এ নির্দিষ্ট ভিডিও চালু করছি।",
+                        responseLanguage = "bn",
                         screenTargetText = input
                     )
 
@@ -1914,6 +1952,49 @@ class ActionEngine(private val context: Context) {
                 return cleanedContact
             }
             return ""
+        }
+
+        fun buildUnclearSpeechReply(): String =
+            "দুঃখিত, আমি বুঝতে পারছি না। আরেকবার বলবে?"
+
+        fun buildContactSearchVariants(rawQuery: String): Set<String> {
+            val q = rawQuery.trim().lowercase()
+            if (q.isBlank()) return emptySet()
+            val out = linkedSetOf(q)
+            val latin = transliterateBanglaToLatin(q)
+            if (latin.length >= 2) {
+                out += latin
+                out += latin.replace("oo", "u").replace("ee", "i")
+                out += latin.replace("sh", "s").replace("bh", "v")
+            }
+            return out
+        }
+
+        fun transliterateBanglaToLatin(input: String): String {
+            val map = mapOf(
+                'অ' to "o", 'আ' to "a", 'ই' to "i", 'ঈ' to "i", 'উ' to "u", 'ঊ' to "u",
+                'এ' to "e", 'ঐ' to "oi", 'ও' to "o", 'ঔ' to "ou",
+                'া' to "a", 'ি' to "i", 'ী' to "i", 'ু' to "u", 'ূ' to "u",
+                'ে' to "e", 'ৈ' to "oi", 'ো' to "o", 'ৌ' to "ou", '্' to "",
+                'ক' to "k", 'খ' to "kh", 'গ' to "g", 'ঘ' to "gh", 'ঙ' to "ng",
+                'চ' to "ch", 'ছ' to "ch", 'জ' to "j", 'ঝ' to "jh", 'ঞ' to "n",
+                'ট' to "t", 'ঠ' to "th", 'ড' to "d", 'ঢ' to "dh", 'ণ' to "n",
+                'ত' to "t", 'থ' to "th", 'দ' to "d", 'ধ' to "dh", 'ন' to "n",
+                'প' to "p", 'ফ' to "f", 'ব' to "b", 'ভ' to "bh", 'ম' to "m",
+                'য' to "j", 'র' to "r", 'ল' to "l", 'শ' to "sh", 'ষ' to "sh",
+                'স' to "s", 'হ' to "h", 'ড়' to "r", 'ঢ়' to "rh", 'য়' to "y",
+                'ং' to "ng", 'ঃ' to "h", 'ঁ' to "n"
+            )
+            val sb = StringBuilder()
+            for (ch in input) {
+                val rep = map[ch]
+                if (rep != null) {
+                    sb.append(rep)
+                } else if (ch.isLetterOrDigit() || ch == ' ') {
+                    sb.append(ch.lowercaseChar())
+                }
+            }
+            return sb.toString().replace(Regex("\\s+"), " ").trim()
         }
     }
 }
