@@ -6,6 +6,7 @@ import com.example.network.NetworkResilience
 import com.example.security.ApiKeyStore
 import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
+import com.example.security.SharedAiProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -70,7 +71,16 @@ class GroqClient(
     fun configuredApiKey(): String =
         NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.GROQ))
 
+    fun configuredApiKeyForGroup(groupId: Int? = null): String =
+        if (groupId != null) {
+            NetworkResilience.cleanApiKey(apiKeyStore?.getGroupKey(groupId, SharedAiProvider.GROQ))
+        } else {
+            configuredApiKey()
+        }
+
     fun isConfigured(): Boolean = configuredApiKey().isNotBlank()
+
+    fun isConfiguredForGroup(groupId: Int): Boolean = configuredApiKeyForGroup(groupId).isNotBlank()
 
     private fun captureRateLimitHeaders(resp: okhttp3.Response) {
         val remReq = resp.header("x-ratelimit-remaining-requests")?.trim().orEmpty()
@@ -88,9 +98,10 @@ class GroqClient(
 
     suspend fun connectAndDetect(
         apiKeyOverride: String? = null,
-        preferredModel: String = ""
+        preferredModel: String = "",
+        groupId: Int? = null
     ): Result<GroqConnectionResult> = withContext(Dispatchers.IO) {
-        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKeyForGroup(groupId))
         if (apiKey.length < 8) {
             return@withContext Result.failure(
                 IllegalArgumentException("সঠিক Groq API Key প্রদান করুন (console.groq.com)।")
@@ -104,7 +115,7 @@ class GroqClient(
 
         val startMs = System.currentTimeMillis()
         try {
-            val modelsRes = fetchAvailableModels(apiKey)
+            val modelsRes = fetchAvailableModels(apiKey, groupId)
             val modelInfos = modelsRes.getOrElse { return@withContext Result.failure(it) }
             if (modelInfos.isEmpty()) {
                 return@withContext Result.failure(
@@ -154,9 +165,12 @@ class GroqClient(
         }
     }
 
-    suspend fun fetchAvailableModels(apiKeyOverride: String? = null): Result<List<GroqModelInfo>> =
+    suspend fun fetchAvailableModels(
+        apiKeyOverride: String? = null,
+        groupId: Int? = null
+    ): Result<List<GroqModelInfo>> =
         withContext(Dispatchers.IO) {
-            val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
+            val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKeyForGroup(groupId))
             if (apiKey.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Groq API Key সংযুক্ত নেই।"))
             }

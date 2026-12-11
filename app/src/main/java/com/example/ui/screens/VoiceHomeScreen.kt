@@ -164,6 +164,7 @@ fun VoiceHomeScreen(
     }
 
     val (statusLabel, statusColor) = when (phase) {
+        AssistantPhase.STARTING -> "শুরু হচ্ছে..." to AyraCyanHighlight
         AssistantPhase.LISTENING -> "শুনছি" to AyraCyanHighlight
         AssistantPhase.TRANSCRIBING -> "শব্দ বুঝতেছি..." to AyraCyanHighlight
         AssistantPhase.THINKING -> "চিন্তা করছি..." to AyraMetallicPurple
@@ -308,12 +309,22 @@ fun VoiceHomeScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Compact Status Pills (Active AI Provider + Smart Modes)
+                // Compact Status Pills (Active API Group + AI Department + Provider + Smart Modes)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    CompactModePill(
+                        label = "গ্রুপ ${settings.activeApiGroupId}",
+                        color = AyraSapphireBlue,
+                        testTag = "home_api_group_pill"
+                    )
+                    CompactModePill(
+                        label = sessionSnapshot.activeDepartmentLabel.ifBlank { aiDiagnostics.activeDepartment.titleBn },
+                        color = AyraMetallicPurple,
+                        testTag = "home_ai_department_pill"
+                    )
                     CompactModePill(
                         label = "AI: ${aiDiagnostics.lastUsedProvider?.label ?: "API সংযুক্ত নয়"}",
                         color = AyraCyanHighlight,
@@ -500,6 +511,7 @@ fun VoiceHomeScreen(
                 val liveFinal = sessionSnapshot.liveFinalTranscript
 
                 val liveCaptionHeadline = when {
+                    phase == AssistantPhase.STARTING -> "ভয়েস সেশন শুরু হচ্ছে..."
                     phase == AssistantPhase.LISTENING && livePartial.isNotBlank() ->
                         AssistantSessionStateHolder.HEADER_LISTENING_PARTIAL
                     liveFinal.isNotBlank() && (phase == AssistantPhase.THINKING || phase == AssistantPhase.EXECUTING) ->
@@ -516,6 +528,8 @@ fun VoiceHomeScreen(
                 }
 
                 val liveBannerText = when {
+                    phase == AssistantPhase.STARTING ->
+                        sessionSnapshot.statusText.ifBlank { "মাইক্রোফোন ও অডিও প্রস্তুত হচ্ছে..." }
                     phase == AssistantPhase.LISTENING && livePartial.isNotBlank() ->
                         "\"$livePartial\""
                     phase == AssistantPhase.LISTENING ->
@@ -535,21 +549,21 @@ fun VoiceHomeScreen(
                     phase == AssistantPhase.WAITING ->
                         sessionSnapshot.statusText.ifBlank { "পরবর্তী নির্দেশের জন্য অপেক্ষা করছি।" }
                     phase == AssistantPhase.PAUSED ->
-                        "সেশন পজ করা আছে — চালিয়ে যেতে মাইকে ট্যাপ করুন।"
+                        "সেশন পজ করা আছে — চালিয়ে যেতে Power ON বাটনে ট্যাপ করুন।"
                     phase == AssistantPhase.SUCCESS ->
                         sessionSnapshot.statusText.ifBlank { "কাজটি সম্পন্ন হয়েছে।" }
                     phase == AssistantPhase.SILENT ->
                         "নীরব মোড সক্রিয় — সরাসরি ডাকলে সাড়া দেব।"
                     phase == AssistantPhase.SLEEPING ->
-                        "আমি স্লিপ মোডে আছি। জাগাতে \"Hey AYRA\" বলো অথবা মাইকে ট্যাপ করো।"
+                        "আমি স্লিপ মোডে আছি। জাগাতে \"Hey AYRA\" বলো অথবা নিচের চালু বাটনে ট্যাপ করো।"
                     phase == AssistantPhase.SHUTDOWN ->
-                        "AYRA সম্পূর্ণ বন্ধ অবস্থায় আছে। আবার চালু করতে মাইকে ট্যাপ করো।"
+                        "AYRA সম্পূর্ণ বন্ধ অবস্থায় আছে। আবার চালু করতে Power ON চাপো।"
                     phase == AssistantPhase.ERROR ->
                         sessionSnapshot.errorText ?: "একটু সমস্যা হয়েছে, আবার চেষ্টা করো।"
                     voiceState is VoiceUiState.Unavailable -> voiceState.reason
                     voiceState is VoiceUiState.Error -> voiceState.message
                     latestAssistantMessage != null -> latestAssistantMessage.text
-                    else -> "কথা বলতে নিচের Primary বা Backup মাইকে ট্যাপ করো"
+                    else -> "কথা বলতে নিচের Power ON বাটনে ট্যাপ করো"
                 }
 
                 AnimatedContent(
@@ -620,66 +634,39 @@ fun VoiceHomeScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Dual Live User Transcript Boxes (Primary User STT & Backup User STT)
-                val primaryBoxText = sessionSnapshot.livePrimaryUserTranscript.ifBlank {
-                    if (!sessionSnapshot.activeBackupMicSelected) livePartial.ifBlank { liveFinal } else ""
-                }.ifBlank { "অপেক্ষায়..." }
-                val backupBoxText = sessionSnapshot.liveBackupUserTranscript.ifBlank {
-                    if (sessionSnapshot.activeBackupMicSelected) livePartial.ifBlank { liveFinal } else ""
-                }.ifBlank { "অপেক্ষায়..." }
-
-                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                    val stackedTranscripts = maxWidth < 300.dp
-                    if (stackedTranscripts) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            LiveTranscriptCardBox(
-                                title = "Primary • আপনার কথা",
-                                transcript = primaryBoxText,
-                                active = !sessionSnapshot.activeBackupMicSelected && sessionSnapshot.isUserMicActive,
-                                accentColor = AyraCyanHighlight,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("primary_transcript_box")
-                            )
-                            LiveTranscriptCardBox(
-                                title = "Backup • আপনার কথা",
-                                transcript = backupBoxText,
-                                active = sessionSnapshot.activeBackupMicSelected && sessionSnapshot.isUserMicActive,
-                                accentColor = AyraMetallicPurple,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("backup_transcript_box")
-                            )
-                        }
-                    } else {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            LiveTranscriptCardBox(
-                                title = "Primary • আপনার কথা",
-                                transcript = primaryBoxText,
-                                active = !sessionSnapshot.activeBackupMicSelected && sessionSnapshot.isUserMicActive,
-                                accentColor = AyraCyanHighlight,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("primary_transcript_box")
-                            )
-                            LiveTranscriptCardBox(
-                                title = "Backup • আপনার কথা",
-                                transcript = backupBoxText,
-                                active = sessionSnapshot.activeBackupMicSelected && sessionSnapshot.isUserMicActive,
-                                accentColor = AyraMetallicPurple,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("backup_transcript_box")
-                            )
-                        }
-                    }
+                // Unified Live User Transcript Box (never shows 'অপেক্ষায়...' while actively listening or speaking)
+                val activeTranscript = livePartial
+                    .ifBlank { liveFinal }
+                    .ifBlank { sessionSnapshot.livePrimaryUserTranscript }
+                val isActivelyInVoiceTurn = phase in setOf(
+                    AssistantPhase.STARTING,
+                    AssistantPhase.LISTENING,
+                    AssistantPhase.TRANSCRIBING,
+                    AssistantPhase.USER_INTERRUPTING,
+                    AssistantPhase.THINKING,
+                    AssistantPhase.SPEAKING,
+                    AssistantPhase.EXECUTING,
+                    AssistantPhase.RECOVERING
+                )
+                val unifiedUserTranscriptText = when {
+                    activeTranscript.isNotBlank() -> activeTranscript
+                    phase == AssistantPhase.STARTING -> "মাইক্রোফোন ও অডিও প্রস্তুত হচ্ছে..."
+                    phase == AssistantPhase.LISTENING || phase == AssistantPhase.USER_INTERRUPTING ->
+                        "আপনার কথা লাইভ শুনছি..."
+                    phase == AssistantPhase.TRANSCRIBING -> "ভয়েস ট্রান্সক্রাইব হচ্ছে..."
+                    phase == AssistantPhase.SPEAKING -> "AYRA কথা বলছে — থামাতে কথা বলুন বা ট্যাপ করুন"
+                    isActivelyInVoiceTurn -> sessionSnapshot.statusText.ifBlank { "সক্রিয় ভয়েস সেশন..." }
+                    else -> "কথা বলতে Power ON চাপুন"
                 }
+                LiveTranscriptCardBox(
+                    title = "আপনার কথা • লাইভ ট্রান্সক্রিপ্ট",
+                    transcript = unifiedUserTranscriptText,
+                    active = sessionSnapshot.isUserMicActive || phase == AssistantPhase.STARTING,
+                    accentColor = AyraCyanHighlight,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("primary_transcript_box")
+                )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -847,181 +834,163 @@ fun VoiceHomeScreen(
                 Spacer(modifier = Modifier.weight(1f, fill = true))
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Three-Part Bottom Control Row:
-                // Left = Primary AI Mic | Center = Speaker Animation Only (non-clickable) | Right = Backup AI Mic
-                val isListening = phase == AssistantPhase.LISTENING
+                // Single Call-Like Voice Session Control Bar (Power ON / Power OFF + Pause/Interrupt)
                 val isSpeaking = phase == AssistantPhase.SPEAKING
-                val primaryListening = isListening && !sessionSnapshot.activeBackupMicSelected
-                val backupListening = isListening && sessionSnapshot.activeBackupMicSelected
+                val isVoiceSessionLive = sessionSnapshot.isVoiceConversationActive || phase in setOf(
+                    AssistantPhase.STARTING,
+                    AssistantPhase.LISTENING,
+                    AssistantPhase.TRANSCRIBING,
+                    AssistantPhase.THINKING,
+                    AssistantPhase.SPEAKING,
+                    AssistantPhase.EXECUTING,
+                    AssistantPhase.USER_INTERRUPTING,
+                    AssistantPhase.RECOVERING
+                )
 
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Left: Primary AI Mic Button
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val primaryDesc = if (primaryListening) "Primary শোনা বন্ধ করুন" else "Primary AI-তে কথা বলুন"
-                        Box(
+                    if (isVoiceSessionLive) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = onPauseSession,
+                                border = BorderStroke(1.dp, AyraWarning.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(52.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("pause_resume_voice_session_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Pause,
+                                    contentDescription = "সেশন বিরতি",
+                                    tint = AyraWarning,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("বিরতি", color = AyraWarning, fontWeight = FontWeight.SemiBold)
+                            }
+
+                            if (isSpeaking) {
+                                OutlinedButton(
+                                    onClick = onInterruptSpeaking,
+                                    border = BorderStroke(1.dp, Color(0xFFD946EF).copy(alpha = 0.75f)),
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(52.dp)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("interrupt_speaking_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.VolumeOff,
+                                        contentDescription = "কথা থামান",
+                                        tint = Color(0xFFD946EF),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("থামান", color = Color(0xFFD946EF), fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                onStopVoice()
+                                onEndSession()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AyraError,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(22.dp),
                             modifier = Modifier
-                                .size(64.dp)
+                                .fillMaxWidth()
+                                .height(56.dp)
+                                .minimumInteractiveComponentSize()
+                                .shadow(
+                                    elevation = 12.dp,
+                                    shape = RoundedCornerShape(22.dp),
+                                    ambientColor = AyraError,
+                                    spotColor = AyraError
+                                )
+                                .semantics { contentDescription = "ভয়েস সেশন বন্ধ করুন (Power OFF)" }
+                                .testTag("power_off_voice_session_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PowerSettingsNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "ভয়েস বন্ধ করুন (Power OFF)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                when (phase) {
+                                    AssistantPhase.PAUSED -> onResumeFromPause()
+                                    AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN -> {
+                                        onWakeUp()
+                                        onStartPrimaryVoice()
+                                    }
+                                    else -> onStartPrimaryVoice()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AyraSapphireBlue,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(58.dp)
+                                .minimumInteractiveComponentSize()
                                 .shadow(
                                     elevation = 14.dp,
-                                    shape = CircleShape,
+                                    shape = RoundedCornerShape(22.dp),
                                     ambientColor = AyraCyanHighlight,
                                     spotColor = AyraSapphireBlue
                                 )
-                                .clip(CircleShape)
-                                .background(
-                                    brush = Brush.linearGradient(
-                                        colors = if (primaryListening) {
-                                            listOf(AyraCyanHighlight, AyraSapphireBlue)
-                                        } else {
-                                            listOf(Color(0xFF0EA5E9), AyraSapphireBlue)
-                                        }
-                                    )
-                                )
-                                .clickable {
-                                    if (primaryListening) {
-                                        onStopVoice()
-                                    } else {
-                                        if (phase == AssistantPhase.PAUSED) {
-                                            onResumeFromPause()
-                                            return@clickable
-                                        }
-                                        if (phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN) {
-                                            onWakeUp()
-                                        }
-                                        onStartPrimaryVoice()
-                                    }
-                                }
-                                .semantics { contentDescription = primaryDesc }
-                                .testTag("primary_ai_mic_button"),
-                            contentAlignment = Alignment.Center
+                                .semantics { contentDescription = "ভয়েস সেশন চালু করুন (Power ON)" }
+                                .testTag("power_on_voice_session_button")
                         ) {
                             Icon(
-                                imageVector = if (primaryListening) Icons.Filled.Stop else Icons.Filled.Mic,
-                                contentDescription = primaryDesc,
-                                tint = Color.White,
-                                modifier = Modifier.size(28.dp)
+                                imageVector = Icons.Filled.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = AyraCyanHighlight,
+                                modifier = Modifier.size(22.dp)
                             )
-                        }
-                        Text(
-                            text = if (primaryListening) "শুনছি..." else "Primary AI",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AyraCyanHighlight,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    // Center: Pure Visual Speaker Output Animation ONLY (Zero Click Action)
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val speakerActive = sessionSnapshot.isAiSpeakerActive || isSpeaking
-                        val speakEnergy = if (speakerActive) sessionSnapshot.speakingEnergy.coerceIn(0.1f, 1f) else 0f
-                        Box(
-                            modifier = Modifier
-                                .size(78.dp)
-                                .testTag("center_speaker_animation"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Canvas(modifier = Modifier.size(78.dp)) {
-                                val baseR = 26.dp.toPx()
-                                val pulseR = baseR + (micPulse * 10.dp.toPx()) + (speakEnergy * 10.dp.toPx())
-                                drawCircle(
-                                    color = (if (speakerActive) Color(0xFFA855F7) else Color(0xFF475569))
-                                        .copy(alpha = if (speakerActive) (1f - micPulse * 0.65f) * 0.72f else 0.28f),
-                                    radius = pulseR.coerceAtMost(size.minDimension / 2f),
-                                    style = Stroke(width = if (speakerActive) 3.dp.toPx() else 1.8.dp.toPx())
-                                )
-                                drawCircle(
-                                    brush = Brush.radialGradient(
-                                        colors = if (speakerActive) {
-                                            listOf(Color(0xFFA855F7), Color(0xFF7C3AED), AyraVioletDeep)
-                                        } else {
-                                            listOf(Color(0xFF334155), Color(0xFF1E293B))
-                                        }
-                                    ),
-                                    radius = baseR
-                                )
-                            }
+                            Spacer(modifier = Modifier.width(8.dp))
                             Icon(
-                                imageVector = Icons.Filled.GraphicEq,
-                                contentDescription = "AYRA স্পিকার অ্যানিমেশন",
-                                tint = if (speakerActive) Color.White else Color(0xFF94A3B8),
-                                modifier = Modifier.size(26.dp)
+                                imageVector = Icons.Filled.Mic,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (phase == AssistantPhase.PAUSED) {
+                                    "আবার চালু করুন (Resume)"
+                                } else {
+                                    "ভয়েস চালু করুন (Power ON)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
                             )
                         }
-                        Text(
-                            text = if (speakerActive) "AYRA বলছে" else "Speaker",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (speakerActive) Color(0xFFD946EF) else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    // Right: Backup AI Mic Button
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val backupDesc = if (backupListening) "Backup শোনা বন্ধ করুন" else "Backup AI-তে কথা বলুন"
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .shadow(
-                                    elevation = 14.dp,
-                                    shape = CircleShape,
-                                    ambientColor = AyraMetallicPurple,
-                                    spotColor = AyraVioletDeep
-                                )
-                                .clip(CircleShape)
-                                .background(
-                                    brush = Brush.linearGradient(
-                                        colors = if (backupListening) {
-                                            listOf(Color(0xFFD946EF), AyraVioletDeep)
-                                        } else {
-                                            listOf(AyraMetallicPurple, AyraVioletDeep)
-                                        }
-                                    )
-                                )
-                                .clickable {
-                                    if (backupListening) {
-                                        onStopVoice()
-                                    } else {
-                                        if (phase == AssistantPhase.PAUSED) {
-                                            onResumeFromPause()
-                                            return@clickable
-                                        }
-                                        if (phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN) {
-                                            onWakeUp()
-                                        }
-                                        onStartBackupVoice()
-                                    }
-                                }
-                                .semantics { contentDescription = backupDesc }
-                                .testTag("backup_ai_mic_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (backupListening) Icons.Filled.Stop else Icons.Filled.Mic,
-                                contentDescription = backupDesc,
-                                tint = Color.White,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
-                        Text(
-                            text = if (backupListening) "শুনছি..." else "Backup AI",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AyraMetallicPurple,
-                            fontWeight = FontWeight.SemiBold
-                        )
                     }
                 }
 

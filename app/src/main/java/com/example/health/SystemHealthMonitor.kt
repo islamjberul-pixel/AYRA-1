@@ -26,6 +26,8 @@ import com.example.permissions.PermissionKind
 import com.example.permissions.PermissionManager
 import com.example.screen.ScreenCaptureManager
 import com.example.security.SecretRedactor
+import com.example.system.ShizukuModule
+import com.example.system.ShizukuStatus
 import com.example.voice.AudioSessionDiagnostics
 import com.example.voice.CartesiaStatus
 import com.example.voice.ElevenLabsStatus
@@ -82,7 +84,8 @@ class SystemHealthMonitor(
     private val permissionManager: PermissionManager,
     private val voiceEngine: VoiceEngine,
     private val aiEngine: AIEngine,
-    private val firebaseManager: FirebaseManager
+    private val firebaseManager: FirebaseManager,
+    private val shizukuModule: ShizukuModule? = null
 ) {
     private val logLock = Any()
     private val rollingLogs = ArrayDeque<DiagnosticLogEntry>(MAX_LOG_ENTRIES + 1)
@@ -655,6 +658,19 @@ class SystemHealthMonitor(
             } else {
                 "মেমোরি প্রোফাইল স্বাভাবিক (${settings.lowEndModeOption.label})।"
             }
+        )
+
+        // 23. Optional Shizuku Module (Safe fallback when absent)
+        val shizukuProbe = (shizukuModule ?: ShizukuModule(context)).probeStatus(settings.shizukuModuleEnabled)
+        checks += SubsystemCheckResult(
+            id = "shizuku_optional",
+            titleBn = "ঐচ্ছিক Shizuku মডিউল",
+            status = when (shizukuProbe.status) {
+                ShizukuStatus.READY, ShizukuStatus.DISABLED_BY_USER -> SubsystemHealthStatus.OK
+                ShizukuStatus.UNAVAILABLE, ShizukuStatus.NOT_RUNNING, ShizukuStatus.PERMISSION_REQUIRED ->
+                    SubsystemHealthStatus.UNCONFIGURED
+            },
+            detailBn = shizukuProbe.detailBn
         )
 
         val logs = getRecentLogsSnapshot()

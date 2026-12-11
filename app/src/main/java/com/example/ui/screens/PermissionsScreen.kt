@@ -61,6 +61,8 @@ import com.example.permissions.PermissionItemState
 import com.example.permissions.PermissionKind
 import com.example.permissions.PermissionStatusBadge
 import com.example.session.FileMetadataInfo
+import com.example.system.ShizukuDiagnosticsState
+import com.example.system.ShizukuStatus
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
 import com.example.ui.theme.AyraCyanHighlight
@@ -83,6 +85,8 @@ fun PermissionsScreen(
     onPickedGalleryMedia: (Uri, Boolean) -> Unit = { _, _ -> },
     onAttachDocument: (Uri) -> Unit = {},
     onDeleteLastPickedFile: () -> Unit = {},
+    shizukuState: ShizukuDiagnosticsState? = null,
+    onOpenShizukuApp: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
@@ -283,6 +287,64 @@ fun PermissionsScreen(
                                     text = item.supportNote,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = AyraWarning
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (shizukuState != null) {
+                    item {
+                        val shizukuAccent = when (shizukuState.status) {
+                            ShizukuStatus.READY -> AyraSuccess
+                            ShizukuStatus.DISABLED_BY_USER -> AyraMetallicPurple
+                            ShizukuStatus.UNAVAILABLE -> MaterialTheme.colorScheme.onSurfaceVariant
+                            ShizukuStatus.NOT_RUNNING, ShizukuStatus.PERMISSION_REQUIRED -> AyraWarning
+                        }
+                        AyraGlassCard(
+                            cornerRadius = 20.dp,
+                            borderColor = shizukuAccent.copy(alpha = 0.4f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shizuku_status_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "ঐচ্ছিক Shizuku অ্যাডভান্সড মডিউল",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = shizukuState.status.labelBn,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = shizukuAccent,
+                                            modifier = Modifier.testTag("shizuku_status_badge")
+                                        )
+                                    }
+                                    if (shizukuState.packageInstalled) {
+                                        OutlinedButton(
+                                            onClick = onOpenShizukuApp,
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("open_shizuku_button")
+                                        ) {
+                                            Text("Shizuku খুলুন", color = AyraCyanHighlight)
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = shizukuState.detailBn,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }

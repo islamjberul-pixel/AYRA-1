@@ -232,7 +232,7 @@ class ApiFirstArchitectureTest {
         assertTrue(outcome is AiTurnOutcome.Error)
         val err = outcome as AiTurnOutcome.Error
         assertTrue(err.isAppCheckOrConfig)
-        assertTrue(err.message.contains("API Connect"))
+        assertTrue(err.message.contains("API KEY SETTINGS"))
 
         val streamRes = engine.streamConversationalReply(
             userText = "একটা গল্প বলো",
@@ -243,7 +243,7 @@ class ApiFirstArchitectureTest {
             onSentenceReady = {}
         )
         assertTrue(streamRes.isFailure)
-        assertTrue(streamRes.exceptionOrNull()?.message.orEmpty().contains("API Connect"))
+        assertTrue(streamRes.exceptionOrNull()?.message.orEmpty().contains("API KEY SETTINGS"))
     }
 
     @Test

@@ -135,16 +135,16 @@ class Prompt20MasterTenXSuiteTest {
         }
     }
 
-    // GROUP A — Home Screen UI & 3-Part Control Row (10+ checks)
+    // GROUP A — Unified Home Screen UI & Power/Session Controls (Last Change Unified Architecture)
     @Test
-    fun `group A - home screen renders dual transcript boxes AI response card 3-part control row and 4 nav tabs`() {
+    fun `group A - home screen renders unified transcript box AI response card Power controls and 4 nav tabs`() {
         val holder = AssistantSessionStateHolder()
         holder.startSession()
         holder.setAiResponse("প্রাইমারি এআই উত্তর", RespondingAiRole.PRIMARY)
         holder.setListening(partialText = "ইউটিউব খোলো", rmsDb = 4.2f)
 
-        var primaryClicks = 0
-        var backupClicks = 0
+        var endClicks = 0
+        var pauseClicks = 0
 
         composeRule.setContent {
             AyraTheme {
@@ -160,11 +160,12 @@ class Prompt20MasterTenXSuiteTest {
                     missingPermissionPrompt = null,
                     browserSearchUrl = null,
                     onStartVoice = {},
-                    onStartPrimaryVoice = { primaryClicks++ },
-                    onStartBackupVoice = { backupClicks++ },
+                    onStartPrimaryVoice = {},
+                    onStartBackupVoice = {},
                     onStopVoice = {},
                     onInterruptSpeaking = {},
-                    onEndSession = {},
+                    onEndSession = { endClicks++ },
+                    onPauseSession = { pauseClicks++ },
                     onRefreshPermissions = {},
                     onConfirmAction = {},
                     onCancelAction = {},
@@ -180,28 +181,27 @@ class Prompt20MasterTenXSuiteTest {
         }
         composeRule.waitForIdle()
 
-        // 1-2: Brand title & hero orb
+        // 1-4: Brand title, hero orb, active API Group pill & AI Department pill
         composeRule.onNodeWithTag("voice_home_brand_title").assertIsDisplayed()
         composeRule.onNodeWithTag("hero_ayra_orb").assertIsDisplayed()
-        // 3-4: Dual transcript boxes
+        composeRule.onNodeWithTag("home_api_group_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_ai_department_pill").assertIsDisplayed()
+        // 5-6: Unified transcript box & separate AI response card
         composeRule.onNodeWithTag("primary_transcript_box").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("backup_transcript_box").performScrollTo().assertIsDisplayed()
-        // 5: Separate AI response card with Primary AI badge
         composeRule.onNodeWithTag("ai_response_card").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Primary AI", substring = true).assertExists()
-        // 6-8: 3-part control row (Primary AI Mic | Center Speaker Animation | Backup AI Mic)
-        composeRule.onNodeWithTag("primary_ai_mic_button").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("center_speaker_animation").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("backup_ai_mic_button").performScrollTo().assertIsDisplayed()
-        // 9-10: Pause button ("বিরতি") & verbose speak hint must NOT exist on Home Screen
-        composeRule.onAllNodesWithTag("voice_pause_resume_button").assertCountEquals(0)
+        // 7-9: Active session controls (Power OFF + Pause/Resume + Dual Audio Speaker visualizer)
+        composeRule.onNodeWithTag("dual_audio_panel").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("ai_speaker_visualizer").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("power_off_voice_session_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("pause_resume_voice_session_button").performScrollTo().assertIsDisplayed()
+        // 10-12: Verbose hint & AyraCharacterAvatar removed; pause/end callbacks work; 4 nav tabs
         val homeSrc = readSource("src/main/java/com/example/ui/screens/VoiceHomeScreen.kt")
         assertFalse(homeSrc.contains("এখন বলুন (বাংলা, সিলেটি, বাংলিশ বা ইংরেজি)"))
         assertFalse(homeSrc.contains("AyraCharacterAvatar"))
-        // 11-12: Clicking Backup mic fires onStartBackupVoice cleanly & nav bar has 4 tabs
-        composeRule.onNodeWithTag("backup_ai_mic_button").performClick()
-        assertEquals(1, backupClicks)
-        assertEquals(0, primaryClicks)
+        composeRule.onNodeWithTag("pause_resume_voice_session_button").performClick()
+        composeRule.onNodeWithTag("power_off_voice_session_button").performClick()
+        assertEquals(1, pauseClicks)
+        assertEquals(1, endClicks)
         assertEquals(4, ayraNavTabs.size)
         assertEquals(listOf("ভয়েস", "লিখে বলুন", "অনুমতি", "সেটিং"), ayraNavTabs.map { it.label })
     }
@@ -414,9 +414,9 @@ class Prompt20MasterTenXSuiteTest {
         assertEquals(25L, AudioSessionDiagnostics.snapshot.value.avgRecoveryLatencyMs)
     }
 
-    // GROUP F — Floating Dual Waveform Overlays, Colors, Role Routing & Notification Actions (10+ checks)
+    // GROUP F — Single Unified Floating Waveform Overlay, Colors & Notification Actions
     @Test
-    fun `group F - dual floating waveform service renders 2 independent windows zero icons zero TextViews and 4 notification actions`() {
+    fun `group F - single floating waveform service renders 1 window zero icons zero TextViews and 4 notification actions`() {
         ShadowSettings.setCanDrawOverlays(true)
         val app = context.applicationContext as AYRAAIApplication
         app.sessionStateHolder.startSession()
@@ -430,18 +430,14 @@ class Prompt20MasterTenXSuiteTest {
         assertNotNull(notif)
         assertEquals(4, notif.actions?.size ?: 0)
 
-        // 3-6: Both independent overlay containers exist and use FloatingWaveformCanvasView
-        val primaryContainer = FloatingOrbService::class.java.getDeclaredField("primaryOrbContainer")
+        // 3-6: Single unified overlay container exists and uses FloatingWaveformCanvasView
+        val orbContainer = FloatingOrbService::class.java.getDeclaredField("orbContainer")
             .apply { isAccessible = true }.get(service) as? LinearLayout
-        val backupContainer = FloatingOrbService::class.java.getDeclaredField("backupOrbContainer")
-            .apply { isAccessible = true }.get(service) as? LinearLayout
-        assertNotNull(primaryContainer)
-        assertNotNull(backupContainer)
-        assertNotSame(primaryContainer, backupContainer)
-        assertEquals("FloatingWaveformCanvasView", primaryContainer!!.getChildAt(0).javaClass.simpleName)
-        assertEquals("FloatingWaveformCanvasView", backupContainer!!.getChildAt(0).javaClass.simpleName)
+        assertNotNull(orbContainer)
+        assertEquals(1, orbContainer!!.childCount)
+        assertEquals("FloatingWaveformCanvasView", orbContainer.getChildAt(0).javaClass.simpleName)
 
-        // 7-8: Zero TextViews inside either floating overlay
+        // 7-8: Zero TextViews inside floating overlay
         fun countTextViews(group: ViewGroup): Int {
             var c = 0
             for (i in 0 until group.childCount) {
@@ -451,22 +447,21 @@ class Prompt20MasterTenXSuiteTest {
             }
             return c
         }
-        assertEquals(0, countTextViews(primaryContainer))
-        assertEquals(0, countTextViews(backupContainer))
+        assertEquals(0, countTextViews(orbContainer))
 
-        // 9-10: ACTION_HIDE_ORB detaches overlays WITHOUT ending active session; source contains zero drawMinimalMicrophone
+        // 9-10: ACTION_HIDE_ORB detaches overlay WITHOUT ending active session; source contains zero drawMinimalMicrophone
         val hideIntent = Intent(context, FloatingOrbService::class.java).apply {
             action = FloatingOrbService.ACTION_HIDE_ORB
         }
         service.onStartCommand(hideIntent, 0, 1)
-        val hiddenPrimary = FloatingOrbService::class.java.getDeclaredField("primaryOrbContainer")
+        val hiddenOrb = FloatingOrbService::class.java.getDeclaredField("orbContainer")
             .apply { isAccessible = true }.get(service)
-        assertNull(hiddenPrimary)
+        assertNull(hiddenOrb)
         assertTrue(app.sessionStateHolder.snapshot.value.isSessionActive)
 
         val src = readSource("src/main/java/com/example/overlay/FloatingOrbService.kt")
         assertFalse(src.contains("drawMinimalMicrophone"))
-        assertTrue(src.contains("EXTRA_PREFER_BACKUP_AI"))
+        assertFalse(src.contains("backupOrbContainer"))
         controller.destroy()
     }
 
@@ -600,9 +595,9 @@ class Prompt20MasterTenXSuiteTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Llama 70B Free").assertIsDisplayed()
 
-        // 9-10: SettingsBackendScreen renders backup_openrouter_card & open_productivity_button
+        // 9-10: SettingsBackendScreen links to separated API Key Settings & productivity button
         val settingsSrc = readSource("src/main/java/com/example/ui/screens/SettingsBackendScreen.kt")
-        assertTrue(settingsSrc.contains("BackupOpenRouterApiCard"))
+        assertTrue(settingsSrc.contains("open_api_key_settings_button"))
         assertTrue(settingsSrc.contains("open_productivity_button"))
     }
 

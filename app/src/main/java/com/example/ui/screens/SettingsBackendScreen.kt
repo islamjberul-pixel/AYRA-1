@@ -90,6 +90,7 @@ import com.example.ai.ProviderHealthStatus
 import com.example.data.firebase.AuthConnectionState
 import com.example.data.firebase.BackendStatus
 import com.example.data.firebase.RtdbConnectionState
+import com.example.data.repository.ApiGroupConfig
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AiRoutingMode
 import com.example.data.repository.AyraSettings
@@ -98,12 +99,10 @@ import com.example.data.repository.LowEndModeOption
 import com.example.data.repository.TtsProviderType
 import com.example.health.SubsystemHealthStatus
 import com.example.health.SystemHealthReport
+import com.example.security.SharedAiProvider
 import com.example.session.VoiceCloneUiState
 import com.example.ui.components.AyraGlassCard
 import com.example.ui.components.AyraMidnightBackdrop
-import com.example.ui.components.BackupOpenRouterApiCard
-import com.example.ui.components.DedicatedProviderApiCard
-import com.example.ui.components.OpenRouterModelPickerDialog
 import com.example.ui.theme.AyraCyanHighlight
 import com.example.ui.theme.AyraError
 import com.example.ui.theme.AyraGlassBorder
@@ -273,21 +272,43 @@ fun SettingsBackendScreen(
     onSelectBackupOpenRouterModel: (String, Boolean) -> Unit = { _, _ -> },
     onDisconnectBackupOpenRouterApi: () -> Unit = {},
     onOpenProductivity: () -> Unit = {},
+    onOpenApiKeySettings: () -> Unit = {},
+    onUpdateScreenVisionCloudConsent: (Boolean) -> Unit = {},
+    onUpdateShizukuModuleEnabled: (Boolean) -> Unit = {},
+    onClearConversationHistory: () -> Unit = {},
+    onClearAllMemories: () -> Unit = {},
+    onClearFeedbackLearning: () -> Unit = {},
+    onClearActionHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val uriHandler = LocalUriHandler.current
     var nameDraft by remember(settings.userPreferredName) { mutableStateOf(settings.userPreferredName) }
-    var cloneVoiceNameDraft by remember { mutableStateOf("আমার আয়রা ভয়েস") }
-    var privateVoiceIdDraft by remember(settings.customVoiceId) { mutableStateOf(settings.customVoiceId) }
     var cartesiaApiKeyInput by remember { mutableStateOf("") }
     var elevenLabsApiKeyInput by remember { mutableStateOf("") }
-    var consentChecked by remember { mutableStateOf(false) }
-
-    val audioPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) onImportCloneAudioUri(uri)
-    }
+    @Suppress("UNUSED_VARIABLE")
+    val unusedBackupVoiceCallback = onUpdatePreferredBackupVoice
+    @Suppress("UNUSED_VARIABLE")
+    val unusedPrivateVerify = onVerifyPrivateVoiceId
+    @Suppress("UNUSED_VARIABLE")
+    val unusedCancelClone = onCancelCloneFlow
+    @Suppress("UNUSED_VARIABLE")
+    val unusedStartClone = onStartCloneRecording
+    @Suppress("UNUSED_VARIABLE")
+    val unusedStopClone = onStopCloneRecording
+    @Suppress("UNUSED_VARIABLE")
+    val unusedPreviewClone = onToggleCloneClipPreview
+    @Suppress("UNUSED_VARIABLE")
+    val unusedImportClone = onImportCloneAudioUri
+    @Suppress("UNUSED_VARIABLE")
+    val unusedCreateClone = onCreateVoiceClone
+    @Suppress("UNUSED_VARIABLE")
+    val unusedSaveCustomVoice = onSaveAndUseCustomVoice
+    @Suppress("UNUSED_VARIABLE")
+    val unusedPreviewSpecificVoice = onPreviewSpecificCartesiaVoice
+    @Suppress("UNUSED_VARIABLE")
+    val unusedClipState = voiceCloneClipState
+    @Suppress("UNUSED_VARIABLE")
+    val unusedCloneUiState = voiceCloneUiState
 
     AyraMidnightBackdrop(
         lowEndModeOption = settings.lowEndModeOption,
@@ -300,7 +321,8 @@ fun SettingsBackendScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 720.dp),
+                    .widthIn(max = 720.dp)
+                    .testTag("settings_backend_lazy_list"),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -381,8 +403,14 @@ fun SettingsBackendScreen(
                             }
                             DashboardLine("Firebase", firebaseSummary)
                             DashboardLine("সর্বশেষ সিঙ্ক", formatDashboardTimestamp(backendStatus.lastSuccessfulSyncAt))
-                            DashboardLine("মূল AI (OpenRouter)", "$openRouterSummary (${settings.effectiveOpenRouterModelLabel()})")
-                            DashboardLine("Backup / Secondary", listOf(settings.openRouterSecondaryModelId, settings.openRouterBackupModelId).filter { it.isNotBlank() }.joinToString(" → ").ifBlank { "স্বয়ংক্রিয় :free চেইন" })
+                            DashboardLine(
+                                "সক্রিয় API বিভাগ",
+                                "${ApiGroupConfig.defaultTitleFor(settings.activeApiGroupId)} (${settings.activeGroupConfig().readyProviderCount()}/3 প্রস্তুত)"
+                            )
+                            DashboardLine(
+                                "সক্রিয় AI ডিপার্টমেন্ট",
+                                "${aiDiagnostics.activeDepartment.titleEn} • $openRouterSummary"
+                            )
                             DashboardLine("সক্রিয় TTS ইঞ্জিন", settings.ttsProviderType.label)
                             DashboardLine("Cartesia AI", cartesiaSummary)
                             DashboardLine("ElevenLabs", elevenLabsSummary)
@@ -571,7 +599,73 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 0C. 3-Provider API Configuration Hub (1. OpenRouter AI, 2. Cartesia AI, 3. ElevenLabs)
+                // 0C-1. Dedicated API KEY SETTINGS Entry (Groups 1..6 for OpenRouter, Gemini, Groq)
+                item {
+                    val activeGroup = settings.activeGroupConfig()
+                    val readyCount = activeGroup.readyProviderCount()
+                    val readyNames = buildList {
+                        if (activeGroup.openRouter.isReady) add("OpenRouter")
+                        if (activeGroup.gemini.isReady) add("Gemini")
+                        if (activeGroup.groq.isReady) add("Groq")
+                    }.joinToString(", ")
+
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraCyanHighlight.copy(alpha = 0.6f),
+                        modifier = Modifier.testTag("api_key_settings_entry_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Filled.Key, contentDescription = null, tint = AyraCyanHighlight)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "API KEY SETTINGS",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                                Text(
+                                    text = activeGroup.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AyraCyanHighlight
+                                )
+                            }
+
+                            Text(
+                                text = if (readyCount == 0) {
+                                    "সক্রিয় বিভাগে এখনো কোনো AI API Key সংযুক্ত নেই। ১–৬টি আলাদা API KEY বিভাগে OpenRouter, Gemini এবং Groq যুক্ত করুন।"
+                                } else {
+                                    "সক্রিয়: ${activeGroup.title} • $readyCount/3 প্রোভাইডার প্রস্তুত ($readyNames)।"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (readyCount > 0) AyraSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            Button(
+                                onClick = onOpenApiKeySettings,
+                                colors = ButtonDefaults.buttonColors(containerColor = AyraSapphireBlue),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("open_api_key_settings_button")
+                            ) {
+                                Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("API KEY SETTINGS খুলুন (বিভাগ ১–৬)")
+                            }
+                        }
+                    }
+                }
+
+                // 0C-2. Dedicated VOICE & TTS SETTINGS (Cartesia & ElevenLabs ONLY — NO Voice Cloning)
                 item {
                     val cartesiaConnected = cartesiaStatus is CartesiaStatus.Connected
                     val elevenLabsConnected = elevenLabsStatus is ElevenLabsStatus.Connected
@@ -579,120 +673,25 @@ fun SettingsBackendScreen(
                     AyraGlassCard(
                         cornerRadius = 20.dp,
                         borderColor = AyraMetallicPurple.copy(alpha = 0.55f),
-                        modifier = Modifier.testTag("api_connect_card")
+                        modifier = Modifier.testTag("voice_tts_settings_card")
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.Key, contentDescription = null, tint = AyraCyanHighlight)
+                                Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, tint = AyraCyanHighlight)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "API কনফিগারেশন (OpenRouter, Cartesia, ElevenLabs)",
+                                    text = "VOICE & TTS SETTINGS",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
                             Text(
-                                text = "শুধুমাত্র এই তিনটি অফিসিয়াল প্রোভাইডারের API Key দিন। সব কী কেবল এই ডিভাইসে Android Keystore AES-256-GCM দ্বারা এনক্রিপ্টেড অবস্থায় সংরক্ষিত থাকে।",
+                                text = "শুধু কণ্ঠ ও TTS-এর জন্য Cartesia এবং ElevenLabs কী পরিচালনা করুন। কোনো AI LLM কী বা ভয়েস ক্লোন এখানে নেই।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-
-                            // 1. OpenRouter AI (Main AI Brain & Intelligent Multi-Model Failover)
-                            DedicatedProviderApiCard(
-                                provider = AiProviderType.OPENROUTER,
-                                settings = settings,
-                                aiDiagnostics = aiDiagnostics,
-                                maskedSavedKey = openRouterKeyMasked,
-                                placeholderHint = "sk-or-... (OpenRouter API Key)",
-                                onToggleEnabled = { enabled ->
-                                    onUpdateDedicatedProviderEnabled(AiProviderType.OPENROUTER, enabled)
-                                },
-                                onSaveKeyOnly = { key ->
-                                    onSaveDedicatedProviderKeyOnly(AiProviderType.OPENROUTER, key)
-                                },
-                                onConnectOrTest = { typedKey ->
-                                    if (typedKey.isNotBlank()) {
-                                        onConnectDedicatedProviderApi(AiProviderType.OPENROUTER, typedKey)
-                                    } else {
-                                        onTestDedicatedProviderConnection(AiProviderType.OPENROUTER)
-                                    }
-                                },
-                                onDetectModels = {
-                                    onRefreshDedicatedProviderModels(AiProviderType.OPENROUTER)
-                                },
-                                onSelectModel = { modelId ->
-                                    onSelectDedicatedProviderModel(AiProviderType.OPENROUTER, modelId)
-                                },
-                                onDisconnect = {
-                                    onDisconnectDedicatedProviderApi(AiProviderType.OPENROUTER)
-                                }
-                            )
-
-                            // 1B. Backup OpenRouter AI (Independent 2nd Key + Model + Failover Arbitration)
-                            BackupOpenRouterApiCard(
-                                settings = settings,
-                                aiDiagnostics = aiDiagnostics,
-                                maskedSavedKey = backupOpenRouterKeyMasked,
-                                onToggleEnabled = onUpdateBackupOpenRouterEnabled,
-                                onSaveKeyOnly = onSaveBackupOpenRouterKeyOnly,
-                                onConnectOrTest = { typedKey ->
-                                    if (typedKey.isNotBlank()) {
-                                        onConnectBackupOpenRouterApi(typedKey)
-                                    } else {
-                                        onTestBackupOpenRouterConnection()
-                                    }
-                                },
-                                onDetectModels = onRefreshBackupOpenRouterModels,
-                                onSelectModel = onSelectBackupOpenRouterModel,
-                                onDisconnect = onDisconnectBackupOpenRouterApi
-                            )
-
-                            // OpenRouter Intelligent Failover Summary & Free-Tier Protection
-                            Surface(
-                                color = AyraGraphiteElevated.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, AyraCyanHighlight.copy(alpha = 0.35f)),
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("openrouter_model_routing_card")
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Text(
-                                        text = "OpenRouter স্মার্ট মডেল ফেইলওভার ও সুরক্ষা",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = AyraCyanHighlight
-                                    )
-                                    DashboardLine("Primary AI মডেল", settings.openRouterModelId.ifBlank { "অনির্বাচিত" })
-                                    DashboardLine("Backup AI (Key 2) মডেল", settings.openRouterBackupKeyModelId.ifBlank { "অনির্বাচিত" })
-                                    DashboardLine(
-                                        "সক্রিয় উত্তরদাতা",
-                                        aiDiagnostics.activeRespondingAiRole.labelBn
-                                    )
-                                    DashboardLine(
-                                        "উপলব্ধ Free / মোট মডেল",
-                                        "${settings.openRouterFreeModels.size}টি / ${settings.openRouterAvailableModels.size}টি"
-                                    )
-
-                                    SettingToggleRow(
-                                        title = "Free মডেল ব্যর্থ হলে Paid মডেলে সুইচ অনুমোদন",
-                                        subtitle = if (aiDiagnostics.openRouterHasPositiveBalance) {
-                                            "অ্যাকাউন্টে ব্যালেন্স আছে। অনুমোদিত না হলে Paid মডেল ব্যবহার হবে না।"
-                                        } else {
-                                            "অ্যাকাউন্টে ব্যালেন্স পাওয়া যায়নি বা ০ — Paid মডেলে স্বয়ংক্রিয়ভাবে যাবে না।"
-                                        },
-                                        checked = settings.openRouterPaidSwitchApproved,
-                                        onCheckedChange = onUpdateOpenRouterPaidSwitchApproved,
-                                        testTag = "openrouter_paid_switch_toggle"
-                                    )
-                                }
-                            }
-
-                            HorizontalDivider(color = AyraGlassBorder)
 
                             // Active TTS Engine Switcher (Cartesia vs ElevenLabs)
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -715,9 +714,9 @@ fun SettingsBackendScreen(
 
                             HorizontalDivider(color = AyraGlassBorder)
 
-                            // 2. Cartesia AI
+                            // 1. Cartesia AI (Voice & TTS)
                             ApiKeyConnectBlock(
-                                title = "2. Cartesia AI (Voice & Cloning)",
+                                title = "1. Cartesia AI (Voice & TTS)",
                                 placeholder = "sk_car_... (Cartesia API Key)",
                                 inputValue = cartesiaApiKeyInput,
                                 onInputChange = { cartesiaApiKeyInput = it },
@@ -1054,334 +1053,9 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 2. Custom Voice Cloning ("ভয়েস ক্লোন")
-                item {
-                    AyraGlassCard(
-                        cornerRadius = 20.dp,
-                        borderColor = AyraMetallicPurple.copy(alpha = 0.5f),
-                        modifier = Modifier.testTag("voice_clone_card")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, tint = AyraCyanHighlight)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "ভয়েস ক্লোন (কাস্টম ভয়েস)",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
+                // (Voice Cloning UI intentionally removed per Last Change Section C; existing saved voices remain usable cleanly in Voice & TTS Settings)
 
-                            Text(
-                                text = "পদ্ধতি ১ — রেকর্ড বা অডিও আপলোড: শান্ত, শব্দহীন পরিবেশে ৫–৩০ সেকেন্ডের পরিষ্কার একজনের কথা দিন।",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
-                            val isRecording = voiceCloneClipState is VoiceCloneClipState.Recording
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Button(
-                                    onClick = {
-                                        if (isRecording) onStopCloneRecording() else onStartCloneRecording()
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (isRecording) AyraError else AyraVioletDeep
-                                    ),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("clone_record_voice_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (isRecording) Icons.Filled.Stop else Icons.Filled.Mic,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        if (isRecording) {
-                                            "থামান (${(voiceCloneClipState as VoiceCloneClipState.Recording).elapsedSeconds}সে.)"
-                                        } else {
-                                            "Record Voice"
-                                        }
-                                    )
-                                }
-
-                                OutlinedButton(
-                                    onClick = { audioPickerLauncher.launch(arrayOf("audio/*")) },
-                                    enabled = !isRecording,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("clone_upload_audio_button")
-                                ) {
-                                    Icon(Icons.Filled.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Upload Audio")
-                                }
-                            }
-
-                            when (voiceCloneClipState) {
-                                is VoiceCloneClipState.Recording -> {
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(
-                                            text = "রেকর্ডিং চলছে: ${voiceCloneClipState.elapsedSeconds} / ৩০ সেকেন্ড (কমপক্ষে ৫ সেকেন্ড বলুন)",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = AyraCyanHighlight
-                                        )
-                                        LinearProgressIndicator(
-                                            progress = { voiceCloneClipState.level.coerceIn(0.05f, 1f) },
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                    }
-                                }
-                                is VoiceCloneClipState.Ready -> {
-                                    Surface(
-                                        color = AyraGraphiteElevated,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = voiceCloneClipState.displayName,
-                                                    style = MaterialTheme.typography.bodySmall
-                                                )
-                                                if (voiceCloneClipState.durationSeconds < 5) {
-                                                    Text(
-                                                        text = "ক্লোন করার জন্য অন্তত ৫ সেকেন্ড অডিও প্রয়োজন।",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = AyraWarning
-                                                    )
-                                                }
-                                            }
-                                            OutlinedButton(
-                                                onClick = onToggleCloneClipPreview,
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier.testTag("clone_audio_preview_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (voiceCloneClipState.isPreviewPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(if (voiceCloneClipState.isPreviewPlaying) "থামান" else "Audio Preview")
-                                            }
-                                        }
-                                    }
-                                }
-                                is VoiceCloneClipState.Error -> {
-                                    Text(
-                                        text = voiceCloneClipState.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = AyraError
-                                    )
-                                }
-                                VoiceCloneClipState.Idle -> Unit
-                            }
-
-                            OutlinedTextField(
-                                value = cloneVoiceNameDraft,
-                                onValueChange = { cloneVoiceNameDraft = it },
-                                label = { Text("ক্লোন ভয়েসের নাম") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("clone_voice_name_input")
-                            )
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Checkbox(
-                                    checked = consentChecked,
-                                    onCheckedChange = { consentChecked = it },
-                                    modifier = Modifier.testTag("clone_consent_checkbox")
-                                )
-                                Text(
-                                    text = "আমি নিশ্চিত করছি এটি আমার নিজের ভয়েস বা ক্লোন করার অনুমতি আমার আছে।",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-
-                            val canCreateClone = consentChecked &&
-                                voiceCloneClipState is VoiceCloneClipState.Ready &&
-                                voiceCloneUiState !is VoiceCloneUiState.Processing
-
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Button(
-                                    onClick = { onCreateVoiceClone(cloneVoiceNameDraft) },
-                                    enabled = canCreateClone,
-                                    colors = ButtonDefaults.buttonColors(containerColor = AyraSapphireBlue),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("create_voice_clone_button")
-                                ) {
-                                    Text("Create Voice Clone")
-                                }
-
-                                OutlinedButton(
-                                    onClick = {
-                                        consentChecked = false
-                                        onCancelCloneFlow()
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.testTag("cancel_voice_clone_button")
-                                ) {
-                                    Text("Cancel")
-                                }
-                            }
-
-                            HorizontalDivider(color = AyraGlassBorder)
-
-                            // Method B — Private Voice ID
-                            Text(
-                                text = "পদ্ধতি ২ — Private Voice ID",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = AyraCyanHighlight
-                            )
-                            OutlinedTextField(
-                                value = privateVoiceIdDraft,
-                                onValueChange = { privateVoiceIdDraft = it },
-                                label = { Text("Private Voice ID") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("private_voice_id_input")
-                            )
-                            OutlinedButton(
-                                onClick = { onVerifyPrivateVoiceId(privateVoiceIdDraft) },
-                                enabled = privateVoiceIdDraft.isNotBlank() && voiceCloneUiState !is VoiceCloneUiState.Processing,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("verify_private_voice_button")
-                            ) {
-                                Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Verify Voice")
-                            }
-
-                            // Clone / Verify Result Panel
-                            when (voiceCloneUiState) {
-                                is VoiceCloneUiState.Processing -> {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                        Text(voiceCloneUiState.message, style = MaterialTheme.typography.bodySmall)
-                                    }
-                                }
-                                is VoiceCloneUiState.Error -> {
-                                    Surface(
-                                        color = AyraError.copy(alpha = 0.14f),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(
-                                            text = voiceCloneUiState.message,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = AyraError,
-                                            modifier = Modifier.padding(10.dp)
-                                        )
-                                    }
-                                }
-                                is VoiceCloneUiState.Ready -> {
-                                    val readyVoice = voiceCloneUiState.voice
-                                    Surface(
-                                        color = AyraSuccess.copy(alpha = 0.14f),
-                                        border = BorderStroke(1.dp, AyraSuccess.copy(alpha = 0.5f)),
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("voice_clone_ready_box")
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Text(
-                                                text = voiceCloneUiState.statusText,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = AyraSuccess
-                                            )
-                                            Text(
-                                                text = "ID: ${readyVoice.voiceId}",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                OutlinedButton(
-                                                    onClick = { onPreviewSpecificCartesiaVoice(readyVoice.voiceId, true) },
-                                                    modifier = Modifier.testTag("preview_cloned_voice_button")
-                                                ) {
-                                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("Preview Voice")
-                                                }
-                                                if (!voiceCloneUiState.fromCloning) {
-                                                    OutlinedButton(
-                                                        onClick = { onSaveAndUseCustomVoice(readyVoice, false) },
-                                                        modifier = Modifier.testTag("save_private_voice_button")
-                                                    ) {
-                                                        Text("Save Voice")
-                                                    }
-                                                }
-                                                Button(
-                                                    onClick = { onSaveAndUseCustomVoice(readyVoice, true) },
-                                                    colors = ButtonDefaults.buttonColors(containerColor = AyraVioletDeep),
-                                                    modifier = Modifier.testTag("use_custom_voice_button")
-                                                ) {
-                                                    Text("Use This Voice")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                VoiceCloneUiState.Idle -> {
-                                    if (settings.customVoiceId.isNotBlank() && !settings.isCustomVoiceActive) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                onSaveAndUseCustomVoice(
-                                                    CartesiaVoiceInfo(
-                                                        voiceId = settings.customVoiceId,
-                                                        name = settings.customVoiceName.ifBlank { "Custom Voice" },
-                                                        gender = "",
-                                                        language = "bn"
-                                                    ),
-                                                    true
-                                                )
-                                            },
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Text("সংরক্ষিত কাস্টম ভয়েস চালু করুন (${settings.customVoiceName.ifBlank { settings.customVoiceId }})")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Screen Reading & On-device OCR Status
+                // 3. Screen Reading, On-device OCR & Consented Cloud Vision
                 item {
                     AyraGlassCard(cornerRadius = 20.dp, borderColor = AyraGlassBorder) {
                         Column(
@@ -1392,14 +1066,28 @@ fun SettingsBackendScreen(
                                 Icon(Icons.Filled.ScreenshotMonitor, contentDescription = null, tint = AyraCyanHighlight)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "স্ক্রিন বোঝা ও অন-ডিভাইস OCR",
+                                    text = "স্ক্রিন বোঝা, OCR ও সম্মতিভিত্তিক Vision",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
                             Text(
-                                text = "অবস্থা: ${if (isScreenCaptureActive) "চালু ($screenCaptureStatusText)" else "বন্ধ"}। পাসওয়ার্ড, OTP ও ব্যাংকিং স্ক্রিন কখনোই পড়া হয় না।",
+                                text = "অবস্থা: ${if (isScreenCaptureActive) "চালু ($screenCaptureStatusText)" else "বন্ধ"}। পাসওয়ার্ড, OTP ও ব্যাংকিং স্ক্রিন কখনোই পড়া বা পাঠানো হয় না।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            SettingToggleRow(
+                                title = "Cloud AI Screen Vision সম্মতি",
+                                subtitle = "শুধু Accessibility বা On-device OCR দিয়ে না বোঝা গেলে আপনার সম্মতিতে স্ক্রিনশট Cloud Vision AI-তে বিশ্লেষণ করবে।",
+                                checked = settings.screenVisionCloudConsentGranted,
+                                onCheckedChange = onUpdateScreenVisionCloudConsent,
+                                testTag = "screen_vision_cloud_consent_switch"
+                            )
+                            SettingToggleRow(
+                                title = "ঐচ্ছিক Shizuku অ্যাডভান্সড মডিউল",
+                                subtitle = "সতর্ক: Shizuku অ্যাপ ও অনুমতি না থাকলে সাধারণ মোডে চলবে (কখনোই জোর করবে না বা ক্র্যাশ করবে না)।",
+                                checked = settings.shizukuModuleEnabled,
+                                onCheckedChange = onUpdateShizukuModuleEnabled,
+                                testTag = "shizuku_module_switch"
                             )
                             Button(
                                 onClick = {
@@ -1713,7 +1401,69 @@ fun SettingsBackendScreen(
                     }
                 }
 
-                // 10. About AYRA AI & Developer Contact
+                // 10. Privacy & Data Clear Controls
+                item {
+                    AyraGlassCard(
+                        cornerRadius = 20.dp,
+                        borderColor = AyraWarning.copy(alpha = 0.45f),
+                        modifier = Modifier.testTag("privacy_data_controls_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = AyraCyanHighlight)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "প্রাইভেসি ও ডেটা নিয়ন্ত্রণ",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            Text(
+                                text = "পাসওয়ার্ড, OTP, ব্যাংকিং/পেমেন্ট স্ক্রিন কখনোই পড়া, সংরক্ষণ বা ক্লাউডে পাঠানো হয় না। নিচে থেকে আপনার সংরক্ষিত ডেটা মুছে ফেলতে পারবেন:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = onClearConversationHistory,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("clear_conversation_button")
+                                ) {
+                                    Text("কথোপকথন মুছুন")
+                                }
+                                OutlinedButton(
+                                    onClick = onClearAllMemories,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("clear_memories_button")
+                                ) {
+                                    Text("স্মৃতি মুছুন")
+                                }
+                                OutlinedButton(
+                                    onClick = onClearFeedbackLearning,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("clear_feedback_learning_button")
+                                ) {
+                                    Text("ফিডব্যাক লার্নিং মুছুন")
+                                }
+                                OutlinedButton(
+                                    onClick = onClearActionHistory,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.testTag("clear_action_history_button")
+                                ) {
+                                    Text("অ্যাকশন ইতিহাস মুছুন")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 11. About AYRA AI & Developer Contact
                 item {
                     AyraGlassCard(cornerRadius = 20.dp, borderColor = AyraGlassBorder) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

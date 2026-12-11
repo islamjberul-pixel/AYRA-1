@@ -7,7 +7,9 @@ import com.example.data.local.MemoryEntity
 import com.example.data.repository.AiProviderType
 import com.example.data.repository.AyraSettings
 import com.example.data.repository.ResponseStyle
+import com.example.security.ApiKeyStore
 import com.example.security.SecretRedactor
+import com.example.security.SharedAiProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -153,6 +155,8 @@ data class AiProviderDiagnostics(
     val openRouterBackupLastError: String? = null,
     val openRouterBackupUsageOrCredits: String = OpenAiCompatibleProviderClient.NO_QUOTA_INFO_BN,
     val activeRespondingAiRole: RespondingAiRole = RespondingAiRole.PRIMARY,
+    val activeApiGroupId: Int = 1,
+    val activeDepartment: AiDepartment = AiDepartment.MAIN_BRAIN,
 
     val lastUsedProvider: AiProviderType? = null,
     val lastAiTestAt: Long? = null,
@@ -179,7 +183,9 @@ class AIEngine(
     val optionalClient: UniversalOptionalAiClient = UniversalOptionalAiClient(),
     val openAiCompatClient: OpenAiCompatibleProviderClient = OpenAiCompatibleProviderClient(),
     val providerManager: MultiAiProviderManager = MultiAiProviderManager(),
-    val arbitrationController: DualAiArbitrationController = DualAiArbitrationController()
+    val arbitrationController: DualAiArbitrationController = DualAiArbitrationController(),
+    val departmentOrchestrator: AiDepartmentOrchestrator = AiDepartmentOrchestrator(),
+    val apiKeyStore: ApiKeyStore? = geminiClient.apiKeyStore
 ) {
 
     private val _diagnostics = MutableStateFlow(
@@ -209,8 +215,10 @@ class AIEngine(
     ): String = buildSystemPromptText(settings, memories, extraJsonInstruction = false)
 
     fun restorePersistedConnections(settings: AyraSettings) {
-        val geminiHasKey = geminiClient.isConfigured()
-        val groqHasKey = groqClient.isConfigured()
+        val groupId = settings.activeApiGroupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        apiKeyStore?.setActiveGroupId(groupId)
+        val geminiHasKey = geminiClient.isConfiguredForGroup(groupId)
+        val groqHasKey = groqClient.isConfiguredForGroup(groupId)
         val optionalHasKey = optionalClient.isConfigured()
 
         _diagnostics.update { current ->
@@ -267,7 +275,7 @@ class AIEngine(
 
             val updatedMap = current.providerStatuses.toMutableMap()
             AiProviderType.DEDICATED_SIX.forEach { p ->
-                val hasKey = isProviderKeyConfigured(p)
+                val hasKey = isProviderKeyConfiguredForGroup(p, groupId)
                 val modelId = settings.effectiveModelIdFor(p)
                 val avail = settings.availableModelsFor(p)
                 val existing = updatedMap[p]
@@ -299,6 +307,7 @@ class AIEngine(
             }
 
             current.copy(
+                activeApiGroupId = groupId,
                 geminiHealth = nextGeminiHealth,
                 geminiDetectedModel = if (geminiHasKey) settings.geminiModelId else "",
                 geminiModelDisplayName = if (geminiHasKey) settings.geminiModelDisplayName else "",
@@ -1045,6 +1054,256 @@ class AIEngine(
             openAiCompatClient.isConfigured(provider)
     }
 
+    fun isProviderKeyConfiguredForGroup(provider: AiProviderType, groupId: Int): Boolean = when (provider) {
+        AiProviderType.GEMINI -> geminiClient.isConfiguredForGroup(groupId)
+        AiProviderType.GROQ -> groqClient.isConfiguredForGroup(groupId)
+        AiProviderType.OPENROUTER -> openAiCompatClient.isConfiguredForGroup(AiProviderType.OPENROUTER, groupId)
+        AiProviderType.OPTIONAL -> optionalClient.isConfigured()
+        AiProviderType.AIMLAPI, AiProviderType.OPENAI, AiProviderType.ZAI ->
+            openAiCompatClient.isConfigured(provider)
+    }
+
+    /**
+     * Connects/verifies one of the 3 shared AI providers (OpenRouter, Gemini, Groq) inside a specific
+     * independent API Key Group (1..6). Does NOT copy or leak keys across groups.
+     */
+    suspend fun connectGroupProvider(
+        groupId: Int,
+        provider: SharedAiProvider,
+        apiKeyOverride: String? = null,
+        preferredModelId: String = "",
+        isActiveGroup: Boolean = (groupId == _diagnostics.value.activeApiGroupId)
+    ): Result<DedicatedProviderConnectionResult> {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        return when (provider) {
+            SharedAiProvider.OPENROUTER -> {
+                if (isActiveGroup) {
+                    updateDedicatedProviderSlot(AiProviderType.OPENROUTER) {
+                        it.copy(health = ProviderHealthStatus.Checking, lastError = null)
+                    }
+                }
+                val res = openAiCompatClient.connectAndDetect(
+                    provider = AiProviderType.OPENROUTER,
+                    apiKeyOverride = apiKeyOverride,
+                    preferredModel = preferredModelId,
+                    groupId = clamped
+                )
+                res.fold(
+                    onSuccess = { conn ->
+                        if (isActiveGroup) {
+                            providerManager.resetProviderHealth(AiProviderType.OPENROUTER, conn.usageOrCredits)
+                            providerManager.recordSuccess(AiProviderType.OPENROUTER, conn.selectedModel, conn.latencyMs, conn.usageOrCredits)
+                            val metrics = providerManager.getMetrics(AiProviderType.OPENROUTER, conn.selectedModel)
+                            updateDedicatedProviderSlot(AiProviderType.OPENROUTER) {
+                                it.copy(
+                                    health = ProviderHealthStatus.Connected("OpenRouter সংযুক্ত (${conn.selectedModel})"),
+                                    selectedModel = conn.selectedModel,
+                                    availableModels = conn.availableModels,
+                                    lastTestedAt = conn.testedAtMs,
+                                    lastError = null,
+                                    usageOrCredits = conn.usageOrCredits,
+                                    cooldownUntilMs = 0L,
+                                    qualityScore = metrics.qualityScore,
+                                    reliabilityScore = metrics.reliabilityScore,
+                                    avgLatencyMs = metrics.avgLatencyMs
+                                )
+                            }
+                            _diagnostics.update { cur ->
+                                cur.copy(
+                                    lastAiTestAt = conn.testedAtMs,
+                                    openRouterModelInfos = conn.openRouterModels.ifEmpty { cur.openRouterModelInfos },
+                                    openRouterHasPositiveBalance = conn.openRouterKeyStatus?.hasPositiveBalance ?: cur.openRouterHasPositiveBalance
+                                )
+                            }
+                        }
+                        Result.success(conn)
+                    },
+                    onFailure = { err ->
+                        val safeMsg = sanitizeAgainstAllKeys(err.localizedMessage ?: "OpenRouter সংযোগ ব্যর্থ হয়েছে।", apiKeyOverride.orEmpty())
+                        if (isActiveGroup) {
+                            markProviderFailure(AiProviderType.OPENROUTER, safeMsg)
+                        }
+                        Result.failure(IllegalStateException(safeMsg))
+                    }
+                )
+            }
+            SharedAiProvider.GEMINI -> {
+                if (isActiveGroup) {
+                    _diagnostics.update { it.copy(geminiHealth = ProviderHealthStatus.Checking, geminiLastError = null) }
+                }
+                val res = geminiClient.connectAndDetect(
+                    apiKeyOverride = apiKeyOverride,
+                    preferredModelId = preferredModelId,
+                    groupId = clamped
+                )
+                res.fold(
+                    onSuccess = { conn ->
+                        if (isActiveGroup) {
+                            _diagnostics.update {
+                                it.copy(
+                                    geminiHealth = ProviderHealthStatus.Connected("Gemini সংযুক্ত (${conn.selectedModel.displayName})"),
+                                    geminiDetectedModel = conn.selectedModel.id,
+                                    geminiModelDisplayName = conn.selectedModel.displayName,
+                                    detectedGeminiModels = conn.availableModels,
+                                    geminiLastTestedAt = conn.testedAtMs,
+                                    lastAiTestAt = conn.testedAtMs,
+                                    geminiLastError = null
+                                )
+                            }
+                            syncLegacySlotToProviderStatuses(AiProviderType.GEMINI)
+                        }
+                        Result.success(
+                            DedicatedProviderConnectionResult(
+                                provider = AiProviderType.GEMINI,
+                                selectedModel = conn.selectedModel.id,
+                                availableModels = conn.availableModels.map { it.id },
+                                latencyMs = conn.latencyMs,
+                                testedAtMs = conn.testedAtMs,
+                                usageOrCredits = geminiClient.lastUsageInfo
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        val safeMsg = sanitizeAgainstAllKeys(err.localizedMessage ?: "Gemini সংযোগ ব্যর্থ হয়েছে।", apiKeyOverride.orEmpty())
+                        if (isActiveGroup) {
+                            markProviderFailure(AiProviderType.GEMINI, safeMsg)
+                        }
+                        Result.failure(IllegalStateException(safeMsg))
+                    }
+                )
+            }
+            SharedAiProvider.GROQ -> {
+                if (isActiveGroup) {
+                    _diagnostics.update { it.copy(groqHealth = ProviderHealthStatus.Checking, groqLastError = null) }
+                }
+                val res = groqClient.connectAndDetect(
+                    apiKeyOverride = apiKeyOverride,
+                    preferredModel = preferredModelId,
+                    groupId = clamped
+                )
+                res.fold(
+                    onSuccess = { conn ->
+                        if (isActiveGroup) {
+                            _diagnostics.update {
+                                it.copy(
+                                    groqHealth = ProviderHealthStatus.Connected("Groq সংযুক্ত (${conn.selectedModel})"),
+                                    groqDetectedModel = conn.selectedModel,
+                                    detectedGroqModels = conn.availableModels,
+                                    groqLastTestedAt = conn.testedAtMs,
+                                    lastAiTestAt = conn.testedAtMs,
+                                    groqLastError = null
+                                )
+                            }
+                            syncLegacySlotToProviderStatuses(AiProviderType.GROQ)
+                        }
+                        Result.success(
+                            DedicatedProviderConnectionResult(
+                                provider = AiProviderType.GROQ,
+                                selectedModel = conn.selectedModel,
+                                availableModels = conn.availableModels,
+                                latencyMs = conn.latencyMs,
+                                testedAtMs = conn.testedAtMs,
+                                usageOrCredits = groqClient.lastUsageInfo
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        val safeMsg = sanitizeAgainstAllKeys(err.localizedMessage ?: "Groq সংযোগ ব্যর্থ হয়েছে।", apiKeyOverride.orEmpty())
+                        if (isActiveGroup) {
+                            markProviderFailure(AiProviderType.GROQ, safeMsg)
+                        }
+                        Result.failure(IllegalStateException(safeMsg))
+                    }
+                )
+            }
+        }
+    }
+
+    suspend fun refreshGroupProviderModels(
+        groupId: Int,
+        provider: SharedAiProvider,
+        preferredModel: String = ""
+    ): Result<List<String>> {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val isActive = clamped == _diagnostics.value.activeApiGroupId
+        val key = apiKeyStore?.getGroupKey(clamped, provider).orEmpty()
+        if (key.isBlank()) {
+            return Result.failure(IllegalStateException("বিভাগ $clamped-এ ${provider.label} API Key সংযুক্ত নেই।"))
+        }
+        return when (provider) {
+            SharedAiProvider.OPENROUTER -> {
+                openAiCompatClient.fetchAvailableModels(AiProviderType.OPENROUTER, apiKeyOverride = key).onSuccess { list ->
+                    if (isActive && list.isNotEmpty()) {
+                        val chosen = OpenAiCompatibleProviderClient.selectBestModel(AiProviderType.OPENROUTER, list, preferredModel)
+                        updateDedicatedProviderSlot(AiProviderType.OPENROUTER) {
+                            it.copy(selectedModel = chosen, availableModels = list, lastTestedAt = System.currentTimeMillis(), lastError = null)
+                        }
+                    }
+                }
+            }
+            SharedAiProvider.GEMINI -> {
+                geminiClient.fetchAvailableModels(groupId = clamped).map { infos ->
+                    val ids = infos.map { it.id }
+                    if (isActive && infos.isNotEmpty()) {
+                        val chosen = GeminiClient.selectBestModel(infos, preferredModel)
+                        _diagnostics.update {
+                            it.copy(
+                                detectedGeminiModels = infos,
+                                geminiDetectedModel = chosen.id,
+                                geminiModelDisplayName = chosen.displayName,
+                                geminiLastTestedAt = System.currentTimeMillis(),
+                                geminiLastError = null
+                            )
+                        }
+                    }
+                    ids
+                }
+            }
+            SharedAiProvider.GROQ -> {
+                groqClient.fetchAvailableModels(groupId = clamped).map { infos ->
+                    val ids = infos.map { it.id }
+                    if (isActive && ids.isNotEmpty()) {
+                        val chosen = GroqClient.selectBestGroqModel(ids, preferredModel)
+                        _diagnostics.update {
+                            it.copy(
+                                detectedGroqModels = ids,
+                                groqDetectedModel = chosen,
+                                groqLastTestedAt = System.currentTimeMillis(),
+                                groqLastError = null
+                            )
+                        }
+                    }
+                    ids
+                }
+            }
+        }
+    }
+
+    suspend fun testGroupProviderConnection(
+        groupId: Int,
+        provider: SharedAiProvider,
+        settings: AyraSettings
+    ): Result<String> {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        if (apiKeyStore?.hasGroupKey(clamped, provider) != true) {
+            return Result.failure(IllegalStateException("বিভাগ $clamped-এ ${provider.label} API Key সংযুক্ত নেই।"))
+        }
+        val preferred = settings.groupConfigFor(clamped).slotFor(provider).selectedModelId
+        return connectGroupProvider(
+            groupId = clamped,
+            provider = provider,
+            preferredModelId = preferred,
+            isActiveGroup = (clamped == settings.activeApiGroupId)
+        ).map { conn ->
+            "বিভাগ $clamped • ${provider.label} সংযুক্ত: ${conn.selectedModel} (${conn.latencyMs}ms)"
+        }
+    }
+
+    fun syncDiagnosticsWithActiveGroup(settings: AyraSettings) {
+        providerManager.resetAll()
+        restorePersistedConnections(settings)
+    }
+
     private fun updateDedicatedProviderSlot(
         provider: AiProviderType,
         transform: (ProviderUiDiagnostics) -> ProviderUiDiagnostics
@@ -1244,6 +1503,7 @@ class AIEngine(
     private fun sanitizeAgainstAllKeys(raw: String, extraKey: String = ""): String {
         val keys = buildList {
             if (extraKey.isNotBlank()) add(extraKey)
+            addAll(apiKeyStore?.allSavedKeyValues().orEmpty())
             add(geminiClient.configuredApiKey())
             add(groqClient.configuredApiKey())
             add(optionalClient.configuredApiKey())
@@ -1341,12 +1601,59 @@ class AIEngine(
         return ready
     }
 
+    fun resolveDepartmentRouting(
+        userText: String,
+        settings: AyraSettings,
+        hasVisualInput: Boolean = false,
+        intentHint: AyraIntentType? = null,
+        requiresImageVision: Boolean = false
+    ): DepartmentRoutingDecision {
+        val dept = departmentOrchestrator.classifyDepartment(
+            userText = userText,
+            hasVisualInput = hasVisualInput,
+            intentHint = intentHint
+        )
+        val ready = readyProvidersSet(settings)
+        val decision = departmentOrchestrator.resolveRouting(
+            department = dept,
+            settings = settings,
+            readyPool = ready,
+            providerManager = providerManager,
+            requiresImageVision = requiresImageVision
+        )
+        _diagnostics.update {
+            it.copy(
+                activeDepartment = dept,
+                activeApiGroupId = settings.activeApiGroupId
+            )
+        }
+        return decision
+    }
+
     fun effectiveProviderOrder(
         settings: AyraSettings,
-        requiresToolCalling: Boolean = false
+        requiresToolCalling: Boolean = false,
+        userTextHint: String = "",
+        requiresImageVision: Boolean = false
     ): List<AiProviderType> {
         val ready = readyProvidersSet(settings)
         if (ready.isEmpty()) return emptyList()
+        if (userTextHint.isNotBlank() || requiresImageVision) {
+            val dept = departmentOrchestrator.classifyDepartment(
+                userText = userTextHint,
+                hasVisualInput = requiresImageVision
+            )
+            val decision = departmentOrchestrator.resolveRouting(
+                department = dept,
+                settings = settings,
+                readyPool = ready,
+                providerManager = providerManager,
+                requiresImageVision = requiresImageVision
+            )
+            if (decision.orderedProviders.isNotEmpty()) {
+                return decision.orderedProviders
+            }
+        }
         return providerManager.rankProviders(
             settings = settings,
             readyProviders = ready,
@@ -1539,10 +1846,12 @@ class AIEngine(
         settings: AyraSettings,
         requiresToolCalling: Boolean = true
     ): AiTurnOutcome {
-        val providersOrder = effectiveProviderOrder(settings, requiresToolCalling = requiresToolCalling)
+        val routing = resolveDepartmentRouting(userText = userText, settings = settings)
+        val providersOrder = routing.orderedProviders
         if (providersOrder.isEmpty()) {
             return AiTurnOutcome.Error(
-                message = "কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে OpenRouter AI API Key যুক্ত করুন।",
+                message = routing.limitationMessageBn
+                    ?: "API KEY বিভাগ ${settings.activeApiGroupId}-এ কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API KEY SETTINGS থেকে OpenRouter, Gemini বা Groq যুক্ত করুন।",
                 isAppCheckOrConfig = true
             )
         }
@@ -1811,10 +2120,14 @@ class AIEngine(
         onPartialDisplay: (String) -> Unit,
         onSentenceReady: suspend (String) -> Unit
     ): Result<Pair<String, AiProviderType>> {
-        val providersOrder = effectiveProviderOrder(settings)
+        val routing = resolveDepartmentRouting(userText = userText, settings = settings)
+        val providersOrder = routing.orderedProviders
         if (providersOrder.isEmpty()) {
             return Result.failure(
-                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে OpenRouter AI API Key যুক্ত করুন।")
+                IllegalStateException(
+                    routing.limitationMessageBn
+                        ?: "API KEY বিভাগ ${settings.activeApiGroupId}-এ কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API KEY SETTINGS থেকে OpenRouter, Gemini বা Groq যুক্ত করুন।"
+                )
             )
         }
 
@@ -2463,21 +2776,33 @@ class AIEngine(
         onChunk: (String) -> Unit
     ): Result<String> {
         val scaledBitmap = bitmap?.let { downscaleBitmap(it, maxDimension = 1024) }
-        val order = effectiveProviderOrder(settings)
+        val routing = resolveDepartmentRouting(
+            userText = promptText,
+            settings = settings,
+            hasVisualInput = scaledBitmap != null,
+            requiresImageVision = scaledBitmap != null
+        )
+        val order = routing.orderedProviders
         if (order.isEmpty()) {
             return Result.failure(
-                IllegalStateException("কোনো AI প্রোভাইডার সংযুক্ত নেই। Settings → API Connect থেকে OpenRouter AI API Key যুক্ত করুন।")
+                IllegalStateException(
+                    routing.limitationMessageBn
+                        ?: "API KEY বিভাগ ${settings.activeApiGroupId}-এ ছবি বা টেক্সট বিশ্লেষণের জন্য সক্রিয় প্রোভাইডার নেই।"
+                )
             )
         }
         val visionProviders = setOf(
             AiProviderType.GEMINI,
             AiProviderType.OPENROUTER,
             AiProviderType.OPENAI,
-            AiProviderType.AIMLAPI
+            AiProviderType.AIMLAPI,
+            AiProviderType.GROQ
         )
-        if (scaledBitmap != null && order.none { it in visionProviders }) {
+        if (scaledBitmap != null && order.none { p ->
+                p in visionProviders && AiDepartmentOrchestrator.supportsVision(p, effectiveDedicatedModel(p, settings))
+            }) {
             return Result.failure(
-                IllegalStateException("ছবি বিশ্লেষণের জন্য Settings → API Connect থেকে OpenRouter AI API Key সংযুক্ত করুন।")
+                IllegalStateException("বর্তমান নির্বাচিত মডেলে ছবি বা স্ক্রিন ভিশন সমর্থিত নয়। Settings → API KEY SETTINGS থেকে ভিশন-সমর্থিত মডেল নির্বাচন করুন।")
             )
         }
 
@@ -2485,7 +2810,7 @@ class AIEngine(
         var lastFailure: Exception? = null
 
         for ((index, provider) in order.withIndex()) {
-            if (scaledBitmap != null && provider !in visionProviders) continue
+            if (scaledBitmap != null && !AiDepartmentOrchestrator.supportsVision(provider, effectiveDedicatedModel(provider, settings))) continue
             val acc = StringBuilder()
             var emitted = false
 
@@ -2635,15 +2960,71 @@ class AIEngine(
         return Result.failure(lastFailure ?: IllegalStateException("ফাইল বিশ্লেষণ করা যায়নি।"))
     }
 
+    /**
+     * Layer-3 Consented Cloud AI Screen Vision:
+     * NEVER uploads screenshots silently without explicit user consent (`screenVisionCloudConsentGranted`).
+     */
+    suspend fun analyzeScreenWithConsentedVision(
+        bitmap: Bitmap?,
+        userQuery: String,
+        structuredFallbackText: String,
+        history: List<ChatMessageEntity>,
+        memories: List<MemoryEntity>,
+        settings: AyraSettings,
+        onChunk: (String) -> Unit = {}
+    ): Result<String> {
+        if (bitmap != null && !settings.screenVisionCloudConsentGranted) {
+            return Result.failure(
+                IllegalStateException("ক্লাউড AI-তে স্ক্রিনশট পাঠাতে আপনার অনুমতি প্রয়োজন। Settings থেকে 'Cloud Screen Vision Consent' চালু করুন অথবা শুধু Accessibility/OCR দিয়ে পড়তে বলুন।")
+            )
+        }
+        if (bitmap == null) {
+            return summarizeScreenContext(structuredFallbackText, userQuery, settings)
+        }
+        val routing = resolveDepartmentRouting(
+            userText = userQuery,
+            settings = settings,
+            hasVisualInput = true,
+            intentHint = AyraIntentType.READ_SCREEN,
+            requiresImageVision = true
+        )
+        if (!routing.capabilitySupported || routing.orderedProviders.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    routing.limitationMessageBn
+                        ?: "বর্তমান API বিভাগে স্ক্রিনশট ভিশন সমর্থিত কোনো মডেল সংযুক্ত নেই।"
+                )
+            )
+        }
+        val prompt = buildString {
+            appendLine("ব্যবহারকারীর প্রশ্ন: $userQuery")
+            if (structuredFallbackText.isNotBlank()) {
+                appendLine()
+                appendLine("স্ক্রিন থেকে পাওয়া টেক্সট ও উপাদান:")
+                appendLine(structuredFallbackText)
+            }
+            appendLine()
+            appendLine("দৃশ্যমান স্ক্রিনশট ও টেক্সট মিলিয়ে সংক্ষিপ্ত ও নির্ভুল বাংলায় বলো, এখন স্ক্রিনে কী আছে এবং কোন অংশ/বাটন ব্যবহারযোগ্য। যা দৃশ্যমান নয় তা অনুমান করবে না।")
+        }
+        return streamMultimodalOrTextAnalysis(
+            promptText = prompt,
+            bitmap = bitmap,
+            history = history,
+            memories = memories,
+            settings = settings,
+            onChunk = onChunk
+        )
+    }
+
     suspend fun summarizeScreenContext(
         structuredContext: String,
         userPrompt: String,
         settings: AyraSettings
     ): Result<String> {
-        val order = effectiveProviderOrder(settings)
+        val order = effectiveProviderOrder(settings, userTextHint = userPrompt)
         if (order.isEmpty()) {
             return Result.failure(
-                IllegalStateException("স্ক্রিন সারাংশের জন্য Settings → API Connect থেকে AI API Key যুক্ত করুন।")
+                IllegalStateException("স্ক্রিন সারাংশের জন্য Settings → API KEY SETTINGS থেকে AI API Key যুক্ত করুন।")
             )
         }
 

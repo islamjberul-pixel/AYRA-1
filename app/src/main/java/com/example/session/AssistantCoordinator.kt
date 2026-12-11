@@ -72,6 +72,10 @@ import com.example.screen.ScreenUnderstandingOutcome
 import com.example.security.ApiKeyStore
 import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
+import com.example.security.SharedAiProvider
+import com.example.engine.*
+import com.example.system.ShizukuDiagnosticsState
+import com.example.system.ShizukuModule
 import android.os.Build
 import android.provider.MediaStore
 import com.example.data.repository.TtsProviderType
@@ -198,7 +202,8 @@ class AssistantCoordinator(
     val permissionManager: PermissionManager,
     val locationHelper: LocationHelper,
     val sessionState: AssistantSessionStateHolder,
-    private val systemHealthMonitor: SystemHealthMonitor? = null
+    private val systemHealthMonitor: SystemHealthMonitor? = null,
+    val shizukuModule: ShizukuModule = ShizukuModule(appContext)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -273,6 +278,17 @@ class AssistantCoordinator(
     private val _elevenLabsKeyMasked = MutableStateFlow(apiKeyStore.getMaskedKey(ApiProviderKey.ELEVENLABS))
     val elevenLabsKeyMasked: StateFlow<String> = _elevenLabsKeyMasked.asStateFlow()
 
+    private val _apiGroupMaskedKeys = MutableStateFlow(snapshotAllGroupMaskedKeys())
+    val apiGroupMaskedKeys: StateFlow<Map<Int, Map<SharedAiProvider, String>>> = _apiGroupMaskedKeys.asStateFlow()
+
+    private fun snapshotAllGroupMaskedKeys(): Map<Int, Map<SharedAiProvider, String>> {
+        return (1..ApiKeyStore.MAX_API_GROUPS).associateWith { gId ->
+            SharedAiProvider.entries.associateWith { provider ->
+                apiKeyStore.getMaskedGroupKey(gId, provider)
+            }
+        }
+    }
+
     private val _callCapabilities = MutableStateFlow(callControlManager.probeCapabilities())
     val callCapabilities: StateFlow<CallControlCapabilities> = _callCapabilities.asStateFlow()
 
@@ -323,6 +339,48 @@ class AssistantCoordinator(
 
     val systemHealthReport: StateFlow<SystemHealthReport?> =
         systemHealthMonitor?.latestReport ?: MutableStateFlow(null)
+
+    private val _shizukuStatus = MutableStateFlow(shizukuModule.probeStatus(false))
+    val shizukuStatus: StateFlow<ShizukuDiagnosticsState> = _shizukuStatus.asStateFlow()
+
+    val modularEngines: ModularEngineRegistry by lazy {
+        val smartCache = SmartContextCache()
+        val ctxEngine = screenUnderstandingEngine.screenContextEngine
+        val monitor = systemHealthMonitor ?: SystemHealthMonitor(
+            context = appContext,
+            permissionManager = permissionManager,
+            voiceEngine = voiceEngine,
+            aiEngine = aiEngine,
+            firebaseManager = firebaseManager,
+            shizukuModule = shizukuModule
+        )
+        ModularEngineRegistry(
+            webResearchEngine = WebResearchEngine(webSearchService, liveInfoService),
+            knowledgeEngine = KnowledgeEngine(),
+            multiAgentEngine = MultiAgentEngine(aiEngine.departmentOrchestrator),
+            hybridLocalCloudBrain = HybridLocalCloudBrain(),
+            multimodalUnderstandingEngine = MultimodalUnderstandingEngine(),
+            predictivePlanningEngine = PredictivePlanningEngine(),
+            smartRecoveryEngine = SmartRecoveryEngine(taskRecoveryRepo),
+            taskQueueEngine = TaskQueueEngine(),
+            safetyEngine = SafetyEngine(),
+            confidenceDecisionEngine = ConfidenceDecisionEngine(),
+            actionHistoryAuditEngine = ActionHistoryAuditEngine(taskRecoveryRepo),
+            fastIntentRouter = FastIntentRouter(),
+            feedbackLearningEngine = FeedbackLearningEngine(aiEngine.providerManager),
+            activePerceptionEngine = ActivePerceptionEngine(ctxEngine),
+            longTermMemoryEngine = LongTermMemoryEngine(memoryEngine),
+            selfDiagnosticsEngine = SelfDiagnosticsEngine(monitor),
+            permissionRecommendationEngine = PermissionRecommendationEngine(permissionManager, shizukuModule),
+            adaptiveDeviceCompatibilityEngine = AdaptiveDeviceCompatibilityEngine(appContext),
+            parallelContextAnalyzer = ParallelContextAnalyzer(ctxEngine, smartCache),
+            smartContextCache = smartCache,
+            screenContextEngine = ctxEngine,
+            shizukuModule = shizukuModule,
+            aiEngine = aiEngine,
+            voiceEngine = voiceEngine
+        )
+    }
 
     private data class QueuedCommand(
         val text: String,
@@ -503,6 +561,8 @@ class AssistantCoordinator(
                         isSilentMode = st.silentModeEnabled,
                         isProactiveWatching = st.proactiveScreenAwarenessEnabled && !st.silentModeEnabled && !inShutdown,
                         activeProviderLabel = diag.lastUsedProvider?.label ?: "OpenRouter AI (অপেক্ষমাণ)",
+                        activeApiGroupId = st.activeApiGroupId,
+                        activeDepartmentLabel = diag.activeDepartment.titleBn,
                         primaryAiEnabled = st.openRouterEnabled || st.geminiEnabled || st.groqEnabled,
                         backupAiEnabled = st.openRouterBackupKeyEnabled
                     )
@@ -590,6 +650,7 @@ class AssistantCoordinator(
     fun refreshPermissions() {
         _permissionItems.value = permissionManager.collectAllStatuses()
         _callCapabilities.value = callControlManager.probeCapabilities()
+        _shizukuStatus.value = shizukuModule.probeStatus(settings.value.shizukuModuleEnabled)
         if (permissionManager.isAccessibilityEnabled() && !ScreenEngine.isUserAssistanceEnabled.value) {
             setScreenAssistanceEnabled(true)
         }
@@ -867,10 +928,19 @@ class AssistantCoordinator(
             return
         }
 
+        val currentSnap = sessionState.snapshot.value
+        if (voiceConversationLoopActive &&
+            (currentSnap.phase == AssistantPhase.STARTING || voiceEngine.isCurrentlyListening)
+        ) {
+            AudioSessionDiagnostics.recordDuplicateSessionPrevented()
+            return
+        }
+
         val isNew = sessionState.startSession()
         val snap = sessionState.snapshot.value
         voiceConversationLoopActive = true
         consecutiveVoiceLoopErrors = 0
+        sessionState.setStarting("ভয়েস সেশন শুরু হচ্ছে...")
         sessionState.setVoiceConversationActive(true)
         sessionState.setActiveAiMicPreference(preferBackupAi)
 
@@ -3403,11 +3473,36 @@ class AssistantCoordinator(
     fun clearConversationHistory() {
         scope.launch {
             val cloudCleared = conversationRepo.clearConversation()
+            modularEngines.smartContextCache.clear()
+            screenUnderstandingEngine.screenContextEngine.clear()
             _toastBanner.value = if (cloudCleared) {
                 "লোকাল ও ক্লাউড কথোপকথনের ইতিহাস মুছে ফেলা হয়েছে।"
             } else {
                 "কথোপকথনের ইতিহাস মুছে ফেলা হয়েছে।"
             }
+        }
+    }
+
+    fun clearAllMemories() {
+        scope.launch {
+            memoryEngine.clearAllMemories()
+            _toastBanner.value = "সংরক্ষিত সব ব্যক্তিগত স্মৃতি মুছে ফেলা হয়েছে।"
+        }
+    }
+
+    fun clearActionHistoryAndDiagnostics() {
+        scope.launch {
+            taskRecoveryRepo?.clearAllHistory()
+            clearSystemDiagnostics()
+            actionEngine.nonIdempotentGuard.clear()
+            _toastBanner.value = "অ্যাকশন ইতিহাস ও ডায়াগনস্টিক লগ মুছে ফেলা হয়েছে।"
+        }
+    }
+
+    fun clearFeedbackLearningData() {
+        scope.launch {
+            modularEngines.feedbackLearningEngine.clearAll()
+            _toastBanner.value = "অ্যাডাপ্টিভ ফিডব্যাক ও স্কোরিং ইতিহাস রিসেট করা হয়েছে।"
         }
     }
 
@@ -3442,6 +3537,7 @@ class AssistantCoordinator(
         _optionalKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.OPTIONAL_AI)
         _cartesiaKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.CARTESIA)
         _elevenLabsKeyMasked.value = apiKeyStore.getMaskedKey(ApiProviderKey.ELEVENLABS)
+        _apiGroupMaskedKeys.value = snapshotAllGroupMaskedKeys()
     }
 
     fun testFirebaseBackend() {
@@ -4285,6 +4381,214 @@ class AssistantCoordinator(
             aiEngine.disconnectBackupOpenRouter()
             firebaseManager.syncSettings(settingsRepo.settingsFlow.first())
             _toastBanner.value = "Backup OpenRouter সংযোগ বিচ্ছিন্ন করা হয়েছে।"
+        }
+    }
+
+    // --- Independent API Key Groups (1..6) for OpenRouter, Gemini, Groq ---
+    fun addApiKeyGroup() {
+        scope.launch {
+            val newId = settingsRepo.addApiGroupSlot()
+            refreshMaskedKeyStates()
+            _toastBanner.value = "API KEY বিভাগ $newId যুক্ত করা হয়েছে (খালি ও স্বাধীন)।"
+        }
+    }
+
+    fun activateApiKeyGroup(groupId: Int) {
+        scope.launch {
+            val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            settingsRepo.setActiveApiGroup(clamped)
+            val updated = settingsRepo.settingsFlow.first()
+            aiEngine.syncDiagnosticsWithActiveGroup(updated)
+            refreshMaskedKeyStates()
+            _toastBanner.value = "API KEY বিভাগ $clamped সক্রিয় করা হয়েছে।"
+        }
+    }
+
+    fun updateGroupProviderEnabled(groupId: Int, provider: SharedAiProvider, enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setGroupProviderEnabled(groupId, provider, enabled)
+            val updated = settingsRepo.settingsFlow.first()
+            if (groupId == updated.activeApiGroupId) {
+                aiEngine.restorePersistedConnections(updated)
+            }
+            _toastBanner.value = "বিভাগ $groupId • ${provider.label}: ${if (enabled) "চালু" else "বন্ধ"}"
+        }
+    }
+
+    fun saveGroupProviderKeyOnly(groupId: Int, provider: SharedAiProvider, rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক ${provider.label} API Key দিন।"
+            return
+        }
+        apiKeyStore.saveGroupKey(groupId, provider, trimmed)
+        refreshMaskedKeyStates()
+        scope.launch {
+            val curSlot = settings.value.groupConfigFor(groupId).slotFor(provider)
+            settingsRepo.saveGroupProviderConnectionMetadata(
+                groupId = groupId,
+                provider = provider,
+                selectedModelId = curSlot.selectedModelId,
+                modelDisplayName = curSlot.modelDisplayName,
+                availableModels = curSlot.availableModels,
+                freeModels = curSlot.freeModels,
+                connected = curSlot.selectedModelId.isNotBlank()
+            )
+            if (groupId == settings.value.activeApiGroupId) {
+                aiEngine.restorePersistedConnections(settingsRepo.settingsFlow.first())
+            }
+        }
+        _toastBanner.value = "বিভাগ $groupId • ${provider.label} API Key নিরাপদে সংরক্ষিত হয়েছে।"
+    }
+
+    fun connectGroupProviderApi(groupId: Int, provider: SharedAiProvider, rawKey: String) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val trimmed = rawKey.trim().ifBlank { apiKeyStore.getGroupKey(clamped, provider) }
+        if (trimmed.length < 8) {
+            _toastBanner.value = "অনুগ্রহ করে সঠিক ${provider.label} API Key দিন।"
+            return
+        }
+        scope.launch {
+            val curSlot = settings.value.groupConfigFor(clamped).slotFor(provider)
+            val isActive = clamped == settings.value.activeApiGroupId
+            val res = aiEngine.connectGroupProvider(
+                groupId = clamped,
+                provider = provider,
+                apiKeyOverride = trimmed,
+                preferredModelId = curSlot.selectedModelId,
+                isActiveGroup = isActive
+            )
+            res.onSuccess { conn ->
+                apiKeyStore.saveGroupKey(clamped, provider, trimmed)
+                refreshMaskedKeyStates()
+                val freeIds = conn.openRouterModels.filter { it.isFree }.map { it.id }
+                settingsRepo.saveGroupProviderConnectionMetadata(
+                    groupId = clamped,
+                    provider = provider,
+                    selectedModelId = conn.selectedModel,
+                    modelDisplayName = conn.selectedModel,
+                    availableModels = conn.availableModels,
+                    freeModels = freeIds,
+                    connected = true
+                )
+                if (isActive) {
+                    aiEngine.restorePersistedConnections(settingsRepo.settingsFlow.first())
+                }
+                _toastBanner.value = "বিভাগ $clamped • ${provider.label} সংযুক্ত: ${conn.selectedModel}"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "বিভাগ $clamped • ${provider.label} সংযোগ ব্যর্থ হয়েছে।"
+            }
+        }
+    }
+
+    fun testGroupProviderConnection(groupId: Int, provider: SharedAiProvider) {
+        scope.launch {
+            val res = aiEngine.testGroupProviderConnection(groupId, provider, settings.value)
+            _toastBanner.value = res.getOrElse { it.localizedMessage ?: "পরীক্ষা ব্যর্থ" }
+        }
+    }
+
+    fun refreshGroupProviderModels(groupId: Int, provider: SharedAiProvider) {
+        scope.launch {
+            val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            val curSlot = settings.value.groupConfigFor(clamped).slotFor(provider)
+            val res = aiEngine.refreshGroupProviderModels(clamped, provider, curSlot.selectedModelId)
+            res.onSuccess { models ->
+                val chosen = curSlot.selectedModelId.ifBlank { models.firstOrNull().orEmpty() }
+                val freeIds = if (provider == SharedAiProvider.OPENROUTER) {
+                    models.filter { OpenAiCompatibleProviderClient.isFreeTierModel(AiProviderType.OPENROUTER, it) }
+                } else emptyList()
+                settingsRepo.saveGroupProviderConnectionMetadata(
+                    groupId = clamped,
+                    provider = provider,
+                    selectedModelId = chosen,
+                    modelDisplayName = chosen,
+                    availableModels = models,
+                    freeModels = freeIds,
+                    connected = chosen.isNotBlank()
+                )
+                _toastBanner.value = "বিভাগ $clamped • ${provider.label}: ${models.size}টি মডেল পাওয়া গেছে"
+            }.onFailure { err ->
+                _toastBanner.value = err.localizedMessage ?: "মডেল তালিকা আনা যায়নি।"
+            }
+        }
+    }
+
+    fun selectGroupProviderModel(
+        groupId: Int,
+        provider: SharedAiProvider,
+        modelId: String,
+        paidApproved: Boolean = false
+    ) {
+        val clean = modelId.trim()
+        if (clean.isBlank()) return
+        scope.launch {
+            val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (provider == SharedAiProvider.OPENROUTER && paidApproved) {
+                settingsRepo.setGroupOpenRouterPaidSwitchApproved(clamped, true)
+            }
+            settingsRepo.setGroupProviderModelId(clamped, provider, clean, clean)
+            if (clamped == settings.value.activeApiGroupId) {
+                aiEngine.restorePersistedConnections(settingsRepo.settingsFlow.first())
+            }
+            _toastBanner.value = "বিভাগ $clamped • ${provider.label} মডেল: $clean"
+        }
+    }
+
+    fun updateGroupOpenRouterPaidSwitchApproved(groupId: Int, approved: Boolean) {
+        scope.launch {
+            settingsRepo.setGroupOpenRouterPaidSwitchApproved(groupId, approved)
+            _toastBanner.value = if (approved) {
+                "বিভাগ $groupId OpenRouter পেইড সুইচ অনুমোদিত"
+            } else {
+                "বিভাগ $groupId OpenRouter ফ্রি-সুরক্ষা সক্রিয়"
+            }
+        }
+    }
+
+    fun disconnectGroupProviderApi(groupId: Int, provider: SharedAiProvider) {
+        scope.launch {
+            val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            apiKeyStore.clearGroupKey(clamped, provider)
+            settingsRepo.clearGroupProviderConnectionMetadata(clamped, provider)
+            refreshMaskedKeyStates()
+            val updated = settingsRepo.settingsFlow.first()
+            if (clamped == updated.activeApiGroupId) {
+                aiEngine.restorePersistedConnections(updated)
+            }
+            _toastBanner.value = "বিভাগ $clamped • ${provider.label} সংযোগ বিচ্ছিন্ন হয়েছে।"
+        }
+    }
+
+    fun updateScreenVisionCloudConsent(granted: Boolean) {
+        scope.launch {
+            settingsRepo.setScreenVisionCloudConsentGranted(granted)
+            _toastBanner.value = if (granted) {
+                "Cloud Screen Vision সম্মতি চালু হয়েছে।"
+            } else {
+                "Cloud Screen Vision সম্মতি বন্ধ করা হয়েছে (শুধু Accessibility/OCR ব্যবহৃত হবে)।"
+            }
+        }
+    }
+
+    fun updateShizukuModuleEnabled(enabled: Boolean) {
+        scope.launch {
+            settingsRepo.setShizukuModuleEnabled(enabled)
+            _shizukuStatus.value = shizukuModule.probeStatus(enabled)
+            _toastBanner.value = if (enabled) {
+                "ঐচ্ছিক Shizuku মডিউল সক্ষম করা হয়েছে।"
+            } else {
+                "ঐচ্ছিক Shizuku মডিউল বন্ধ রাখা হয়েছে।"
+            }
+        }
+    }
+
+    fun openShizukuApp() {
+        val intent = shizukuModule.buildOpenShizukuAppIntent()
+        if (intent != null) {
+            runCatching { appContext.startActivity(intent) }
+        } else {
+            _toastBanner.value = "এই ফোনে Shizuku অ্যাপ ইনস্টল নেই (সম্পূর্ণ ঐচ্ছিক)।"
         }
     }
 

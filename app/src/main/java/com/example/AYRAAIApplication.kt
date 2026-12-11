@@ -22,6 +22,7 @@ import com.example.reminder.ReminderManager
 import com.example.security.ApiKeyStore
 import com.example.session.AssistantCoordinator
 import com.example.session.AssistantSessionStateHolder
+import com.example.system.ShizukuModule
 import com.example.voice.VoiceEngine
 
 class AYRAAIApplication : Application() {
@@ -96,6 +97,7 @@ class AYRAAIApplication : Application() {
     val voiceEngine: VoiceEngine by lazy { VoiceEngine(this, sessionStateHolder, apiKeyStore) }
     val reminderManager: ReminderManager by lazy { ReminderManager(this) }
     val permissionManager: PermissionManager by lazy { PermissionManager(this) }
+    val shizukuModule: ShizukuModule by lazy { ShizukuModule(this) }
     val locationHelper: LocationHelper by lazy { LocationHelper(this) }
     val systemHealthMonitor: com.example.health.SystemHealthMonitor by lazy {
         com.example.health.SystemHealthMonitor(
@@ -103,7 +105,8 @@ class AYRAAIApplication : Application() {
             permissionManager = permissionManager,
             voiceEngine = voiceEngine,
             aiEngine = aiEngine,
-            firebaseManager = firebaseManager
+            firebaseManager = firebaseManager,
+            shizukuModule = shizukuModule
         )
     }
     val unifiedSettingsController: com.example.session.UnifiedSettingsController by lazy {

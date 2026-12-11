@@ -9,6 +9,7 @@ import com.example.network.NetworkResilience
 import com.example.security.ApiKeyStore
 import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
+import com.example.security.SharedAiProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -103,8 +104,20 @@ class OpenAiCompatibleProviderClient(
     fun configuredApiKey(provider: AiProviderType): String =
         NetworkResilience.cleanApiKey(apiKeyStore?.getKey(apiKeySlotFor(provider)))
 
+    fun configuredApiKeyForGroup(provider: AiProviderType, groupId: Int? = null): String {
+        val shared = SharedAiProvider.fromApiProviderKey(apiKeySlotFor(provider))
+        return if (groupId != null && shared != null) {
+            NetworkResilience.cleanApiKey(apiKeyStore?.getGroupKey(groupId, shared))
+        } else {
+            configuredApiKey(provider)
+        }
+    }
+
     fun isConfigured(provider: AiProviderType): Boolean =
         configuredApiKey(provider).isNotBlank()
+
+    fun isConfiguredForGroup(provider: AiProviderType, groupId: Int): Boolean =
+        configuredApiKeyForGroup(provider, groupId).isNotBlank()
 
     fun configuredBackupOpenRouterKey(): String =
         NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.OPENROUTER_BACKUP))
@@ -142,7 +155,8 @@ class OpenAiCompatibleProviderClient(
     suspend fun connectAndDetect(
         provider: AiProviderType,
         apiKeyOverride: String? = null,
-        preferredModel: String = ""
+        preferredModel: String = "",
+        groupId: Int? = null
     ): Result<DedicatedProviderConnectionResult> = withContext(Dispatchers.IO) {
         val baseUrl = provider.officialBaseUrl
         if (baseUrl.isBlank()) {
@@ -150,7 +164,7 @@ class OpenAiCompatibleProviderClient(
                 IllegalArgumentException("${provider.label}-এর কোনো নির্দিষ্ট এন্ডপয়েন্ট নেই।")
             )
         }
-        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey(provider))
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKeyForGroup(provider, groupId))
         if (apiKey.length < 8) {
             return@withContext Result.failure(
                 IllegalArgumentException("সঠিক ${provider.label} API Key প্রদান করুন।")

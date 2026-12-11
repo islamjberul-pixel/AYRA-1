@@ -81,7 +81,9 @@ import com.example.data.firebase.RtdbConnectionState
 import com.example.health.SystemHealthReport
 import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionKind
+import com.example.security.SharedAiProvider
 import com.example.ui.MainViewModel
+import com.example.ui.screens.ApiKeyGroupsScreen
 import com.example.ui.screens.AyraSplashOverlay
 import com.example.ui.screens.PermissionsScreen
 import com.example.ui.screens.ProductivityScreen
@@ -103,6 +105,7 @@ object AyraRoutes {
     const val TASKS = "tasks"
     const val PERMISSIONS = "permissions"
     const val SETTINGS = "settings"
+    const val API_KEY_SETTINGS = "api_key_settings"
 }
 
 data class NavTabItem(
@@ -209,6 +212,7 @@ private fun AyraRootApp(
     val elevenLabsVoices by viewModel.elevenLabsVoices.collectAsStateWithLifecycle()
     val elevenLabsSubscription by viewModel.elevenLabsSubscription.collectAsStateWithLifecycle()
     val elevenLabsKeyMasked by viewModel.elevenLabsKeyMasked.collectAsStateWithLifecycle()
+    val apiGroupMaskedKeys by viewModel.apiGroupMaskedKeys.collectAsStateWithLifecycle()
     val audioDiagnostics by viewModel.audioDiagnostics.collectAsStateWithLifecycle()
     val pendingMediaRequest by viewModel.pendingMediaRequest.collectAsStateWithLifecycle()
     val lastPickedFileMeta by viewModel.lastPickedFileMeta.collectAsStateWithLifecycle()
@@ -224,6 +228,7 @@ private fun AyraRootApp(
     val restorableCheckpoint by viewModel.restorableCheckpoint.collectAsStateWithLifecycle()
     val actionTimelineEvents by viewModel.actionTimelineEvents.collectAsStateWithLifecycle()
     val voiceMessageDraftState by viewModel.voiceMessageDraftState.collectAsStateWithLifecycle()
+    val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
 
     var activeMediaIsVideo by remember { mutableStateOf(false) }
     var activeMediaQuery by remember { mutableStateOf("") }
@@ -424,6 +429,7 @@ private fun AyraRootApp(
                 elevenLabsVoices = elevenLabsVoices,
                 elevenLabsSubscription = elevenLabsSubscription,
                 elevenLabsKeyMasked = elevenLabsKeyMasked,
+                apiGroupMaskedKeys = apiGroupMaskedKeys,
                 audioDiagnostics = audioDiagnostics,
                 lastPickedFileMeta = lastPickedFileMeta,
                 ambientWakeState = ambientWakeState,
@@ -436,6 +442,7 @@ private fun AyraRootApp(
                 restorableCheckpoint = restorableCheckpoint,
                 actionTimelineEvents = actionTimelineEvents,
                 voiceMessageDraftState = voiceMessageDraftState,
+                shizukuStatus = shizukuStatus,
                 onRequestMediaProjectionPermission = ::requestMediaProjectionPermission
             )
         }
@@ -491,6 +498,7 @@ private fun MainAuthenticatedShell(
     elevenLabsVoices: List<com.example.voice.ElevenLabsVoiceInfo>,
     elevenLabsSubscription: com.example.voice.ElevenLabsSubscriptionInfo,
     elevenLabsKeyMasked: String,
+    apiGroupMaskedKeys: Map<Int, Map<SharedAiProvider, String>>,
     audioDiagnostics: com.example.voice.AudioDiagnosticSnapshot,
     lastPickedFileMeta: com.example.session.FileMetadataInfo?,
     ambientWakeState: com.example.voice.AmbientWakeState,
@@ -503,6 +511,7 @@ private fun MainAuthenticatedShell(
     restorableCheckpoint: com.example.data.local.TaskCheckpointEntity?,
     actionTimelineEvents: List<com.example.data.local.ActionTimelineEntity>,
     voiceMessageDraftState: com.example.voice.VoiceMessageDraftState,
+    shizukuStatus: com.example.system.ShizukuDiagnosticsState,
     onRequestMediaProjectionPermission: () -> Unit
 ) {
 
@@ -534,7 +543,8 @@ private fun MainAuthenticatedShell(
                 if (!useRail && !(isImeVisible && currentRoute == AyraRoutes.TEXT)) {
                     NavigationBar(containerColor = AyraGraphite) {
                         ayraNavTabs.forEach { tab ->
-                            val selected = currentRoute == tab.route
+                            val selected = currentRoute == tab.route ||
+                                (tab.route == AyraRoutes.SETTINGS && currentRoute == AyraRoutes.API_KEY_SETTINGS)
                             val iconScale by animateFloatAsState(
                                 targetValue = if (selected) 1.12f else 1.0f,
                                 animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -582,7 +592,8 @@ private fun MainAuthenticatedShell(
                 if (useRail) {
                     NavigationRail(containerColor = AyraGraphite) {
                         ayraNavTabs.forEach { tab ->
-                            val selected = currentRoute == tab.route
+                            val selected = currentRoute == tab.route ||
+                                (tab.route == AyraRoutes.SETTINGS && currentRoute == AyraRoutes.API_KEY_SETTINGS)
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = { navigateToTab(tab.route) },
@@ -731,7 +742,9 @@ private fun MainAuthenticatedShell(
                                 viewModel.onPickedMediaFromGallery(uri, isVideo = isVideo, query = "")
                             },
                             onAttachDocument = viewModel::attachDocumentUri,
-                            onDeleteLastPickedFile = viewModel::deleteLastPickedFile
+                            onDeleteLastPickedFile = viewModel::deleteLastPickedFile,
+                            shizukuState = shizukuStatus,
+                            onOpenShizukuApp = viewModel::openShizukuApp
                         )
                     }
                     composable(AyraRoutes.SETTINGS) {
@@ -852,7 +865,33 @@ private fun MainAuthenticatedShell(
                             onRefreshBackupOpenRouterModels = viewModel::refreshBackupOpenRouterModels,
                             onSelectBackupOpenRouterModel = viewModel::selectBackupOpenRouterModel,
                             onDisconnectBackupOpenRouterApi = viewModel::disconnectBackupOpenRouterApi,
-                            onOpenProductivity = { navigateToTab(AyraRoutes.TASKS) }
+                            onOpenProductivity = { navigateToTab(AyraRoutes.TASKS) },
+                            onOpenApiKeySettings = { navController.navigate(AyraRoutes.API_KEY_SETTINGS) },
+                            onUpdateScreenVisionCloudConsent = viewModel::updateScreenVisionCloudConsent,
+                            onUpdateShizukuModuleEnabled = viewModel::updateShizukuModuleEnabled,
+                            onClearConversationHistory = viewModel::clearConversationHistory,
+                            onClearAllMemories = viewModel::clearAllMemories,
+                            onClearFeedbackLearning = viewModel::clearFeedbackLearningData,
+                            onClearActionHistory = viewModel::clearActionHistoryAndDiagnostics
+                        )
+                    }
+                    composable(AyraRoutes.API_KEY_SETTINGS) {
+                        ApiKeyGroupsScreen(
+                            settings = settings,
+                            aiDiagnostics = aiDiagnostics,
+                            groupMaskedKeys = apiGroupMaskedKeys,
+                            onClose = { navController.popBackStack() },
+                            onAddApiGroup = viewModel::addApiKeyGroup,
+                            onActivateApiGroup = viewModel::activateApiKeyGroup,
+                            onToggleGroupProviderEnabled = viewModel::updateGroupProviderEnabled,
+                            onSaveGroupProviderKeyOnly = viewModel::saveGroupProviderKeyOnly,
+                            onConnectGroupProviderApi = viewModel::connectGroupProviderApi,
+                            onTestGroupProviderConnection = viewModel::testGroupProviderConnection,
+                            onRefreshGroupProviderModels = viewModel::refreshGroupProviderModels,
+                            onSelectGroupProviderModel = viewModel::selectGroupProviderModel,
+                            onUpdateGroupOpenRouterPaidSwitchApproved = viewModel::updateGroupOpenRouterPaidSwitchApproved,
+                            onDisconnectGroupProviderApi = viewModel::disconnectGroupProviderApi,
+                            onUpdateAiRoutingMode = viewModel::updateAiRoutingMode
                         )
                     }
                 }

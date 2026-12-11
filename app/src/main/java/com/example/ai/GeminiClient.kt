@@ -8,6 +8,7 @@ import com.example.network.NetworkResilience
 import com.example.security.ApiKeyStore
 import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
+import com.example.security.SharedAiProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -51,7 +52,7 @@ data class GeminiChatMessage(
 )
 
 class GeminiClient(
-    private val apiKeyStore: ApiKeyStore? = null,
+    internal val apiKeyStore: ApiKeyStore? = null,
     private val context: Context? = null
 ) {
     private val client = NetworkResilience.buildResilientOkHttpClient(
@@ -66,7 +67,16 @@ class GeminiClient(
     fun configuredApiKey(): String =
         NetworkResilience.cleanApiKey(apiKeyStore?.getKey(ApiProviderKey.GEMINI))
 
+    fun configuredApiKeyForGroup(groupId: Int? = null): String =
+        if (groupId != null) {
+            NetworkResilience.cleanApiKey(apiKeyStore?.getGroupKey(groupId, SharedAiProvider.GEMINI))
+        } else {
+            configuredApiKey()
+        }
+
     fun isConfigured(): Boolean = configuredApiKey().isNotBlank()
+
+    fun isConfiguredForGroup(groupId: Int): Boolean = configuredApiKeyForGroup(groupId).isNotBlank()
 
     /**
      * Fetches models from the official Gemini API, filters out non-chat models, inspects capabilities,
@@ -74,9 +84,10 @@ class GeminiClient(
      */
     suspend fun connectAndDetect(
         apiKeyOverride: String? = null,
-        preferredModelId: String = ""
+        preferredModelId: String = "",
+        groupId: Int? = null
     ): Result<GeminiConnectionResult> = withContext(Dispatchers.IO) {
-        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
+        val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKeyForGroup(groupId))
         if (apiKey.length < 10) {
             return@withContext Result.failure(
                 IllegalArgumentException("সঠিক Gemini API Key প্রদান করুন।")
@@ -90,7 +101,7 @@ class GeminiClient(
 
         val startMs = System.currentTimeMillis()
         try {
-            val modelsRes = fetchAvailableModels(apiKey)
+            val modelsRes = fetchAvailableModels(apiKey, groupId)
             val usableModels = modelsRes.getOrElse { return@withContext Result.failure(it) }
             if (usableModels.isEmpty()) {
                 return@withContext Result.failure(
@@ -140,9 +151,12 @@ class GeminiClient(
         }
     }
 
-    suspend fun fetchAvailableModels(apiKeyOverride: String? = null): Result<List<GeminiModelInfo>> =
+    suspend fun fetchAvailableModels(
+        apiKeyOverride: String? = null,
+        groupId: Int? = null
+    ): Result<List<GeminiModelInfo>> =
         withContext(Dispatchers.IO) {
-            val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKey())
+            val apiKey = NetworkResilience.cleanApiKey(apiKeyOverride ?: configuredApiKeyForGroup(groupId))
             if (apiKey.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Gemini API Key সেট করা নেই।"))
             }

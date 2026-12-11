@@ -177,21 +177,50 @@ class AYRAAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
             ?: return ScreenActionResult.Failed("বর্তমান স্ক্রিন অ্যাক্সেস করা যাচ্ছে না।")
 
-        val matchingNodes = root.findAccessibilityNodeInfosByText(query)
-        val candidate = matchingNodes?.firstOrNull { node ->
-            !node.isPassword && (node.isClickable || findClickableParent(node) != null)
+        val searchTerms = com.example.action.ActionEngine.findPhoneticUiAliases(query)
+        val matchedPairs = LinkedHashMap<String, Pair<AccessibilityNodeInfo, String>>()
+
+        for (term in searchTerms) {
+            val found = root.findAccessibilityNodeInfosByText(term).orEmpty()
+            for (node in found) {
+                if (node.isPassword) continue
+                val clickable = if (node.isClickable) node else findClickableParent(node)
+                if (clickable != null) {
+                    val label = listOfNotNull(
+                        node.text?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                        node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                        clickable.text?.toString()?.trim()?.takeIf { it.isNotBlank() },
+                        clickable.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    ).firstOrNull().orEmpty().ifBlank { term }
+
+                    val bounds = android.graphics.Rect()
+                    clickable.getBoundsInScreen(bounds)
+                    val uniqueKey = "${bounds.left}:${bounds.top}:${label.lowercase()}"
+                    if (!matchedPairs.containsKey(uniqueKey)) {
+                        matchedPairs[uniqueKey] = clickable to label
+                    }
+                }
+            }
         }
 
-        val targetToClick = if (candidate?.isClickable == true) {
-            candidate
-        } else {
-            candidate?.let { findClickableParent(it) }
+        val candidates = matchedPairs.values.toList()
+        if (candidates.isEmpty()) {
+            return ScreenActionResult.Failed("এই স্ক্রিনে \"$query\" বাটনটি খুঁজে পাওয়া যায়নি।")
         }
 
-        return if (targetToClick != null && targetToClick.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            ScreenActionResult.Success("\"$query\" বাটনে ট্যাপ করা হয়েছে।")
+        if (candidates.size > 1) {
+            val labels = candidates.map { it.second }.take(5)
+            return ScreenActionResult.Failed(
+                reason = "স্ক্রিনে \"$query\"-এর সাথে মিলে এমন ${candidates.size}টি বাটন পাওয়া গেছে (${labels.joinToString(", ")})। কোনটিতে ট্যাপ করতে হবে স্পষ্ট করে বলো।",
+                ambiguousCandidates = labels
+            )
+        }
+
+        val (targetToClick, chosenLabel) = candidates.first()
+        return if (targetToClick.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            ScreenActionResult.Success("\"$chosenLabel\" বাটনে ট্যাপ করা হয়েছে।")
         } else {
-            ScreenActionResult.Failed("এই স্ক্রিনে \"$query\" বাটনটি খুঁজে পাওয়া যায়নি।")
+            ScreenActionResult.Failed("এই স্ক্রিনে \"$query\" বাটনটি ট্যাপ করা যায়নি।")
         }
     }
 

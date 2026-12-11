@@ -35,7 +35,6 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.AYRAAIApplication
@@ -43,7 +42,6 @@ import com.example.MainActivity
 import com.example.R
 import com.example.session.AssistantPhase
 import com.example.session.AssistantSessionSnapshot
-import com.example.session.AssistantSessionStateHolder
 import com.example.voice.AudioSessionDiagnostics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +53,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.sin
 
 private const val TAG = "FloatingOrbService"
@@ -63,15 +60,10 @@ private const val TAG = "FloatingOrbService"
 class FloatingOrbService : Service() {
 
     private var windowManager: WindowManager? = null
-    private var primaryOrbContainer: LinearLayout? = null
-    private var primaryOrbCanvasView: FloatingWaveformCanvasView? = null
-    private var primaryLayoutParams: WindowManager.LayoutParams? = null
-    private var primaryEdgeSnapAnimator: ValueAnimator? = null
-
-    private var backupOrbContainer: LinearLayout? = null
-    private var backupOrbCanvasView: FloatingWaveformCanvasView? = null
-    private var backupLayoutParams: WindowManager.LayoutParams? = null
-    private var backupEdgeSnapAnimator: ValueAnimator? = null
+    private var orbContainer: LinearLayout? = null
+    private var orbCanvasView: FloatingWaveformCanvasView? = null
+    private var orbLayoutParams: WindowManager.LayoutParams? = null
+    private var edgeSnapAnimator: ValueAnimator? = null
 
     private var isDestroyedBySystem: Boolean = false
     private var overlayHiddenByUser: Boolean = false
@@ -147,8 +139,7 @@ class FloatingOrbService : Service() {
                 syncOrbVisibility(snap)
             }
             ACTION_TAP_TO_TALK -> {
-                val preferBackup = intent.getBooleanExtra(EXTRA_PREFER_BACKUP_AI, false)
-                handleTapToTalk(app, preferBackupAi = preferBackup)
+                handleTapToTalk(app)
             }
             ACTION_SYNC_SESSION -> {
                 val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
@@ -168,7 +159,7 @@ class FloatingOrbService : Service() {
         return START_STICKY
     }
 
-    private fun handleTapToTalk(app: AYRAAIApplication?, preferBackupAi: Boolean = false) {
+    private fun handleTapToTalk(app: AYRAAIApplication?) {
         if (app == null) return
         val coordinator = app.assistantCoordinator
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -179,7 +170,6 @@ class FloatingOrbService : Service() {
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_START_LISTENING, true)
-                putExtra(EXTRA_PREFER_BACKUP_AI, preferBackupAi)
             }
             runCatching { startActivity(openIntent) }
             syncForegroundTypeAndNotification(coordinator.sessionState.snapshot.value)
@@ -193,13 +183,12 @@ class FloatingOrbService : Service() {
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_START_LISTENING, true)
-                putExtra(EXTRA_PREFER_BACKUP_AI, preferBackupAi)
             }
             runCatching { startActivity(openIntent) }
             return
         }
 
-        coordinator.startVoiceSession(greetIfFirstTurn = true, preferBackupAi = preferBackupAi)
+        coordinator.startVoiceSession(greetIfFirstTurn = true, preferBackupAi = false)
         val snap = coordinator.sessionState.snapshot.value
         syncOrbVisibility(snap)
         updateNotification(snap)
@@ -430,63 +419,41 @@ class FloatingOrbService : Service() {
             detachOrbOverlay()
             return
         }
-        ensureOrbsAttached()
-        primaryOrbCanvasView?.updateSnapshot(snapshot)
-        backupOrbCanvasView?.updateSnapshot(snapshot)
+        ensureOrbAttached()
+        orbCanvasView?.updateSnapshot(snapshot)
     }
 
-    private fun ensureOrbsAttached() {
+    private fun ensureOrbAttached() {
         if (!Settings.canDrawOverlays(this)) return
+        if (orbContainer != null) return
         val wm = (windowManager ?: getSystemService(Context.WINDOW_SERVICE) as WindowManager).also {
             windowManager = it
         }
         val metrics = resources.displayMetrics
         val density = metrics.density
-        val orbSizePx = (66 * density).toInt()
+        val orbSizePx = (68 * density).toInt()
         val edgeMarginPx = (12 * density).toInt()
+        val rightX = (metrics.widthPixels - orbSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
 
-        if (primaryOrbContainer == null) {
-            val attached = attachWaveformWindow(
-                wm = wm,
-                isBackupRole = false,
-                orbSizePx = orbSizePx,
-                edgeMarginPx = edgeMarginPx,
-                initialX = edgeMarginPx,
-                initialY = (200 * density).toInt(),
-                screenWidth = metrics.widthPixels,
-                screenHeight = metrics.heightPixels
-            )
-            if (attached != null) {
-                primaryOrbContainer = attached.first
-                primaryOrbCanvasView = attached.second
-                primaryLayoutParams = attached.third
-            }
-        }
-
-        if (backupOrbContainer == null) {
-            val rightX = (metrics.widthPixels - orbSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
-            val attached = attachWaveformWindow(
-                wm = wm,
-                isBackupRole = true,
-                orbSizePx = orbSizePx,
-                edgeMarginPx = edgeMarginPx,
-                initialX = rightX,
-                initialY = (290 * density).toInt(),
-                screenWidth = metrics.widthPixels,
-                screenHeight = metrics.heightPixels
-            )
-            if (attached != null) {
-                backupOrbContainer = attached.first
-                backupOrbCanvasView = attached.second
-                backupLayoutParams = attached.third
-            }
+        val attached = attachWaveformWindow(
+            wm = wm,
+            orbSizePx = orbSizePx,
+            edgeMarginPx = edgeMarginPx,
+            initialX = rightX,
+            initialY = (210 * density).toInt(),
+            screenWidth = metrics.widthPixels,
+            screenHeight = metrics.heightPixels
+        )
+        if (attached != null) {
+            orbContainer = attached.first
+            orbCanvasView = attached.second
+            orbLayoutParams = attached.third
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachWaveformWindow(
         wm: WindowManager,
-        isBackupRole: Boolean,
         orbSizePx: Int,
         edgeMarginPx: Int,
         initialX: Int,
@@ -518,16 +485,12 @@ class FloatingOrbService : Service() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        val waveformView = FloatingWaveformCanvasView(this, isBackupRole = isBackupRole).apply {
-            contentDescription = if (isBackupRole) {
-                "AYRA AI Backup ওয়েভফর্ম — ট্যাপ করে Backup AI-তে কথা বলুন"
-            } else {
-                "AYRA AI Primary ওয়েভফর্ম — ট্যাপ করে Primary AI-তে কথা বলুন"
-            }
+        val waveformView = FloatingWaveformCanvasView(this).apply {
+            contentDescription = "AYRA AI ভয়েস ওয়েভফর্ম — ট্যাপ করে কথা বলুন বা বিরতি দিন"
             layoutParams = LinearLayout.LayoutParams(orbSizePx, orbSizePx)
         }
 
-        // Pure textless floating waveform: zero TextViews and zero close/shutdown buttons
+        // Single pure textless floating waveform: zero TextViews and zero close/shutdown buttons
         container.addView(waveformView)
 
         var downX = 0
@@ -556,10 +519,9 @@ class FloatingOrbService : Service() {
         }
 
         waveformView.setOnTouchListener { _, event ->
-            val currentAnim = if (isBackupRole) backupEdgeSnapAnimator else primaryEdgeSnapAnimator
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    currentAnim?.cancel()
+                    edgeSnapAnimator?.cancel()
                     downX = params.x
                     downY = params.y
                     touchX = event.rawX
@@ -589,7 +551,7 @@ class FloatingOrbService : Service() {
                         } else {
                             (screenWidth - orbSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
                         }
-                        val snapAnim = ValueAnimator.ofInt(params.x, targetX).apply {
+                        edgeSnapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
                             duration = 220L
                             interpolator = DecelerateInterpolator()
                             addUpdateListener { anim ->
@@ -597,11 +559,6 @@ class FloatingOrbService : Service() {
                                 runCatching { wm.updateViewLayout(container, params) }
                             }
                             start()
-                        }
-                        if (isBackupRole) {
-                            backupEdgeSnapAnimator = snapAnim
-                        } else {
-                            primaryEdgeSnapAnimator = snapAnim
                         }
                     } else if (!longPressed) {
                         val now = System.currentTimeMillis()
@@ -623,15 +580,20 @@ class FloatingOrbService : Service() {
                                 val coordinator = app?.assistantCoordinator
                                 val snap = app?.sessionStateHolder?.snapshot?.value
                                 val phase = snap?.phase
-                                val sameRoleListening = phase == AssistantPhase.LISTENING &&
-                                    snap.activeBackupMicSelected == isBackupRole
                                 when {
-                                    sameRoleListening -> coordinator?.stopVoiceInput()
+                                    phase == AssistantPhase.LISTENING ||
+                                        phase == AssistantPhase.STARTING ||
+                                        (snap?.isVoiceConversationActive == true && phase == AssistantPhase.THINKING) ->
+                                        coordinator?.pauseVoiceSession()
+                                    phase == AssistantPhase.PAUSED ->
+                                        coordinator?.resumeFromPause()
+                                    phase == AssistantPhase.SPEAKING ->
+                                        coordinator?.interruptSpeaking()
                                     phase == AssistantPhase.SLEEPING || phase == AssistantPhase.SHUTDOWN -> {
                                         coordinator?.wakeUpFromSleepOrShutdown()
-                                        handleTapToTalk(app, preferBackupAi = isBackupRole)
+                                        handleTapToTalk(app)
                                     }
-                                    else -> handleTapToTalk(app, preferBackupAi = isBackupRole)
+                                    else -> handleTapToTalk(app)
                                 }
                             }
                             pendingSingleTap = tapRunnable
@@ -659,11 +621,10 @@ class FloatingOrbService : Service() {
                     snap.phase != AssistantPhase.SHUTDOWN &&
                     !snap.shutdownComplete &&
                     Settings.canDrawOverlays(this@FloatingOrbService) &&
-                    (primaryOrbContainer === container || backupOrbContainer === container)
+                    orbContainer === container
                 ) {
                     mainHandler.postDelayed({
-                        if (primaryOrbContainer === container) primaryOrbContainer = null
-                        if (backupOrbContainer === container) backupOrbContainer = null
+                        if (orbContainer === container) orbContainer = null
                         syncOrbVisibility(app.sessionStateHolder.snapshot.value)
                     }, 350L)
                 }
@@ -677,30 +638,22 @@ class FloatingOrbService : Service() {
             Triple(container, waveformView, params)
         }.onFailure {
             AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = false)
-            Log.w(TAG, "Could not attach overlay waveform (backup=$isBackupRole)", it)
+            Log.w(TAG, "Could not attach single floating orb overlay", it)
         }.getOrNull()
     }
 
     private fun detachOrbOverlay() {
         mainHandler.removeCallbacksAndMessages(null)
-        primaryEdgeSnapAnimator?.cancel()
-        primaryEdgeSnapAnimator = null
-        backupEdgeSnapAnimator?.cancel()
-        backupEdgeSnapAnimator = null
+        edgeSnapAnimator?.cancel()
+        edgeSnapAnimator = null
 
-        primaryOrbCanvasView?.stopAnimation()
-        primaryOrbContainer?.let { view ->
+        orbCanvasView?.stopAnimation()
+        orbContainer?.let { view ->
             runCatching { windowManager?.removeView(view) }
         }
-        primaryOrbContainer = null
-        primaryOrbCanvasView = null
-
-        backupOrbCanvasView?.stopAnimation()
-        backupOrbContainer?.let { view ->
-            runCatching { windowManager?.removeView(view) }
-        }
-        backupOrbContainer = null
-        backupOrbCanvasView = null
+        orbContainer = null
+        orbCanvasView = null
+        orbLayoutParams = null
 
         AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = false)
     }
@@ -721,8 +674,7 @@ class FloatingOrbService : Service() {
     }
 
     private class FloatingWaveformCanvasView(
-        context: Context,
-        private val isBackupRole: Boolean = false
+        context: Context
     ) : View(context) {
         private var snapshot = AssistantSessionSnapshot(isSessionActive = true)
         private var phaseTick = 0f
@@ -779,11 +731,11 @@ class FloatingOrbService : Service() {
             val cy = height / 2f
             val maxR = (minOf(width, height) / 2f) - 4f
             val angleRad = phaseTick * (2f * Math.PI.toFloat())
-            val isThisRoleActive = snapshot.activeBackupMicSelected == isBackupRole
 
-            // Strictly 3 canonical state palettes:
-            // Listening/Interrupting = Blue/Cyan, Speaking = Purple, Executing/Thinking/Transcribing = Gold/Amber
+            // Single orb reflecting active voice session + dual user/AI wave colors:
+            // Listening/Starting/Interrupting = Cyan/Blue, Speaking = Purple, Thinking/Executing = Amber
             val (accentHex, deepHex) = when (snapshot.phase) {
+                AssistantPhase.STARTING,
                 AssistantPhase.LISTENING,
                 AssistantPhase.USER_INTERRUPTING,
                 AssistantPhase.INTERRUPTED -> "#38BDF8" to "#2563EB"
@@ -793,13 +745,7 @@ class FloatingOrbService : Service() {
                 AssistantPhase.TRANSCRIBING,
                 AssistantPhase.RECOVERING -> "#FBBF24" to "#F59E0B"
                 AssistantPhase.ERROR -> "#F59E0B" to "#D97706"
-                AssistantPhase.PAUSED,
-                AssistantPhase.SLEEPING,
-                AssistantPhase.SILENT,
-                AssistantPhase.SHUTDOWN -> "#38BDF8" to "#1E3A8A"
-                AssistantPhase.IDLE,
-                AssistantPhase.WAITING,
-                AssistantPhase.SUCCESS -> if (isBackupRole) "#A855F7" to "#2563EB" else "#38BDF8" to "#2563EB"
+                else -> "#38BDF8" to "#1E3A8A"
             }
 
             val baseRadius = maxR * 0.88f
@@ -818,35 +764,51 @@ class FloatingOrbService : Service() {
             canvas.drawCircle(cx, cy, baseRadius, corePaint)
 
             ringPaint.color = Color.parseColor(accentHex)
-            ringPaint.alpha = if (isThisRoleActive) 245 else 155
+            ringPaint.alpha = if (snapshot.isVoiceConversationActive || snapshot.isMicrophoneLive || snapshot.isAiSpeakerActive) 245 else 175
             canvas.drawCircle(cx, cy, baseRadius - 1.5f, ringPaint)
 
-            // Draw animated audio-reactive waveform bars ONLY (zero microphone icon)
+            // Draw unified dual-channel reactive waveform bars inside the SINGLE orb:
+            // Left bars track User Voice RMS (cyan) & Right/interleaved bars track AYRA Speaker energy (purple/gold)
             val barCount = 7
             val totalWaveWidth = baseRadius * 1.24f
             val slotW = totalWaveWidth / barCount
             val barW = (slotW * 0.56f).coerceAtLeast(3.5f)
             val startX = cx - (totalWaveWidth / 2f) + ((slotW - barW) / 2f)
-            val energy = when (snapshot.phase) {
-                AssistantPhase.SPEAKING -> snapshot.speakingEnergy.coerceIn(0.18f, 1f)
-                AssistantPhase.LISTENING,
-                AssistantPhase.USER_INTERRUPTING -> if (isThisRoleActive) snapshot.micRmsNormalized.coerceIn(0.18f, 1f) else 0.14f
-                AssistantPhase.EXECUTING,
-                AssistantPhase.THINKING,
-                AssistantPhase.TRANSCRIBING,
-                AssistantPhase.RECOVERING -> 0.55f
-                else -> 0.16f
-            }
+            val userEnergy = if (snapshot.isUserMicActive || snapshot.isBargeInMonitoring || snapshot.phase == AssistantPhase.LISTENING) {
+                snapshot.micRmsNormalized.coerceIn(0.18f, 1f)
+            } else 0.14f
+            val speakerEnergy = if (snapshot.isAiSpeakerActive || snapshot.phase == AssistantPhase.SPEAKING) {
+                snapshot.speakingEnergy.coerceIn(0.20f, 1f)
+            } else 0.14f
+            val thinkingEnergy = if (snapshot.phase in setOf(
+                    AssistantPhase.STARTING,
+                    AssistantPhase.THINKING,
+                    AssistantPhase.EXECUTING,
+                    AssistantPhase.TRANSCRIBING,
+                    AssistantPhase.RECOVERING
+                )
+            ) 0.54f else 0.14f
 
             val maxBarH = baseRadius * 1.05f
             val minBarH = baseRadius * 0.22f
-            barPaint.color = Color.parseColor(accentHex)
-            barPaint.alpha = if (isThisRoleActive || snapshot.phase == AssistantPhase.SPEAKING) 255 else 190
 
             for (i in 0 until barCount) {
+                val isSpeakerBar = (i % 2 == 1)
+                val barEnergy = when {
+                    snapshot.phase == AssistantPhase.SPEAKING && !snapshot.isBargeInMonitoring -> speakerEnergy
+                    isSpeakerBar && snapshot.isAiSpeakerActive -> speakerEnergy
+                    !isSpeakerBar && (snapshot.isUserMicActive || snapshot.isBargeInMonitoring) -> userEnergy
+                    else -> maxOf(userEnergy, speakerEnergy, thinkingEnergy)
+                }
+                barPaint.color = when {
+                    isSpeakerBar && (snapshot.isAiSpeakerActive || snapshot.phase == AssistantPhase.SPEAKING) ->
+                        Color.parseColor("#A855F7")
+                    else -> Color.parseColor(accentHex)
+                }
+                barPaint.alpha = 240
                 val centerWeight = 1f - (abs(i - (barCount - 1) / 2f) / (barCount / 2f)) * 0.45f
-                val waveFactor = 0.42f + 0.58f * abs(sin(angleRad * 2f + i * 0.75f + if (isBackupRole) 1.1f else 0f))
-                val barH = (minBarH + (maxBarH - minBarH) * energy * centerWeight * waveFactor)
+                val waveFactor = 0.42f + 0.58f * abs(sin(angleRad * 2f + i * 0.75f))
+                val barH = (minBarH + (maxBarH - minBarH) * barEnergy * centerWeight * waveFactor)
                     .coerceIn(minBarH, maxBarH)
                 val left = startX + i * slotW
                 val top = cy - barH / 2f

@@ -2,7 +2,13 @@ package com.example.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -172,6 +178,49 @@ class VoiceEngine(
     @Volatile
     private var firstAudioReportedForTurn: Boolean = false
 
+    private var nativeTtsFocusRequest: AudioFocusRequest? = null
+    private val audioManager: AudioManager?
+        get() = runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+
+    val isHardwareAecAvailable: Boolean
+        get() = runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false)
+
+    val isHardwareNsAvailable: Boolean
+        get() = runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false)
+
+    private fun requestNativeTtsAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (nativeTtsFocusRequest == null) {
+                nativeTtsFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .build()
+            }
+            nativeTtsFocusRequest?.let { req -> runCatching { am.requestAudioFocus(req) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            }
+        }
+    }
+
+    private fun abandonNativeTtsAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nativeTtsFocusRequest?.let { req -> runCatching { am.abandonAudioFocusRequest(req) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(null) }
+        }
+    }
+
     fun setPlaybackDucked(ducked: Boolean) {
         cartesiaClient.setPlaybackDucked(ducked)
         elevenLabsClient.setPlaybackDucked(ducked)
@@ -277,6 +326,7 @@ class VoiceEngine(
 
         val stillPending = activeNativeUtteranceDeferreds.isNotEmpty() || isStreamingSessionActive
         if (!stillPending) {
+            abandonNativeTtsAudioFocus()
             activeTtsSpokenText = ""
             lastTtsFinishedAtMs = System.currentTimeMillis()
             _state.update { current ->
@@ -389,6 +439,10 @@ class VoiceEngine(
         interruptSpeaking: Boolean = false,
         onResult: (String, DetectedLanguage) -> Unit
     ) {
+        val snapNow = sessionState?.snapshot?.value
+        if (snapNow?.shutdownComplete == true || snapNow?.phase == AssistantPhase.SHUTDOWN) {
+            return
+        }
         if (!forceRestart && isCurrentlyListening) {
             AudioSessionDiagnostics.recordDuplicateSessionPrevented()
             onFinalSpeechResult = onResult
@@ -858,6 +912,7 @@ class VoiceEngine(
             engine.setSpeechRate(speechSpeed.coerceIn(0.75f, 1.25f))
         }
 
+        requestNativeTtsAudioFocus()
         _state.value = VoiceUiState.Speaking(preview, providerLabel = "অফলাইন ফিমেল TTS")
         sessionState?.setSpeaking(cleanText, 0.55f)
         val utteranceId = UUID.randomUUID().toString()
@@ -869,6 +924,7 @@ class VoiceEngine(
         }
         val result = engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result == TextToSpeech.ERROR) {
+            abandonNativeTtsAudioFocus()
             utteranceTextMap.remove(utteranceId)
             activeNativeUtteranceDeferreds.remove(utteranceId)?.complete(Unit)
             completionCallbacks.remove(utteranceId)
@@ -1147,6 +1203,7 @@ class VoiceEngine(
         runCatching {
             tts?.stop()
         }
+        abandonNativeTtsAudioFocus()
         AudioSessionDiagnostics.recordOutputState(AudioOutputState.IDLE, "STOPPED")
         sessionState?.pulseLipSyncFrame(LipSyncFrame())
         _state.update { current ->

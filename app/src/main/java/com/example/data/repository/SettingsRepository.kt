@@ -6,13 +6,17 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ai.OptionalAiProtocol
 import com.example.ai.OptionalProviderPreset
+import com.example.security.ApiKeyStore
+import com.example.security.SharedAiProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.ayraDataStore: DataStore<Preferences> by preferencesDataStore(name = "ayra_settings")
 
@@ -30,7 +34,7 @@ enum class AiProviderType(
     GEMINI(
         label = "Gemini",
         officialBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        apiKeyDocsUrl = "https://aistudio.google.com/app/apikey"
+        apiKeyDocsUrl = "https://aistudio.google.com/api-keys"
     ),
     GROQ(
         label = "Groq",
@@ -40,7 +44,7 @@ enum class AiProviderType(
     OPENROUTER(
         label = "OpenRouter",
         officialBaseUrl = "https://openrouter.ai/api/v1",
-        apiKeyDocsUrl = "https://openrouter.ai/keys"
+        apiKeyDocsUrl = "https://openrouter.ai/settings/keys"
     ),
     AIMLAPI(
         label = "AIMLAPI",
@@ -95,6 +99,57 @@ enum class LanguagePreference(val label: String, val code: String) {
     companion object {
         @Suppress("UNUSED_PARAMETER")
         fun fromStoredCode(code: String?): LanguagePreference = BENGALI
+    }
+}
+
+data class ApiGroupProviderSlot(
+    val enabled: Boolean = false,
+    val connectedMeta: Boolean = false,
+    val selectedModelId: String = "",
+    val modelDisplayName: String = "",
+    val availableModels: List<String> = emptyList(),
+    val freeModels: List<String> = emptyList(),
+    val secondaryModelId: String = "",
+    val backupModelId: String = "",
+    val paidSwitchApproved: Boolean = false
+) {
+    val isReady: Boolean
+        get() = enabled && connectedMeta && selectedModelId.isNotBlank()
+}
+
+data class ApiGroupConfig(
+    val groupId: Int,
+    val title: String = defaultTitleFor(groupId),
+    val openRouter: ApiGroupProviderSlot = ApiGroupProviderSlot(),
+    val gemini: ApiGroupProviderSlot = ApiGroupProviderSlot(),
+    val groq: ApiGroupProviderSlot = ApiGroupProviderSlot()
+) {
+    fun slotFor(provider: SharedAiProvider): ApiGroupProviderSlot = when (provider) {
+        SharedAiProvider.OPENROUTER -> openRouter
+        SharedAiProvider.GEMINI -> gemini
+        SharedAiProvider.GROQ -> groq
+    }
+
+    fun withSlot(provider: SharedAiProvider, slot: ApiGroupProviderSlot): ApiGroupConfig = when (provider) {
+        SharedAiProvider.OPENROUTER -> copy(openRouter = slot)
+        SharedAiProvider.GEMINI -> copy(gemini = slot)
+        SharedAiProvider.GROQ -> copy(groq = slot)
+    }
+
+    fun readyProviderCount(): Int =
+        listOf(openRouter, gemini, groq).count { it.isReady }
+
+    fun isOperational(): Boolean = readyProviderCount() > 0
+
+    companion object {
+        fun defaultTitleFor(groupId: Int): String = when (groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)) {
+            1 -> "API KEY বিভাগ ১"
+            2 -> "API KEY বিভাগ ২"
+            3 -> "API KEY বিভাগ ৩"
+            4 -> "API KEY বিভাগ ৪"
+            5 -> "API KEY বিভাগ ৫"
+            else -> "API KEY বিভাগ ৬"
+        }
     }
 }
 
@@ -191,7 +246,12 @@ data class AyraSettings(
     val ambientListeningEnabled: Boolean = false,
     val heyAyraWakeWordEnabled: Boolean = false,
     val lowEndModeOption: LowEndModeOption = LowEndModeOption.AUTO,
-    val interruptPolicy: InterruptPolicy = InterruptPolicy.ANY_SPEECH_INTERRUPTS
+    val interruptPolicy: InterruptPolicy = InterruptPolicy.ANY_SPEECH_INTERRUPTS,
+    val activeApiGroupId: Int = 1,
+    val visibleApiGroupCount: Int = 1,
+    val apiGroups: Map<Int, ApiGroupConfig> = emptyMap(),
+    val screenVisionCloudConsentGranted: Boolean = false,
+    val shizukuModuleEnabled: Boolean = false
 ) {
     val assistantName: String get() = "AYRA AI"
 
@@ -284,9 +344,49 @@ data class AyraSettings(
         } else {
             cartesiaDefaultVoiceName
         }
+
+    fun groupConfigFor(groupId: Int): ApiGroupConfig {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        apiGroups[clamped]?.let { return it }
+        if (clamped == 1) {
+            return ApiGroupConfig(
+                groupId = 1,
+                openRouter = ApiGroupProviderSlot(
+                    enabled = openRouterEnabled,
+                    connectedMeta = openRouterConnectedMeta,
+                    selectedModelId = openRouterModelId,
+                    modelDisplayName = openRouterModelId,
+                    availableModels = openRouterAvailableModels,
+                    freeModels = openRouterFreeModels,
+                    secondaryModelId = openRouterSecondaryModelId,
+                    backupModelId = openRouterBackupModelId,
+                    paidSwitchApproved = openRouterPaidSwitchApproved
+                ),
+                gemini = ApiGroupProviderSlot(
+                    enabled = geminiEnabled && geminiConnectedMeta,
+                    connectedMeta = geminiConnectedMeta,
+                    selectedModelId = geminiModelId,
+                    modelDisplayName = geminiModelDisplayName.ifBlank { geminiModelId },
+                    availableModels = geminiAvailableModels
+                ),
+                groq = ApiGroupProviderSlot(
+                    enabled = groqEnabled,
+                    connectedMeta = groqConnectedMeta,
+                    selectedModelId = groqModelId,
+                    modelDisplayName = groqModelId,
+                    availableModels = groqAvailableModels
+                )
+            )
+        }
+        return ApiGroupConfig(groupId = clamped)
+    }
+
+    fun activeGroupConfig(): ApiGroupConfig = groupConfigFor(activeApiGroupId)
 }
 
 class SettingsRepository(private val context: Context) {
+
+    private val apiKeyStore: ApiKeyStore by lazy { ApiKeyStore(context) }
 
     private object Keys {
         val GEMINI_ENABLED = booleanPreferencesKey("gemini_enabled")
@@ -384,6 +484,11 @@ class SettingsRepository(private val context: Context) {
         val HEY_AYRA_WAKE = booleanPreferencesKey("hey_ayra_wake_word_enabled")
         val LOW_END_MODE = stringPreferencesKey("low_end_mode_option")
         val INTERRUPT_POLICY = stringPreferencesKey("interrupt_policy")
+        val ACTIVE_API_GROUP_ID = intPreferencesKey("active_api_group_id")
+        val VISIBLE_API_GROUPS_COUNT = intPreferencesKey("visible_api_groups_count")
+        val API_GROUPS_JSON = stringPreferencesKey("api_groups_json")
+        val SCREEN_VISION_CLOUD_CONSENT = booleanPreferencesKey("screen_vision_cloud_consent")
+        val SHIZUKU_MODULE_ENABLED = booleanPreferencesKey("shizuku_module_enabled")
     }
 
     val settingsFlow: Flow<AyraSettings> = context.ayraDataStore.data.map { prefs ->
@@ -432,6 +537,43 @@ class SettingsRepository(private val context: Context) {
             .getOrDefault(InterruptPolicy.ANY_SPEECH_INTERRUPTS)
         val savedName = prefs[Keys.USER_NAME].orEmpty().trim()
         val onboardingDone = prefs[Keys.ONBOARDING_DONE] ?: savedName.isNotBlank()
+
+        val activeGroupId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val storedVisibleCount = (prefs[Keys.VISIBLE_API_GROUPS_COUNT] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val decodedGroups = decodeApiGroupsJson(prefs[Keys.API_GROUPS_JSON]).toMutableMap()
+        if (!decodedGroups.containsKey(1)) {
+            decodedGroups[1] = ApiGroupConfig(
+                groupId = 1,
+                openRouter = ApiGroupProviderSlot(
+                    enabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
+                    connectedMeta = prefs[Keys.OPENROUTER_CONNECTED] ?: false,
+                    selectedModelId = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+                    modelDisplayName = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+                    availableModels = decodeStringList(prefs[Keys.OPENROUTER_MODELS_JSON]),
+                    freeModels = decodeStringList(prefs[Keys.OPENROUTER_FREE_MODELS_JSON]),
+                    secondaryModelId = prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID].orEmpty().trim(),
+                    backupModelId = prefs[Keys.OPENROUTER_BACKUP_MODEL_ID].orEmpty().trim(),
+                    paidSwitchApproved = prefs[Keys.OPENROUTER_PAID_SWITCH_APPROVED] ?: false
+                ),
+                gemini = ApiGroupProviderSlot(
+                    enabled = (prefs[Keys.GEMINI_ENABLED] ?: false) && (prefs[Keys.GEMINI_CONNECTED] ?: false),
+                    connectedMeta = prefs[Keys.GEMINI_CONNECTED] ?: false,
+                    selectedModelId = prefs[Keys.GEMINI_MODEL_ID].orEmpty().trim(),
+                    modelDisplayName = prefs[Keys.GEMINI_MODEL_NAME].orEmpty().trim(),
+                    availableModels = decodeStringList(prefs[Keys.GEMINI_MODELS_JSON])
+                ),
+                groq = ApiGroupProviderSlot(
+                    enabled = prefs[Keys.GROQ_ENABLED] ?: false,
+                    connectedMeta = prefs[Keys.GROQ_CONNECTED] ?: false,
+                    selectedModelId = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+                    modelDisplayName = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+                    availableModels = decodeStringList(prefs[Keys.GROQ_MODELS_JSON])
+                )
+            )
+        }
+        val maxKnownGroup = (decodedGroups.keys.maxOrNull() ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val visibleGroupCount = maxOf(storedVisibleCount, activeGroupId, maxKnownGroup)
+            .coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
 
         AyraSettings(
             geminiEnabled = prefs[Keys.GEMINI_ENABLED] ?: true,
@@ -520,7 +662,12 @@ class SettingsRepository(private val context: Context) {
             ambientListeningEnabled = prefs[Keys.AMBIENT_LISTENING] ?: false,
             heyAyraWakeWordEnabled = prefs[Keys.HEY_AYRA_WAKE] ?: false,
             lowEndModeOption = lowEndOpt,
-            interruptPolicy = interruptPolicy
+            interruptPolicy = interruptPolicy,
+            activeApiGroupId = activeGroupId,
+            visibleApiGroupCount = visibleGroupCount,
+            apiGroups = decodedGroups,
+            screenVisionCloudConsentGranted = prefs[Keys.SCREEN_VISION_CLOUD_CONSENT] ?: false,
+            shizukuModuleEnabled = prefs[Keys.SHIZUKU_MODULE_ENABLED] ?: false
         )
     }
 
@@ -540,6 +687,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.GEMINI_MODEL_NAME] = displayName.trim()
             it[Keys.GEMINI_MODELS_JSON] = encodeStringList(availableModels)
             it[Keys.GEMINI_CONNECTED] = connected
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GEMINI)
         }
     }
 
@@ -593,6 +741,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.GROQ_MODEL_ID] = selectedModelId.trim()
             it[Keys.GROQ_MODELS_JSON] = encodeStringList(availableModels)
             it[Keys.GROQ_CONNECTED] = connected
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GROQ)
         }
     }
 
@@ -675,6 +824,7 @@ class SettingsRepository(private val context: Context) {
                     prefs[Keys.OPTIONAL_CONNECTED] = connected
                 }
             }
+            toSharedProvider(provider)?.let { syncTopLevelSharedProviderToActiveGroup(prefs, it) }
         }
     }
 
@@ -843,6 +993,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.OPENROUTER_MODELS_JSON] = encodeStringList(availableModels)
             it[Keys.OPENROUTER_FREE_MODELS_JSON] = encodeStringList(freeModels)
             it[Keys.OPENROUTER_CONNECTED] = connected
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.OPENROUTER)
         }
     }
 
@@ -1067,6 +1218,278 @@ class SettingsRepository(private val context: Context) {
         context.ayraDataStore.edit { it[Keys.INTERRUPT_POLICY] = policy.name }
     }
 
+    suspend fun setScreenVisionCloudConsentGranted(granted: Boolean) {
+        context.ayraDataStore.edit { it[Keys.SCREEN_VISION_CLOUD_CONSENT] = granted }
+    }
+
+    suspend fun setShizukuModuleEnabled(enabled: Boolean) {
+        context.ayraDataStore.edit { it[Keys.SHIZUKU_MODULE_ENABLED] = enabled }
+    }
+
+    suspend fun addApiGroupSlot(): Int {
+        var addedGroupId = 1
+        context.ayraDataStore.edit { prefs ->
+            val currentVisible = (prefs[Keys.VISIBLE_API_GROUPS_COUNT] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            val nextVisible = (currentVisible + 1).coerceAtMost(ApiKeyStore.MAX_API_GROUPS)
+            addedGroupId = nextVisible
+            prefs[Keys.VISIBLE_API_GROUPS_COUNT] = nextVisible
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            if (!groups.containsKey(nextVisible)) {
+                groups[nextVisible] = ApiGroupConfig(groupId = nextVisible)
+                prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            }
+        }
+        return addedGroupId
+    }
+
+    suspend fun setActiveApiGroup(groupId: Int) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        apiKeyStore.setActiveGroupId(clamped)
+        context.ayraDataStore.edit { prefs ->
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            val target = groups[clamped] ?: ApiGroupConfig(groupId = clamped)
+            groups[clamped] = target
+            prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            prefs[Keys.ACTIVE_API_GROUP_ID] = clamped
+            val curVisible = (prefs[Keys.VISIBLE_API_GROUPS_COUNT] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (clamped > curVisible) {
+                prefs[Keys.VISIBLE_API_GROUPS_COUNT] = clamped
+            }
+            syncActiveGroupToTopLevelPrefs(prefs, target)
+        }
+    }
+
+    suspend fun setGroupProviderEnabled(groupId: Int, provider: SharedAiProvider, enabled: Boolean) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        context.ayraDataStore.edit { prefs ->
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            val curGroup = groups[clamped] ?: ApiGroupConfig(groupId = clamped)
+            val updatedSlot = curGroup.slotFor(provider).copy(enabled = enabled)
+            val nextGroup = curGroup.withSlot(provider, updatedSlot)
+            groups[clamped] = nextGroup
+            prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            val activeId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (clamped == activeId) {
+                syncActiveGroupToTopLevelPrefs(prefs, nextGroup)
+            }
+        }
+    }
+
+    suspend fun saveGroupProviderConnectionMetadata(
+        groupId: Int,
+        provider: SharedAiProvider,
+        selectedModelId: String,
+        modelDisplayName: String = selectedModelId,
+        availableModels: List<String>,
+        freeModels: List<String> = emptyList(),
+        connected: Boolean = true,
+        paidSwitchApproved: Boolean? = null
+    ) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val cleanModel = selectedModelId.trim()
+        val cleanDisplay = modelDisplayName.trim().ifBlank { cleanModel }
+        context.ayraDataStore.edit { prefs ->
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            val curGroup = groups[clamped] ?: ApiGroupConfig(groupId = clamped)
+            val curSlot = curGroup.slotFor(provider)
+            val nextSecondary = if (provider == SharedAiProvider.OPENROUTER) {
+                curSlot.secondaryModelId.ifBlank { freeModels.firstOrNull { it != cleanModel }.orEmpty() }
+            } else curSlot.secondaryModelId
+            val nextBackup = if (provider == SharedAiProvider.OPENROUTER) {
+                curSlot.backupModelId.ifBlank { freeModels.filter { it != cleanModel }.getOrNull(1).orEmpty() }
+            } else curSlot.backupModelId
+            val updatedSlot = curSlot.copy(
+                enabled = connected,
+                connectedMeta = connected,
+                selectedModelId = cleanModel,
+                modelDisplayName = cleanDisplay,
+                availableModels = availableModels.distinct(),
+                freeModels = if (provider == SharedAiProvider.OPENROUTER) freeModels.distinct() else curSlot.freeModels,
+                secondaryModelId = nextSecondary,
+                backupModelId = nextBackup,
+                paidSwitchApproved = paidSwitchApproved ?: curSlot.paidSwitchApproved
+            )
+            val nextGroup = curGroup.withSlot(provider, updatedSlot)
+            groups[clamped] = nextGroup
+            prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            val activeId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (clamped == activeId) {
+                syncActiveGroupToTopLevelPrefs(prefs, nextGroup)
+            }
+        }
+    }
+
+    suspend fun setGroupProviderModelId(
+        groupId: Int,
+        provider: SharedAiProvider,
+        modelId: String,
+        displayName: String = modelId
+    ) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val clean = modelId.trim()
+        context.ayraDataStore.edit { prefs ->
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            val curGroup = groups[clamped] ?: ApiGroupConfig(groupId = clamped)
+            val curSlot = curGroup.slotFor(provider)
+            val nextGroup = curGroup.withSlot(
+                provider,
+                curSlot.copy(
+                    selectedModelId = clean,
+                    modelDisplayName = displayName.trim().ifBlank { clean }
+                )
+            )
+            groups[clamped] = nextGroup
+            prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            val activeId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (clamped == activeId) {
+                syncActiveGroupToTopLevelPrefs(prefs, nextGroup)
+            }
+        }
+    }
+
+    suspend fun setGroupOpenRouterPaidSwitchApproved(groupId: Int, approved: Boolean) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        context.ayraDataStore.edit { prefs ->
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            val curGroup = groups[clamped] ?: ApiGroupConfig(groupId = clamped)
+            val nextGroup = curGroup.withSlot(
+                SharedAiProvider.OPENROUTER,
+                curGroup.openRouter.copy(paidSwitchApproved = approved)
+            )
+            groups[clamped] = nextGroup
+            prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            val activeId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (clamped == activeId) {
+                syncActiveGroupToTopLevelPrefs(prefs, nextGroup)
+            }
+        }
+    }
+
+    suspend fun clearGroupProviderConnectionMetadata(groupId: Int, provider: SharedAiProvider) {
+        val clamped = groupId.coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        context.ayraDataStore.edit { prefs ->
+            val groups = loadMutableGroupsFromPrefs(prefs)
+            val curGroup = groups[clamped] ?: ApiGroupConfig(groupId = clamped)
+            val nextGroup = curGroup.withSlot(provider, ApiGroupProviderSlot())
+            groups[clamped] = nextGroup
+            prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+            val activeId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+            if (clamped == activeId) {
+                syncActiveGroupToTopLevelPrefs(prefs, nextGroup)
+            }
+        }
+    }
+
+    private fun loadMutableGroupsFromPrefs(
+        prefs: androidx.datastore.preferences.core.MutablePreferences
+    ): MutableMap<Int, ApiGroupConfig> {
+        val map = decodeApiGroupsJson(prefs[Keys.API_GROUPS_JSON]).toMutableMap()
+        if (!map.containsKey(1)) {
+            map[1] = ApiGroupConfig(
+                groupId = 1,
+                openRouter = ApiGroupProviderSlot(
+                    enabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
+                    connectedMeta = prefs[Keys.OPENROUTER_CONNECTED] ?: false,
+                    selectedModelId = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+                    modelDisplayName = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+                    availableModels = decodeStringList(prefs[Keys.OPENROUTER_MODELS_JSON]),
+                    freeModels = decodeStringList(prefs[Keys.OPENROUTER_FREE_MODELS_JSON]),
+                    secondaryModelId = prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID].orEmpty().trim(),
+                    backupModelId = prefs[Keys.OPENROUTER_BACKUP_MODEL_ID].orEmpty().trim(),
+                    paidSwitchApproved = prefs[Keys.OPENROUTER_PAID_SWITCH_APPROVED] ?: false
+                ),
+                gemini = ApiGroupProviderSlot(
+                    enabled = (prefs[Keys.GEMINI_ENABLED] ?: false) && (prefs[Keys.GEMINI_CONNECTED] ?: false),
+                    connectedMeta = prefs[Keys.GEMINI_CONNECTED] ?: false,
+                    selectedModelId = prefs[Keys.GEMINI_MODEL_ID].orEmpty().trim(),
+                    modelDisplayName = prefs[Keys.GEMINI_MODEL_NAME].orEmpty().trim(),
+                    availableModels = decodeStringList(prefs[Keys.GEMINI_MODELS_JSON])
+                ),
+                groq = ApiGroupProviderSlot(
+                    enabled = prefs[Keys.GROQ_ENABLED] ?: false,
+                    connectedMeta = prefs[Keys.GROQ_CONNECTED] ?: false,
+                    selectedModelId = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+                    modelDisplayName = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+                    availableModels = decodeStringList(prefs[Keys.GROQ_MODELS_JSON])
+                )
+            )
+        }
+        return map
+    }
+
+    private fun syncActiveGroupToTopLevelPrefs(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        group: ApiGroupConfig
+    ) {
+        val or = group.openRouter
+        prefs[Keys.OPENROUTER_ENABLED] = or.enabled
+        prefs[Keys.OPENROUTER_CONNECTED] = or.connectedMeta
+        prefs[Keys.OPENROUTER_MODEL_ID] = or.selectedModelId
+        prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID] = or.secondaryModelId
+        prefs[Keys.OPENROUTER_BACKUP_MODEL_ID] = or.backupModelId
+        prefs[Keys.OPENROUTER_MODELS_JSON] = encodeStringList(or.availableModels)
+        prefs[Keys.OPENROUTER_FREE_MODELS_JSON] = encodeStringList(or.freeModels)
+        prefs[Keys.OPENROUTER_PAID_SWITCH_APPROVED] = or.paidSwitchApproved
+
+        val gm = group.gemini
+        prefs[Keys.GEMINI_ENABLED] = gm.enabled
+        prefs[Keys.GEMINI_CONNECTED] = gm.connectedMeta
+        prefs[Keys.GEMINI_MODEL_ID] = gm.selectedModelId
+        prefs[Keys.GEMINI_MODEL_NAME] = gm.modelDisplayName.ifBlank { gm.selectedModelId }
+        prefs[Keys.GEMINI_MODELS_JSON] = encodeStringList(gm.availableModels)
+
+        val gq = group.groq
+        prefs[Keys.GROQ_ENABLED] = gq.enabled
+        prefs[Keys.GROQ_CONNECTED] = gq.connectedMeta
+        prefs[Keys.GROQ_MODEL_ID] = gq.selectedModelId
+        prefs[Keys.GROQ_MODELS_JSON] = encodeStringList(gq.availableModels)
+    }
+
+    private fun toSharedProvider(provider: AiProviderType): SharedAiProvider? = when (provider) {
+        AiProviderType.OPENROUTER -> SharedAiProvider.OPENROUTER
+        AiProviderType.GEMINI -> SharedAiProvider.GEMINI
+        AiProviderType.GROQ -> SharedAiProvider.GROQ
+        else -> null
+    }
+
+    private fun syncTopLevelSharedProviderToActiveGroup(
+        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        provider: SharedAiProvider
+    ) {
+        val activeId = (prefs[Keys.ACTIVE_API_GROUP_ID] ?: 1).coerceIn(1, ApiKeyStore.MAX_API_GROUPS)
+        val groups = loadMutableGroupsFromPrefs(prefs)
+        val cur = groups[activeId] ?: ApiGroupConfig(groupId = activeId)
+        val updatedSlot = when (provider) {
+            SharedAiProvider.OPENROUTER -> ApiGroupProviderSlot(
+                enabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
+                connectedMeta = prefs[Keys.OPENROUTER_CONNECTED] ?: false,
+                selectedModelId = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+                modelDisplayName = prefs[Keys.OPENROUTER_MODEL_ID].orEmpty().trim(),
+                availableModels = decodeStringList(prefs[Keys.OPENROUTER_MODELS_JSON]),
+                freeModels = decodeStringList(prefs[Keys.OPENROUTER_FREE_MODELS_JSON]),
+                secondaryModelId = prefs[Keys.OPENROUTER_SECONDARY_MODEL_ID].orEmpty().trim(),
+                backupModelId = prefs[Keys.OPENROUTER_BACKUP_MODEL_ID].orEmpty().trim(),
+                paidSwitchApproved = prefs[Keys.OPENROUTER_PAID_SWITCH_APPROVED] ?: false
+            )
+            SharedAiProvider.GEMINI -> ApiGroupProviderSlot(
+                enabled = prefs[Keys.GEMINI_ENABLED] ?: false,
+                connectedMeta = prefs[Keys.GEMINI_CONNECTED] ?: false,
+                selectedModelId = prefs[Keys.GEMINI_MODEL_ID].orEmpty().trim(),
+                modelDisplayName = prefs[Keys.GEMINI_MODEL_NAME].orEmpty().trim(),
+                availableModels = decodeStringList(prefs[Keys.GEMINI_MODELS_JSON])
+            )
+            SharedAiProvider.GROQ -> ApiGroupProviderSlot(
+                enabled = prefs[Keys.GROQ_ENABLED] ?: false,
+                connectedMeta = prefs[Keys.GROQ_CONNECTED] ?: false,
+                selectedModelId = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+                modelDisplayName = prefs[Keys.GROQ_MODEL_ID].orEmpty().trim(),
+                availableModels = decodeStringList(prefs[Keys.GROQ_MODELS_JSON])
+            )
+        }
+        groups[activeId] = cur.withSlot(provider, updatedSlot)
+        prefs[Keys.API_GROUPS_JSON] = encodeApiGroupsJson(groups)
+    }
+
     suspend fun applyRemoteSettingsPatch(
         userPreferredName: String?,
         responseStyleName: String?,
@@ -1146,6 +1569,79 @@ class SettingsRepository(private val context: Context) {
                 runCatching { LowEndModeOption.valueOf(lowEndModeName) }.onSuccess {
                     prefs[Keys.LOW_END_MODE] = it.name
                 }
+            }
+        }
+    }
+
+    private fun encodeApiGroupsJson(groups: Map<Int, ApiGroupConfig>): String {
+        val root = JSONObject()
+        groups.toSortedMap().forEach { (id, cfg) ->
+            val gObj = JSONObject()
+            gObj.put("groupId", id)
+            gObj.put("title", cfg.title)
+            gObj.put("openRouter", encodeSlotJson(cfg.openRouter))
+            gObj.put("gemini", encodeSlotJson(cfg.gemini))
+            gObj.put("groq", encodeSlotJson(cfg.groq))
+            root.put(id.toString(), gObj)
+        }
+        return root.toString()
+    }
+
+    private fun encodeSlotJson(slot: ApiGroupProviderSlot): JSONObject {
+        return JSONObject().apply {
+            put("enabled", slot.enabled)
+            put("connectedMeta", slot.connectedMeta)
+            put("selectedModelId", slot.selectedModelId)
+            put("modelDisplayName", slot.modelDisplayName)
+            put("availableModels", JSONArray(slot.availableModels.distinct()))
+            put("freeModels", JSONArray(slot.freeModels.distinct()))
+            put("secondaryModelId", slot.secondaryModelId)
+            put("backupModelId", slot.backupModelId)
+            put("paidSwitchApproved", slot.paidSwitchApproved)
+        }
+    }
+
+    private fun decodeApiGroupsJson(raw: String?): Map<Int, ApiGroupConfig> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val root = JSONObject(raw)
+            val out = linkedMapOf<Int, ApiGroupConfig>()
+            for (gId in 1..ApiKeyStore.MAX_API_GROUPS) {
+                val gObj = root.optJSONObject(gId.toString()) ?: continue
+                val title = gObj.optString("title").trim().ifBlank { ApiGroupConfig.defaultTitleFor(gId) }
+                out[gId] = ApiGroupConfig(
+                    groupId = gId,
+                    title = title,
+                    openRouter = decodeSlotJson(gObj.optJSONObject("openRouter")),
+                    gemini = decodeSlotJson(gObj.optJSONObject("gemini")),
+                    groq = decodeSlotJson(gObj.optJSONObject("groq"))
+                )
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun decodeSlotJson(obj: JSONObject?): ApiGroupProviderSlot {
+        if (obj == null) return ApiGroupProviderSlot()
+        return ApiGroupProviderSlot(
+            enabled = obj.optBoolean("enabled", false),
+            connectedMeta = obj.optBoolean("connectedMeta", false),
+            selectedModelId = obj.optString("selectedModelId").trim(),
+            modelDisplayName = obj.optString("modelDisplayName").trim(),
+            availableModels = decodeJsonArrayStrings(obj.optJSONArray("availableModels")),
+            freeModels = decodeJsonArrayStrings(obj.optJSONArray("freeModels")),
+            secondaryModelId = obj.optString("secondaryModelId").trim(),
+            backupModelId = obj.optString("backupModelId").trim(),
+            paidSwitchApproved = obj.optBoolean("paidSwitchApproved", false)
+        )
+    }
+
+    private fun decodeJsonArrayStrings(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i).trim()
+                if (v.isNotBlank()) add(v)
             }
         }
     }

@@ -376,9 +376,9 @@ class Prompt20UpgradeVerificationTest {
         )
     }
 
-    // TEST G: Dual Floating Waveform minimal overlays (0 TextViews, 0 close buttons, 0 mic glyphs) + 4 persistent notification controls
+    // TEST G: Single Unified Floating Waveform overlay (0 TextViews, 0 close buttons, 0 mic glyphs) + 4 persistent notification controls
     @Test
-    fun `test G - floating orb renders dual animated waveform canvases with zero text views or close buttons`() {
+    fun `test G - floating orb renders unified animated waveform canvas with zero text views or close buttons`() {
         ShadowSettings.setCanDrawOverlays(true)
         val app = context.applicationContext as AYRAAIApplication
         app.sessionStateHolder.startSession()
@@ -391,20 +391,13 @@ class Prompt20UpgradeVerificationTest {
             assertEquals(4, notif.actions?.size ?: 0)
         }
 
-        val primaryField = FloatingOrbService::class.java.getDeclaredField("primaryOrbContainer").apply {
+        val orbField = FloatingOrbService::class.java.getDeclaredField("orbContainer").apply {
             isAccessible = true
         }
-        val backupField = FloatingOrbService::class.java.getDeclaredField("backupOrbContainer").apply {
-            isAccessible = true
-        }
-        val primaryContainer = primaryField.get(service) as? LinearLayout
-        val backupContainer = backupField.get(service) as? LinearLayout
-        assertNotNull("Primary waveform container must attach when overlay permission is granted", primaryContainer)
-        assertNotNull("Backup waveform container must attach when overlay permission is granted", backupContainer)
-        assertEquals("Primary overlay container must hold ONLY the single animated waveform view", 1, primaryContainer!!.childCount)
-        assertEquals("Backup overlay container must hold ONLY the single animated waveform view", 1, backupContainer!!.childCount)
-        assertEquals("FloatingWaveformCanvasView", primaryContainer.getChildAt(0).javaClass.simpleName)
-        assertEquals("FloatingWaveformCanvasView", backupContainer.getChildAt(0).javaClass.simpleName)
+        val orbContainer = orbField.get(service) as? LinearLayout
+        assertNotNull("Single floating waveform container must attach when overlay permission is granted", orbContainer)
+        assertEquals("Overlay container must hold ONLY the single animated waveform view", 1, orbContainer!!.childCount)
+        assertEquals("FloatingWaveformCanvasView", orbContainer.getChildAt(0).javaClass.simpleName)
 
         fun collectTextViews(group: ViewGroup): Int {
             var count = 0
@@ -415,8 +408,7 @@ class Prompt20UpgradeVerificationTest {
             }
             return count
         }
-        assertEquals("Primary Floating Waveform overlay must have 0 TextViews", 0, collectTextViews(primaryContainer))
-        assertEquals("Backup Floating Waveform overlay must have 0 TextViews", 0, collectTextViews(backupContainer))
+        assertEquals("Floating Waveform overlay must have 0 TextViews", 0, collectTextViews(orbContainer))
 
         val serviceSource = File("src/main/java/com/example/overlay/FloatingOrbService.kt")
             .takeIf { it.exists() }

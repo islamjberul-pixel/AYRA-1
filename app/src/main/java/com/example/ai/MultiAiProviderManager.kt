@@ -31,6 +31,10 @@ class MultiAiProviderManager {
 
     private val metricsMap = ConcurrentHashMap<AiProviderType, ProviderRuntimeMetrics>()
 
+    fun resetAll() {
+        metricsMap.clear()
+    }
+
     fun resetProviderHealth(provider: AiProviderType, usageInfo: String? = null) {
         val current = metricsMap[provider] ?: ProviderRuntimeMetrics(provider)
         metricsMap[provider] = current.copy(

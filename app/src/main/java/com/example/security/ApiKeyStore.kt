@@ -20,6 +20,21 @@ private const val KEY_ALIAS = "ayra_api_keys_aes_v1"
 private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
 private const val GCM_TAG_BITS = 128
 
+enum class SharedAiProvider(
+    val apiProviderKey: ApiProviderKey,
+    val label: String,
+    val docsUrl: String
+) {
+    OPENROUTER(ApiProviderKey.OPENROUTER, "OpenRouter AI", "https://openrouter.ai/settings/keys"),
+    GEMINI(ApiProviderKey.GEMINI, "Google Gemini", "https://aistudio.google.com/api-keys"),
+    GROQ(ApiProviderKey.GROQ, "Groq API", "https://console.groq.com/keys");
+
+    companion object {
+        fun fromApiProviderKey(key: ApiProviderKey): SharedAiProvider? =
+            entries.firstOrNull { it.apiProviderKey == key }
+    }
+}
+
 enum class ApiProviderKey(val prefKey: String, val label: String) {
     GEMINI("gemini_api_key_enc", "Gemini API"),
     GROQ("groq_api_key_enc", "Groq API"),
@@ -35,6 +50,8 @@ enum class ApiProviderKey(val prefKey: String, val label: String) {
 
 /**
  * Local-only AES-256-GCM encrypted storage backed by Android Keystore.
+ * Supports up to 6 strictly isolated API Key groups (Group 1..6) for the 3 shared AI providers
+ * (OpenRouter, Gemini, Groq), plus separate TTS keys (Cartesia, ElevenLabs).
  * API keys are NEVER written to Firebase Realtime Database, Room, BuildConfig, or logs.
  */
 class ApiKeyStore(context: Context) {
@@ -45,10 +62,52 @@ class ApiKeyStore(context: Context) {
     @Volatile
     private var robolectricFallbackKey: SecretKey? = null
 
-    fun saveKey(provider: ApiProviderKey, rawApiKey: String): Boolean {
-        val clean = rawApiKey.filterNot { it.isWhitespace() || it.isISOControl() }
-        if (clean.isBlank()) return false
+    @Volatile
+    private var cachedActiveGroupId: Int = prefs.getInt(KEY_ACTIVE_GROUP_ID, DEFAULT_GROUP_ID).coerceIn(1, MAX_API_GROUPS)
 
+    init {
+        migrateLegacySharedKeysToGroup1IfNeeded()
+    }
+
+    fun getActiveGroupId(): Int = cachedActiveGroupId
+
+    fun setActiveGroupId(groupId: Int) {
+        val clamped = groupId.coerceIn(1, MAX_API_GROUPS)
+        synchronized(lock) {
+            cachedActiveGroupId = clamped
+            prefs.edit().putInt(KEY_ACTIVE_GROUP_ID, clamped).commit()
+        }
+    }
+
+    private fun groupPrefKey(groupId: Int, provider: SharedAiProvider): String {
+        val clamped = groupId.coerceIn(1, MAX_API_GROUPS)
+        return "group_${clamped}_${provider.name.lowercase()}_api_key_enc"
+    }
+
+    /**
+     * Non-destructive one-time migration from legacy flat GEMINI/GROQ/OPENROUTER storage
+     * into API Group 1 ONLY when Group 1 slots are still empty. Never copies to Groups 2..6.
+     */
+    private fun migrateLegacySharedKeysToGroup1IfNeeded() {
+        synchronized(lock) {
+            if (prefs.getBoolean(KEY_LEGACY_GROUP1_MIGRATED, false)) return
+            val editor = prefs.edit()
+            SharedAiProvider.entries.forEach { shared ->
+                val group1Key = groupPrefKey(1, shared)
+                val existingGroup1 = prefs.getString(group1Key, null)
+                if (existingGroup1.isNullOrBlank()) {
+                    val legacyVal = prefs.getString(shared.apiProviderKey.prefKey, null)
+                    if (!legacyVal.isNullOrBlank()) {
+                        editor.putString(group1Key, legacyVal)
+                    }
+                }
+            }
+            editor.putBoolean(KEY_LEGACY_GROUP1_MIGRATED, true)
+            editor.commit()
+        }
+    }
+
+    private fun encryptAndStorePref(prefKey: String, clean: String): Boolean {
         return synchronized(lock) {
             runCatching {
                 val secretKey = getOrCreateSecretKey()
@@ -58,16 +117,16 @@ class ApiKeyStore(context: Context) {
                 val encrypted = cipher.doFinal(clean.toByteArray(Charsets.UTF_8))
                 val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
                 val dataB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
-                prefs.edit().putString(provider.prefKey, "v1:$ivB64:$dataB64").commit()
+                prefs.edit().putString(prefKey, "v1:$ivB64:$dataB64").commit()
             }.onFailure { err ->
-                Log.w(TAG, "Failed to encrypt API key for ${provider.name}: ${err.javaClass.simpleName}")
+                Log.w(TAG, "Failed to encrypt API key ($prefKey): ${err.javaClass.simpleName}")
             }.getOrDefault(false)
         }
     }
 
-    fun getKey(provider: ApiProviderKey): String {
+    private fun readAndDecryptPref(prefKey: String): String {
         val encoded = synchronized(lock) {
-            prefs.getString(provider.prefKey, null)
+            prefs.getString(prefKey, null)
         } ?: return ""
 
         return synchronized(lock) {
@@ -81,14 +140,68 @@ class ApiKeyStore(context: Context) {
                 cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
                 String(cipher.doFinal(cipherBytes), Charsets.UTF_8).trim()
             }.onFailure { err ->
-                Log.w(TAG, "Failed to decrypt API key for ${provider.name}: ${err.javaClass.simpleName}")
+                Log.w(TAG, "Failed to decrypt API key ($prefKey): ${err.javaClass.simpleName}")
             }.getOrDefault("")
         }
+    }
+
+    fun saveGroupKey(groupId: Int, provider: SharedAiProvider, rawApiKey: String): Boolean {
+        val clean = rawApiKey.filterNot { it.isWhitespace() || it.isISOControl() }
+        if (clean.isBlank()) return false
+        return encryptAndStorePref(groupPrefKey(groupId, provider), clean)
+    }
+
+    fun getGroupKey(groupId: Int, provider: SharedAiProvider): String =
+        readAndDecryptPref(groupPrefKey(groupId, provider))
+
+    fun hasGroupKey(groupId: Int, provider: SharedAiProvider): Boolean =
+        getGroupKey(groupId, provider).isNotBlank()
+
+    fun getMaskedGroupKey(groupId: Int, provider: SharedAiProvider): String =
+        maskApiKey(getGroupKey(groupId, provider))
+
+    fun clearGroupKey(groupId: Int, provider: SharedAiProvider) {
+        synchronized(lock) {
+            prefs.edit().remove(groupPrefKey(groupId, provider)).commit()
+        }
+    }
+
+    fun clearGroupAll(groupId: Int) {
+        synchronized(lock) {
+            val edit = prefs.edit()
+            SharedAiProvider.entries.forEach { provider ->
+                edit.remove(groupPrefKey(groupId, provider))
+            }
+            edit.commit()
+        }
+    }
+
+    fun saveKey(provider: ApiProviderKey, rawApiKey: String): Boolean {
+        val shared = SharedAiProvider.fromApiProviderKey(provider)
+        if (shared != null) {
+            return saveGroupKey(cachedActiveGroupId, shared, rawApiKey)
+        }
+        val clean = rawApiKey.filterNot { it.isWhitespace() || it.isISOControl() }
+        if (clean.isBlank()) return false
+        return encryptAndStorePref(provider.prefKey, clean)
+    }
+
+    fun getKey(provider: ApiProviderKey): String {
+        val shared = SharedAiProvider.fromApiProviderKey(provider)
+        if (shared != null) {
+            return getGroupKey(cachedActiveGroupId, shared)
+        }
+        return readAndDecryptPref(provider.prefKey)
     }
 
     fun hasKey(provider: ApiProviderKey): Boolean = getKey(provider).isNotBlank()
 
     fun clearKey(provider: ApiProviderKey) {
+        val shared = SharedAiProvider.fromApiProviderKey(provider)
+        if (shared != null) {
+            clearGroupKey(cachedActiveGroupId, shared)
+            return
+        }
         synchronized(lock) {
             prefs.edit().remove(provider.prefKey).apply()
         }
@@ -97,11 +210,22 @@ class ApiKeyStore(context: Context) {
     fun clearAll() {
         synchronized(lock) {
             prefs.edit().clear().apply()
+            cachedActiveGroupId = DEFAULT_GROUP_ID
         }
     }
 
-    fun allSavedKeyValues(): List<String> =
-        ApiProviderKey.entries.mapNotNull { getKey(it).takeIf { key -> key.isNotBlank() } }
+    fun allSavedKeyValues(): List<String> {
+        val values = linkedSetOf<String>()
+        ApiProviderKey.entries.forEach { provider ->
+            getKey(provider).takeIf { it.isNotBlank() }?.let { values.add(it) }
+        }
+        for (groupId in 1..MAX_API_GROUPS) {
+            SharedAiProvider.entries.forEach { shared ->
+                getGroupKey(groupId, shared).takeIf { it.isNotBlank() }?.let { values.add(it) }
+            }
+        }
+        return values.toList()
+    }
 
     fun getMaskedKey(provider: ApiProviderKey): String {
         val raw = getKey(provider)
@@ -140,6 +264,11 @@ class ApiKeyStore(context: Context) {
     }
 
     companion object {
+        const val MAX_API_GROUPS = 6
+        const val DEFAULT_GROUP_ID = 1
+        private const val KEY_ACTIVE_GROUP_ID = "active_api_group_id"
+        private const val KEY_LEGACY_GROUP1_MIGRATED = "legacy_group1_migrated_v1"
+
         fun maskApiKey(rawKey: String): String {
             val clean = rawKey.trim()
             if (clean.isBlank()) return ""

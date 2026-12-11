@@ -93,6 +93,11 @@ class TaskRecoveryRepository(
         firebaseManager.deleteCloudTaskCheckpoint(taskId)
     }
 
+    suspend fun clearAllHistory() {
+        checkpointDao.clearAll()
+        timelineDao.clearAll()
+    }
+
     suspend fun recordTimelineEvent(event: ActionTimelineEntity): ActionTimelineEntity {
         val sanitized = sanitizeTimelineEvent(event).copy(syncedToCloud = false)
         timelineDao.upsertEvent(sanitized)

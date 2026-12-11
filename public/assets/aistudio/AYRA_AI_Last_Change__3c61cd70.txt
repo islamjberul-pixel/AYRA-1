@@ -1,0 +1,533 @@
+AYRA AI — LAST CHANGE MASTER PROMPT
+
+Project: AYRA AI File purpose: Final consolidated change specification
+for the EXISTING AYRA AI Android project. IMPORTANT: This is an
+implementation specification. Do not treat any item as already
+implemented or tested.
+
+ROLE
+
+You are a senior Android engineer, AI systems architect, voice-assistant
+engineer, UX designer, and QA engineer. Carefully inspect the existing
+AYRA AI project and implement the requirements below IN THE EXISTING
+PROJECT.
+
+NON-NEGOTIABLE PROJECT PRESERVATION
+
+1.  Modify the current AYRA AI project in place. Do NOT create a new
+    unrelated app or replace the project with a demo.
+2.  Preserve the existing applicationId/package name, namespace,
+    Firebase project, working features, existing user data, and
+    established architecture unless a change is strictly necessary and
+    explicitly explained.
+3.  Do not silently rename packages, change signing configuration,
+    replace Firebase, change database paths/schema, or remove working
+    integrations.
+4.  Before editing, inspect the full project structure, Gradle files,
+    manifest, services, activities, repositories, API clients, Firebase
+    setup, permissions, voice implementation, and existing UI.
+5.  Identify existing implementations and reuse them. Avoid duplicate
+    services, duplicate audio sessions, duplicate API clients, and
+    parallel implementations of the same feature.
+6.  Do not use paid backend services or require a paid subscription for
+    the app’s basic operation. Keep the user’s requested Firebase
+    Realtime Database approach where applicable; do not switch to
+    Firestore.
+7.  The app must remain optimized for low-RAM and low-CPU Android
+    devices, including Nokia C30 / Android 11 / 32-bit where supported,
+    while adapting features to each device’s actual capabilities. Also
+    test compatibility separately on Redmi 14C if available.
+8.  Never claim a feature is complete, compiled, tested on a physical
+    phone, or working unless there is actual evidence. Clearly
+    distinguish code inspection, unit tests, emulator tests, and
+    real-device tests.
+
+PRIMARY PRODUCT VISION
+
+AYRA AI is a personal voice-first AI assistant that can understand
+natural Bangla, Sylheti-style Bangla, Banglish, English, imperfect
+pronunciation, and ordinary conversational phrasing. It should answer
+naturally and, when authorized, perform phone tasks rather than merely
+describing how to do them.
+
+The experience should feel like one continuous assistant session. The
+user should not have to repeatedly tap the microphone after every
+answer. The user controls the session with a clear Power ON / Power OFF
+control, subject to Android’s real permission, foreground-service,
+privacy, and operating-system restrictions.
+
+A. SIX FUNCTIONAL AI DEPARTMENTS — NOT SIX SEPARATE AI MODELS
+
+Create six functional AI departments/roles: 1. Main Brain AI -
+Understand user intent, natural language, context, reasoning,
+conversation, planning, and coordinate the other roles. 2. Vision AI -
+Interpret screenshots, screen text, UI hierarchy, icons, images,
+layouts, and visual context. 3. Action AI - Plan and execute authorized
+phone actions: app navigation, taps, typing, scrolling, selections, and
+multi-step workflows. 4. Research AI - Search the web, read pages,
+collect information, compare sources, and check factual claims. 5.
+Creator & Coding AI - Help with coding, debugging, Android/Firebase/API
+development, scripts, captions, titles, descriptions, content ideas,
+translation, and writing. 6. System & Recovery AI - Diagnose failures,
+manage recovery, permissions, task queues, device compatibility, API
+health, and safe execution.
+
+CRITICAL ARCHITECTURE RULE: These six are functional departments/roles,
+NOT six mandatory separate AI models, six separate API keys, or six
+independently running assistants. The same configured provider/model can
+serve multiple roles. A central orchestrator routes each task to the
+appropriate role and available model. Local Android capabilities such as
+OCR, Accessibility, MediaProjection, Shizuku, and action execution are
+system components, not automatically separate AI models.
+
+Do not create six independent chatbots, six unrelated conversation
+histories, or six competing microphone sessions. Preserve one coherent
+AYRA identity, one shared conversation context, and one central
+task/action coordinator.
+
+B. MAIN AI PROVIDERS AND API GROUP SETTINGS
+
+The three main AI providers are: 1. OpenRouter 2. Google Gemini 3. Groq
+(Groq API, not xAI/Grok)
+
+They are the shared provider pool for all six functional departments. Do
+not assign Groq permanently to one department or permanently bind any
+provider to only one role.
+
+SETTINGS UI: - In the main Settings page, show a clear, prominent entry
+named “API KEY SETTINGS”. - Opening it shows independently managed API
+groups. - The user wants six API groups available as the planned
+structure: API KEY বিভাগ ১ through API KEY বিভাগ ৬. If the existing app
+architecture supports dynamic groups cleanly, implement an “Add API
+বিভাগ” approach with a sensible default first group and the ability to
+add up to at least six groups. Do not create confusing duplicate or
+empty screens. Preserve the six-group concept and explain the chosen
+UX. - Each group opens its own provider configuration page. - Each group
+has exactly these three provider slots: a. OpenRouter API Key b. Gemini
+API Key c. Groq API Key - Each provider slot has secure key input,
+show/hide control, connection/detection status, and a “Get API Key”
+shortcut to the official provider page: OpenRouter:
+https://openrouter.ai/settings/keys Gemini:
+https://aistudio.google.com/api-keys Groq:
+https://console.groq.com/keys - Include “Save & Detect” for each
+group. - Detect provider validity and supported models through actual
+provider APIs/catalogs where possible. Do not guess model IDs or assume
+that a key is valid merely because text was entered. - The user may
+leave any of the three provider fields empty. A group with only one
+valid provider must still work using that provider. Two valid providers
+work as a pool of two. Three valid providers work as a pool of three. -
+An entirely empty group is not an operational AI group; show a clear
+setup message, but do not crash the app or disable unrelated app
+settings. - Each group must store its own independent keys. Never
+automatically copy a key from Group 1 to Group 2 or Group 3. Keys may
+belong to different accounts/Gmail identities. Editing one group must
+not overwrite another. - Keep group selection and provider selection
+distinct: a group is an account/key pool; OpenRouter/Gemini/Groq are
+providers within that pool. - If the user chooses a particular group,
+use that group’s own keys. Do not silently mix keys across groups unless
+the user explicitly enables a future cross-group fallback policy. - Show
+which group is active and which providers are connected, without
+exposing full API keys.
+
+AUTOMATIC PROVIDER / MODEL ROUTING: - Automatically select a suitable
+available model based on the task, provider health, supported
+capabilities, quota/rate-limit state, and current configuration. - Do
+not hardcode a single Groq model or permanently route a department to
+Groq. The user specifically does not want Groq to be the only provider
+for a role because its available quota/time may be limited. -
+OpenRouter, Gemini, and Groq should be eligible for automatic selection
+and failover. - If one provider reaches a rate limit/quota, has a
+network/server error, or returns an unsupported-model/capability error,
+try another eligible provider in the active group. - Respect
+provider-specific retry guidance and rate-limit reset times. Avoid rapid
+repeated retries that waste quota. - Preserve relevant conversation/task
+context when switching provider. - Avoid sending the same user request
+to all providers by default. Use one primary request and controlled
+fallback to prevent unnecessary cost/quota usage. - Do not claim that
+OpenRouter Free or Gemini Free is unlimited or guarantees a particular
+conversation duration. Free-tier availability, model access, rate
+limits, and quotas can change. - Never silently switch to a paid model
+or paid service if the user expects free usage. If a paid-only model is
+the only option, ask for consent or explain that no eligible free model
+is available. - Query the actual supported model list/capabilities where
+possible. Never invent model IDs or claim a model supports vision, tool
+calling, or function calling without verification. - Add provider health
+tracking, quota/error tracking where exposed by provider, and a clear
+status UI. Do not attempt to infer exact remaining quota if the provider
+does not expose it. - If the active group has only one valid provider,
+use it for all supported tasks. If a task requires a capability it does
+not support, explain the limitation or ask whether the user wants to
+configure another provider; do not pretend the unsupported task
+succeeded.
+
+C. SEPARATE VOICE / TTS SETTINGS
+
+Cartesia and ElevenLabs are NOT part of the three main chat/model
+providers and must NOT appear as provider slots inside the six API key
+groups.
+
+Create a separate Settings section such as “VOICE & TTS SETTINGS”
+containing: - Cartesia API key and connection status. - ElevenLabs API
+key and connection status. - Voice selection / Change Voice. - Current
+selected voice and playback settings. - Secure input and show/hide
+controls. - Official key/setup links: Cartesia:
+https://play.cartesia.ai/ ElevenLabs:
+https://elevenlabs.io/docs/overview/administration/workspaces/api-keys
+
+Preserve existing Cartesia and ElevenLabs integrations if present. Do
+not remove an existing selected voice or existing voice ID without
+migration/confirmation. Remove any Voice Cloning UI/system if the
+existing project has it and the user has requested its removal. Do not
+claim TTS is connected unless an actual API test succeeds.
+
+D. VOICE SESSION — ONE CONTINUOUS CALL-LIKE SESSION
+
+-   One clear Power ON control starts the AYRA voice session.
+-   One Power OFF / End control ends the complete session and releases
+    audio resources.
+-   Do not require the user to tap a microphone after every response.
+-   Use one centralized Audio Session Controller. UI components,
+    floating orb, notification, activity, and background service must
+    not independently start competing microphone sessions.
+-   MIC 1 and MIC 2, if shown, are status indicators only, not separate
+    microphone start/stop controls.
+-   The primary and backup AI roles/providers receive the same
+    authorized transcript/audio context through one controlled session.
+    Do not open two microphones.
+-   Keep listening after each answer while the session remains active.
+-   Support barge-in: when the user begins speaking while AYRA is
+    speaking, stop the current TTS promptly and process the new user
+    utterance.
+-   Do not allow the assistant’s own TTS audio to be mistaken for a new
+    user command. Use appropriate audio routing, echo cancellation/noise
+    handling, voice activity detection, and interruption thresholds
+    where supported.
+-   Use streaming/partial speech recognition so the transcript updates
+    as the user speaks.
+-   Do not repeatedly display “অপেক্ষায়…” while the user is actively
+    speaking.
+-   Do not play app-generated beeps, clicks, or recovery sounds.
+    Android/system privacy indicators and system sounds cannot be
+    disabled by the app.
+-   Maintain natural Bangla/Sylheti/Banglish/English understanding.
+    Handle common speech-to-text spelling and pronunciation variations.
+-   The primary assistant speaks normally. A backup provider should only
+    take over on failure, timeout, unsupported capability, or explicit
+    user choice. Never let two providers speak at once.
+-   If a backup takes over, stop any previous TTS before speaking.
+-   Use a robust session state machine, for example: IDLE, STARTING,
+    LISTENING, TRANSCRIBING, THINKING, SPEAKING, EXECUTING, INTERRUPTED,
+    RECOVERING, PAUSED, SLEEPING, SHUTDOWN, ERROR.
+-   Handle SpeechRecognizer callbacks, onResults, onPartialResults,
+    onEndOfSpeech, onError, TTS lifecycle, Audio Focus, audio routing,
+    foreground service lifecycle, coroutine cancellation, and duplicate
+    session prevention.
+-   On recoverable errors, diagnose the error, clean up the previous
+    recognizer/session, and restart safely when allowed. Avoid infinite
+    loops and duplicate microphone ownership.
+-   Provide persistent call-style notification controls where Android
+    allows: Tap to Talk / Resume / Pause / End. A notification action
+    should open or activate the listener directly where feasible, not
+    unnecessarily open a full dashboard.
+-   Use a foreground service with the appropriate microphone service
+    type/permissions for supported Android versions.
+-   Explain and respect Android limitations: force-stop, reboot, revoked
+    permissions, battery restrictions, privacy controls, and OEM
+    background restrictions can stop the session. Never promise
+    impossible always-on operation or bypass OS privacy controls.
+-   A floating animated orb should show
+    listening/thinking/speaking/executing states. One orb only; no
+    duplicate draggable orbs. It may visually show two AI/provider
+    indicators but must not create two audio sessions.
+-   Orb animations must be smooth and lightweight for low-end devices.
+    No unnecessary sound effects.
+
+E. SCREEN UNDERSTANDING AND PERMISSION ARCHITECTURE
+
+Implement a layered screen-understanding system: 1. Accessibility
+Reader: retrieve visible UI hierarchy, text, content descriptions,
+clickability, and element bounds where permitted. 2. OCR: recognize
+on-screen text and approximate coordinates, using an appropriate
+on-device OCR library where practical. 3. AI Vision: interpret
+authorized screenshots for visual meaning, icons, layout, and ambiguous
+UI elements. 4. Screen Context Engine: maintain relevant
+current/previous screen context so phrases such as “ওইটা”, “তার পাশে”,
+“দ্বিতীয়টা”, “আগেরটা”, “নিচেরটা” can be resolved against actual visible
+content.
+
+Permission behavior: - Request MediaProjection/screen-capture consent
+through the official Android system dialog when screenshot capture is
+required. - Request Accessibility only with a clear explanation of why
+it is needed and what it can read/control. - Explain data handling
+before sending any screen image or personal content to a cloud AI. Do
+not upload screen data without appropriate user awareness/consent. - Use
+the least permission necessary. Prefer Android Photo Picker / Storage
+Access Framework for user-selected media rather than broad storage
+access. - If screen capture is blocked by FLAG_SECURE or another
+system/app restriction, explain that restriction and do not bypass it. -
+If a screen-reading method fails, diagnose which layer failed and
+explain the specific permission/capability needed. Do not invent a cause
+or repeat a fixed generic sentence. - If one layer is unavailable, fall
+back to another permitted layer and accurately state any uncertainty. -
+Do not record or monitor secretly.
+
+F. SHIZUKU OPTIONAL ADVANCED MODULE
+
+-   Include Shizuku as an optional advanced module, not a required
+    dependency.
+-   Show connection/running/permission status.
+-   Use only supported Shizuku APIs and check capability per operation.
+-   It may assist with supported system/package/settings/diagnostic
+    operations but is not root, does not grant arbitrary access to other
+    apps’ private data, and does not replace OCR, AI Vision, or
+    Accessibility.
+-   If Shizuku is unavailable, stopped, or permission is revoked, fall
+    back gracefully.
+-   Do not bypass Android security or claim universal elevated
+    privileges.
+
+G. ACTION ENGINE — REAL PHONE TASK EXECUTION
+
+Create a centralized Action Engine with a safe plan/execute/verify
+lifecycle: 1. Understand the user’s request. 2. Inspect current
+screen/context. 3. Identify the intended target. 4. Check required
+permissions and safety. 5. Execute the action using the most reliable
+permitted method. 6. Verify the resulting UI/system state. 7. Report
+success only if verified; otherwise report the actual failure.
+
+Required UI targeting: - Support commands such as “Next বাটনে ক্লিক করো”,
+“Cancel বাটনে ক্লিক করো”, “Back বাটনে ক্লিক করো”. - Resolve visible
+buttons by exact label/accessibility text first, OCR second, and visual
+analysis where needed. - Handle Bangla/English transliteration and
+pronunciation variants such as Next / নেক্সট / Nekst using careful
+normalization and phonetic/fuzzy matching. - If exactly one target is
+confidently identified, click and verify. - If multiple matches or low
+confidence, ask a short clarifying question instead of guessing. -
+Support spatial/ordinal references only when grounded in the current
+visible screen: first, second, last, left, right, above, below, beside,
+“ওইটা”, “আগেরটা”, etc. - Do not click hidden, off-screen, or stale
+elements based on outdated screen context. Re-inspect after
+navigation/scroll.
+
+Task execution: - Support multi-step workflows, task queue, progress,
+cancel, pause/resume where safe, and per-action timeouts/watchdogs. -
+Detect stuck actions and recover without repeating already-completed
+steps. - Use retries only when safe and idempotent. Do not blindly
+repeat sending, purchasing, deleting, posting, or other consequential
+actions. - Ask confirmation before sensitive or irreversible actions
+such as sending messages, publishing posts, deleting files, or making
+calls where appropriate. - Keep an action history with timestamps,
+action target, outcome, and error details, while minimizing sensitive
+data retention. - Never claim an action succeeded unless the app/system
+state confirms it.
+
+H. APP AND PHONE WORKFLOWS
+
+Support permitted, user-authorized workflows including: - Launch/switch
+apps, Home/Back/Recents. - Open Settings pages and supported settings
+screens. - Search and navigate in Play Store; distinguish an app listing
+from an installed app; open the correct listing and start installation
+through the visible supported workflow; verify status. Do not
+incorrectly tell the user an app is not installed when they are
+referring to a Play Store card/listing. - WhatsApp: find a contact/chat,
+read notifications that Android exposes with permission, draft messages,
+send after user authorization/confirmation, reply, and initiate calls
+where permitted. Disambiguate duplicate contact names. - Facebook:
+prepare posts, captions, descriptions, and hashtags; select media
+through supported pickers; publish only after user confirmation. -
+YouTube: search/play content; prepare upload title, description, tags,
+and hashtags; assist with upload using supported UI; access YouTube
+Studio metrics if the user authorizes and the app/account integration
+allows it. Analyze reach/views/subscriber trends from actual data, not
+guesses. - Gallery/file manager: use Photo Picker, SAF, or MediaStore
+appropriately to select/open/share/rename/move/delete files. Confirm
+destructive actions. - Contacts, notes, reminders, typing, translation,
+email drafts, and web research as supported. - Coding/developer
+assistance: explain and generate code, debug supplied project files, and
+guide authorized GitHub workflows. Do not claim to modify local files
+unless actually edited through available tools. - Respect app login
+state, app policies, Android permissions, and user confirmations.
+
+I. ADVANCED ENGINES
+
+Implement these as modular services coordinated by the Main Brain: 1.
+Web Research Engine — web search, page reading, source comparison,
+fact-checking. 2. Knowledge Engine — retrieve useful saved knowledge
+with user control. 3. Multi-Agent Engine — assign work to the six
+functional roles without creating six independent assistants. 4. Smart
+Recovery Engine — diagnose and recover failed operations. 5. Task Queue
+Engine — manage ordered multi-step tasks. 6. Permission Manager —
+inspect permission state and explain requirements. 7. Learning from
+Feedback — adapt to user corrections/preferences with transparency and
+controls. 8. Safety Engine — enforce authorization, privacy, and
+confirmation rules. 9. Confidence & Decision Engine — score uncertainty
+and ask when confidence is insufficient. 10. Active Perception Engine —
+re-inspect screen and gather additional context. 11. Long-Term Memory
+Engine — save only appropriate user-approved information and allow
+review/deletion. 12. Self-Diagnostics Engine — check services, APIs,
+permissions, database, and device capability. 13. Predictive Planning
+Engine — anticipate likely blockers and prepare safe alternatives. 14.
+Multimodal Understanding Engine — combine authorized voice, text, image,
+and UI information. 15. Action History & Audit Engine — record outcomes
+and useful diagnostics without exposing secrets. 16. Intelligent
+Permission Recommendation Engine — identify the exact missing
+permission/capability from evidence. 17. Adaptive Device Compatibility
+Engine — adapt to Android version, RAM, CPU, architecture, and available
+APIs. 18. Fast Intent Router — use a fast suitable model for simple
+tasks and a stronger capable model for complex tasks. 19. Hybrid Local +
+Cloud Brain — perform local OCR/UI extraction where practical and send
+only necessary context to cloud models. 20. Parallel Processing —
+parallelize safe preparation/analysis tasks, but never create competing
+microphone or action controllers. 21. Smart Cache — cache safe reusable
+results and avoid repeated processing of identical screen/context.
+
+J. USER EXPERIENCE AND DESIGN
+
+-   Maintain a professional, polished, modern, premium interface.
+-   Keep the app mobile-first, clear, and easy to use.
+-   Use a dark premium appearance if consistent with the existing AYRA
+    design.
+-   Avoid clutter, excessive buttons, decorative emoji in buttons,
+    cartoon-like visuals, and unnecessary sounds.
+-   Settings should clearly separate API Key Settings from Voice & TTS
+    Settings and optional Shizuku/System modules.
+-   Show useful statuses: connected, disconnected, detecting, invalid
+    key, quota/rate limited, unavailable, active group, current
+    provider/model, permission required.
+-   Never display complete API keys after saving.
+-   Keep animations light and responsive on low-end hardware.
+-   Do not show a feature as available if it is not implemented or its
+    permission is missing.
+
+K. SECURITY, PRIVACY, AND SAFETY
+
+-   Never hardcode API keys in source code, APK resources, or public
+    repositories.
+-   Store keys using the strongest practical local protection available,
+    such as Android Keystore-backed encryption. Explain that client-side
+    APK secrets cannot be perfectly protected from extraction.
+-   Do not log full API keys, passwords, OTPs, PINs, private messages,
+    or sensitive screen contents.
+-   Do not collect or upload audio/screen content without clear user
+    awareness and appropriate consent.
+-   No covert recording, spyware behavior, hidden monitoring, or bypass
+    of Android privacy/security controls.
+-   Keep user confirmation for consequential actions.
+-   Use HTTPS and validate network responses.
+-   Avoid storing more personal information than needed.
+-   Provide controls to review/clear stored conversation, memory, and
+    action history where applicable.
+-   Keep Firebase RTDB rules secure; never use public read/write rules
+    in production.
+-   If Firebase is used, preserve the existing project and database
+    paths. Do not migrate to Firestore.
+
+L. DEVICE COMPATIBILITY AND PERFORMANCE
+
+-   Inspect actual device Android version, CPU architecture, memory,
+    available storage, and supported APIs.
+-   Keep the app efficient on Nokia C30 Android 11 / 32-bit where
+    compatible.
+-   Also evaluate Redmi 14C separately if available.
+-   Avoid heavy always-running background components and unnecessary
+    polling.
+-   Use efficient streaming, lifecycle-aware resources, bounded caches,
+    and cleanup.
+-   Gracefully degrade unsupported features and explain why.
+-   Never blame the phone without checking app architecture, logs,
+    permissions, and actual device capability first.
+
+M. TESTING AND ACCEPTANCE CRITERIA
+
+Create a real test plan and report evidence. Do not mark all
+requirements complete merely because code compiles.
+
+Test at least: 1. API group isolation: keys in Group 1 do not
+leak/overwrite Group 2/3. 2. Each provider slot independently optional.
+3. One-provider configuration works. 4. Two-provider configuration and
+failover work. 5. Three-provider configuration and failover work. 6.
+Empty group displays setup state safely. 7. Invalid key detection. 8.
+Actual model/capability detection. 9. Rate-limit/quota/server/network
+fallback. 10. Context preservation across provider switch. 11. No
+accidental paid-model selection. 12. Separate Cartesia/ElevenLabs
+settings and connection checks. 13. Voice session start/stop. 14.
+Continuous listening after each response. 15. Barge-in during TTS. 16.
+Partial transcript updates. 17. No duplicate microphone sessions. 18. No
+overlapping TTS. 19. Notification controls. 20. Foreground service
+behavior and lifecycle. 21. Screen permission and screen-capture flow.
+22. Accessibility/OCR/Vision fallback behavior. 23. Shizuku
+available/unavailable behavior. 24. Named-button click resolution,
+ambiguity handling, and verification. 25. Multi-step task queue, cancel,
+recovery, and no duplicate actions. 26. App workflows and permission
+handling. 27. Low-memory/performance behavior. 28. Regression tests for
+all previously working features.
+
+Where feasible, run 10 independent test attempts for each critical
+behavior. Record each test ID, environment, input, expected result,
+actual result, pass/fail, logs/evidence, and failure reason. After
+fixes, rerun failed tests.
+
+Report separately: - Static/code inspection - Unit tests -
+Instrumentation/Robolectric tests - Emulator tests - Real Nokia C30
+Android 11 tests - Real Redmi 14C tests - Live provider/API tests
+
+Never represent mock or simulated tests as physical-device tests. If a
+device or API credential is unavailable, mark the test NOT TESTED rather
+than PASS. Report compile/build errors, test counts, skipped tests, and
+any known limitations honestly.
+
+N. IMPLEMENTATION ORDER
+
+1.  Inspect the existing code and write a short architecture/feature
+    inventory.
+2.  Identify existing working systems and regressions risk.
+3.  Design the central provider/group data model without breaking
+    existing saved keys.
+4.  Implement API Key Settings and independent groups.
+5.  Implement provider/model capability detection and controlled
+    failover.
+6.  Keep Cartesia and ElevenLabs in separate Voice & TTS Settings.
+7.  Integrate the six functional roles with one central orchestrator.
+8.  Audit and repair the centralized voice-session architecture.
+9.  Integrate screen understanding, permissions, and optional Shizuku.
+10. Integrate Action Engine and safe verification.
+11. Add the advanced engines as modular components.
+12. Optimize for target devices.
+13. Run tests and provide an honest implementation report.
+
+O. REQUIRED FINAL REPORT FROM THE IMPLEMENTER
+
+At the end, provide: - What files/classes were changed. - What existing
+features were preserved. - What features were implemented. - What
+features are partially implemented. - What features remain
+unimplemented. - What permissions the user must grant and why. - Which
+API providers were actually tested and with what result. - Build/compile
+result. - Test totals: passed, failed, skipped, not tested. - Physical
+devices actually tested (if any). - Known Android/provider
+limitations. - Any migration steps needed for existing saved API keys. -
+Confirmation that API groups remain isolated. - Confirmation that no
+paid model/service is silently used.
+
+Do not provide a generic “everything is done” response. Give
+evidence-based status.
+
+FINAL PRODUCT PRINCIPLE
+
+AYRA must behave as ONE intelligent personal assistant with six
+coordinated functional departments, three shared main AI providers
+(OpenRouter, Gemini, Groq), independently configurable API Key groups,
+automatic capability-aware model/provider switching, and a separate
+Cartesia/ElevenLabs voice system.
+
+The six departments do not need six separate models. The API groups are
+separate account/key pools, not separate AI personalities. A single
+valid provider in a group must be sufficient for all tasks it actually
+supports. Missing providers must be skipped gracefully. No API key
+should be copied between groups. Provider switching must preserve
+context, respect quotas, avoid unnecessary calls, and never silently
+incur paid usage.
+
+Implement only what is technically possible under Android and provider
+policies. Ask for clarification before destructive migrations or
+ambiguous product decisions. Preserve the existing app and report
+truthfully what is and is not complete.

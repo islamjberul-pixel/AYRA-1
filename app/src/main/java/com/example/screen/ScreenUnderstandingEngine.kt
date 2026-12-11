@@ -41,7 +41,8 @@ enum class MissingScreenPermission {
 
 class ScreenUnderstandingEngine(
     private val ocrEngine: OnDeviceOcrEngine,
-    private val aiEngine: AIEngine
+    private val aiEngine: AIEngine,
+    val screenContextEngine: ScreenContextEngine = ScreenContextEngine()
 ) {
 
     suspend fun analyzeCurrentScreen(
@@ -53,9 +54,43 @@ class ScreenUnderstandingEngine(
         // Check sensitive foreground package first
         val fgPackage = ScreenEngine.currentForegroundPackage().orEmpty()
         if (SecureScreenGuard.isSensitivePackage(fgPackage)) {
+            screenContextEngine.invalidateIfChanged(fgPackage)
             return@withContext ScreenUnderstandingOutcome.BlockedOrUnavailable(
                 "নিরাপত্তার কারণে ব্যাংকিং, পেমেন্ট বা পাসওয়ার্ড সংক্রান্ত স্ক্রিন পড়া হয় না।"
             )
+        }
+
+        // Handle contextual/relative follow-up references if user asks ("ওইটা", "তার পাশে", "দ্বিতীয়টা", "আগেরটা")
+        if (isContextualScreenReferenceQuery(userQuery)) {
+            val latestSnap = (ScreenEngine.readCurrentScreen() as? ScreenReadResult.Success)?.snapshot
+                ?: screenContextEngine.snapshotPair().first
+            val refOutcome = screenContextEngine.resolveContextReference(
+                userQuery = userQuery,
+                snapshotOverride = latestSnap,
+                currentForegroundPkg = fgPackage.ifBlank { null }
+            )
+            when (refOutcome) {
+                is ScreenReferenceResolution.ResolvedTarget -> {
+                    val snapSummary = buildDetailedScreenContext(
+                        latestSnap,
+                        latestSnap?.visibleTexts.orEmpty()
+                    )
+                    return@withContext ScreenUnderstandingOutcome.Success(
+                        spokenBengaliReply = refOutcome.explanationBn,
+                        detailedContextForAi = snapSummary,
+                        sourceSummary = if (refOutcome.isFromPreviousSnapshot) {
+                            "ScreenContextEngine (Previous Snapshot)"
+                        } else {
+                            "ScreenContextEngine (Active Snapshot)"
+                        }
+                    )
+                }
+                is ScreenReferenceResolution.StaleOrUnavailable -> {
+                    if (latestSnap == null) {
+                        return@withContext ScreenUnderstandingOutcome.BlockedOrUnavailable(refOutcome.reasonBn)
+                    }
+                }
+            }
         }
 
         // If user explicitly asked to scroll & check below and accessibility is available, scroll first
@@ -69,17 +104,18 @@ class ScreenUnderstandingEngine(
             }
         }
 
-        // 1. Try Accessibility tree first (works natively for Bengali & English UI labels)
+        // Layer 1: Accessibility UI tree (works natively for Bengali & English UI labels)
         val accessibilityResult = ScreenEngine.readCurrentScreen()
         val snapshot: ScreenSnapshot? = when (accessibilityResult) {
             is ScreenReadResult.Success -> accessibilityResult.snapshot
             is ScreenReadResult.Unavailable -> null
         }
 
-        // 2. Try MediaProjection + On-device ML Kit OCR when active
+        // Layer 2: MediaProjection + On-device ML Kit OCR when active
         var ocrLines: List<String> = emptyList()
         var ocrRedacted = 0
         var ocrFlagSecure = false
+        var retainedVisionBitmap: android.graphics.Bitmap? = null
 
         if (ScreenCaptureManager.isCaptureActive.value) {
             when (val frameRes = ScreenCaptureManager.captureSingleFrame()) {
@@ -97,88 +133,150 @@ class ScreenUnderstandingEngine(
                             is OcrReadResult.Failed -> Unit
                         }
                     } finally {
-                        if (!bmp.isRecycled) bmp.recycle()
+                        if (settings.screenVisionCloudConsentGranted && !bmp.isRecycled) {
+                            retainedVisionBitmap = bmp
+                        } else if (!bmp.isRecycled) {
+                            bmp.recycle()
+                        }
                     }
                 }
                 is ScreenFrameCaptureResult.Unavailable -> Unit
             }
         }
 
-        if (ocrFlagSecure && snapshot == null) {
-            return@withContext ScreenUnderstandingOutcome.BlockedOrUnavailable(
-                "এই স্ক্রিনটি গোপনীয়তা সুরক্ষিত (FLAG_SECURE), তাই স্ক্রিন পড়া সম্ভব নয়।"
-            )
-        }
-
-        // Neither Accessibility nor MediaProjection returned usable UI content
-        if (snapshot == null && ocrLines.isEmpty()) {
-            val accServiceEnabled = ScreenEngine.isServiceEnabledInSystem.value
-            val accUserEnabled = ScreenEngine.isUserAssistanceEnabled.value
-            val captureActive = ScreenCaptureManager.isCaptureActive.value
-
-            return@withContext when {
-                !accServiceEnabled || !accUserEnabled -> {
-                    ScreenUnderstandingOutcome.NeedsPermission(
-                        missingPermissionType = MissingScreenPermission.ACCESSIBILITY,
-                        bengaliPrompt = "স্ক্রিনের লেখা ও বাটন পড়তে AYRA AI-এর অ্যাক্সেসিবিলিটি অনুমতি চালু করা প্রয়োজন।"
-                    )
-                }
-                !captureActive -> {
-                    ScreenUnderstandingOutcome.NeedsPermission(
-                        missingPermissionType = MissingScreenPermission.MEDIA_PROJECTION,
-                        bengaliPrompt = "এই অ্যাপটি অ্যাক্সেসিবিলিটি তথ্য দেয়নি। অন-ডিভাইস OCR দিয়ে পড়তে স্ক্রিন ক্যাপচার অনুমতি দিন।"
-                    )
-                }
-                else -> {
-                    ScreenUnderstandingOutcome.BlockedOrUnavailable(
-                        "এই স্ক্রিনে পড়ার মতো কোনো স্পষ্ট লেখা পাওয়া যায়নি।"
-                    )
-                }
+        try {
+            if (ocrFlagSecure && snapshot == null) {
+                return@withContext ScreenUnderstandingOutcome.BlockedOrUnavailable(
+                    "এই স্ক্রিনটি গোপনীয়তা সুরক্ষিত (FLAG_SECURE), তাই স্ক্রিন পড়া সম্ভব নয়।"
+                )
             }
-        }
 
-        val combinedLines = mergeAndDeduplicateLines(
-            accessibilityLines = snapshot?.visibleTexts.orEmpty(),
-            ocrLines = ocrLines
-        )
+            val combinedLines = mergeAndDeduplicateLines(
+                accessibilityLines = snapshot?.visibleTexts.orEmpty(),
+                ocrLines = ocrLines
+            )
 
-        val structuredReply = buildStructuredScreenReply(
-            mode = mode,
-            snapshot = snapshot,
-            combinedLines = combinedLines,
-            scrolledNotice = scrolledNotice,
-            redactedCount = (snapshot?.redactedSensitiveCount ?: 0) + ocrRedacted
-        )
-
-        val contextSummary = buildDetailedScreenContext(snapshot, combinedLines)
-
-        // Optional online Gemini refinement for EXPLAIN_PAGE / IMPORTANT_INFO / SUMMARIZE_SHORT (never fabricates facts)
-        val finalReply = if (mode in setOf(
+            // Layer 3: Consented Cloud AI Vision ONLY when screenVisionCloudConsentGranted == true
+            // and either Layer 1/2 yielded sparse text or user requested visual explanation.
+            val wantsVisualExplanation = mode in setOf(
                 ScreenQueryMode.EXPLAIN_PAGE,
                 ScreenQueryMode.IMPORTANT_INFO,
                 ScreenQueryMode.SUMMARIZE_SHORT
-            ) && combinedLines.size >= 4
-        ) {
-            aiEngine.summarizeScreenContext(
-                structuredContext = contextSummary,
-                userPrompt = userQuery,
-                settings = settings
-            ).getOrNull()?.takeIf { it.isNotBlank() } ?: structuredReply
-        } else {
-            structuredReply
-        }
+            ) || "ছবি" in userQuery || "ডিজাইন" in userQuery || "describe" in userQuery.lowercase()
 
-        val sourceLabel = when {
-            snapshot != null && ocrLines.isNotEmpty() -> "Accessibility + On-Device OCR"
-            snapshot != null -> "Accessibility"
-            else -> "On-Device OCR"
-        }
+            if (retainedVisionBitmap != null &&
+                settings.screenVisionCloudConsentGranted &&
+                (combinedLines.size < 3 || wantsVisualExplanation)
+            ) {
+                val contextSummaryForVision = buildDetailedScreenContext(snapshot, combinedLines)
+                val visionRes = aiEngine.analyzeScreenWithConsentedVision(
+                    bitmap = retainedVisionBitmap,
+                    userQuery = userQuery,
+                    structuredFallbackText = contextSummaryForVision,
+                    history = emptyList(),
+                    memories = emptyList(),
+                    settings = settings
+                )
+                val visionReply = visionRes.getOrNull()?.trim().orEmpty()
+                if (visionReply.isNotBlank()) {
+                    val layerTag = when {
+                        snapshot != null && ocrLines.isNotEmpty() -> "Accessibility + On-Device OCR + Consented Cloud Vision"
+                        snapshot != null -> "Accessibility + Consented Cloud Vision"
+                        ocrLines.isNotEmpty() -> "On-Device OCR + Consented Cloud Vision"
+                        else -> "Consented Cloud Vision"
+                    }
+                    screenContextEngine.recordSnapshot(snapshot, combinedLines, layerTag)
+                    return@withContext ScreenUnderstandingOutcome.Success(
+                        spokenBengaliReply = visionReply,
+                        detailedContextForAi = contextSummaryForVision,
+                        sourceSummary = layerTag
+                    )
+                }
+            }
 
-        ScreenUnderstandingOutcome.Success(
-            spokenBengaliReply = finalReply,
-            detailedContextForAi = contextSummary,
-            sourceSummary = sourceLabel
-        )
+            // Neither Accessibility nor MediaProjection returned usable UI content
+            if (snapshot == null && ocrLines.isEmpty()) {
+                val accServiceEnabled = ScreenEngine.isServiceEnabledInSystem.value
+                val accUserEnabled = ScreenEngine.isUserAssistanceEnabled.value
+                val captureActive = ScreenCaptureManager.isCaptureActive.value
+
+                return@withContext when {
+                    !accServiceEnabled || !accUserEnabled -> {
+                        ScreenUnderstandingOutcome.NeedsPermission(
+                            missingPermissionType = MissingScreenPermission.ACCESSIBILITY,
+                            bengaliPrompt = "স্ক্রিনের লেখা ও বাটন পড়তে AYRA AI-এর অ্যাক্সেসিবিলিটি অনুমতি চালু করা প্রয়োজন।"
+                        )
+                    }
+                    !captureActive -> {
+                        ScreenUnderstandingOutcome.NeedsPermission(
+                            missingPermissionType = MissingScreenPermission.MEDIA_PROJECTION,
+                            bengaliPrompt = "এই অ্যাপটি অ্যাক্সেসিবিলিটি তথ্য দেয়নি। অন-ডিভাইস OCR দিয়ে পড়তে স্ক্রিন ক্যাপচার অনুমতি দিন।"
+                        )
+                    }
+                    !settings.screenVisionCloudConsentGranted -> {
+                        ScreenUnderstandingOutcome.BlockedOrUnavailable(
+                            "এই স্ক্রিনে পড়ার মতো লেখা পাওয়া যায়নি। ছবির স্ক্রিন বোঝার জন্য Settings থেকে Cloud Screen Vision Consent চালু করতে পারো।"
+                        )
+                    }
+                    else -> {
+                        ScreenUnderstandingOutcome.BlockedOrUnavailable(
+                            "এই স্ক্রিনে পড়ার মতো কোনো স্পষ্ট লেখা পাওয়া যায়নি।"
+                        )
+                    }
+                }
+            }
+
+            val structuredReply = buildStructuredScreenReply(
+                mode = mode,
+                snapshot = snapshot,
+                combinedLines = combinedLines,
+                scrolledNotice = scrolledNotice,
+                redactedCount = (snapshot?.redactedSensitiveCount ?: 0) + ocrRedacted
+            )
+
+            val contextSummary = buildDetailedScreenContext(snapshot, combinedLines)
+
+            // Optional online text refinement for EXPLAIN_PAGE / IMPORTANT_INFO / SUMMARIZE_SHORT
+            val finalReply = if (mode in setOf(
+                    ScreenQueryMode.EXPLAIN_PAGE,
+                    ScreenQueryMode.IMPORTANT_INFO,
+                    ScreenQueryMode.SUMMARIZE_SHORT
+                ) && combinedLines.size >= 4
+            ) {
+                aiEngine.summarizeScreenContext(
+                    structuredContext = contextSummary,
+                    userPrompt = userQuery,
+                    settings = settings
+                ).getOrNull()?.takeIf { it.isNotBlank() } ?: structuredReply
+            } else {
+                structuredReply
+            }
+
+            val sourceLabel = when {
+                snapshot != null && ocrLines.isNotEmpty() -> "Accessibility + On-Device OCR"
+                snapshot != null -> "Accessibility"
+                else -> "On-Device OCR"
+            }
+            screenContextEngine.recordSnapshot(snapshot, combinedLines, sourceLabel)
+
+            ScreenUnderstandingOutcome.Success(
+                spokenBengaliReply = finalReply,
+                detailedContextForAi = contextSummary,
+                sourceSummary = sourceLabel
+            )
+        } finally {
+            retainedVisionBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
+    private fun isContextualScreenReferenceQuery(query: String): Boolean {
+        val q = query.lowercase()
+        return "ওইটা" in q || "ওটা" in q || "এটা" in q || "তার পাশে" in q ||
+            "পাশের" in q || "দ্বিতীয়টা" in q || "২য়টা" in q || "তৃতীয়টা" in q ||
+            "প্রথমটা" in q || "আগেরটা" in q || "নিচেরটা" in q || "উপরেরটা" in q ||
+            "next to it" in q || "this one" in q || "that one" in q
     }
 
     suspend fun hasReadableVisibleContentNow(): Boolean = withContext(Dispatchers.Default) {

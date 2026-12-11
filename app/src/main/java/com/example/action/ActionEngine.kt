@@ -193,7 +193,58 @@ sealed interface ActionOutcome {
     data class MissingPermission(val permission: String, val reason: String) : ActionOutcome
 }
 
-class ActionEngine(private val context: Context) {
+class NonIdempotentActionGuard(
+    private val dedupWindowMs: Long = DEFAULT_DEDUP_WINDOW_MS
+) {
+    private val recentFingerprints = LinkedHashMap<String, Long>()
+
+    @Synchronized
+    fun checkAndMark(fingerprint: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val clean = fingerprint.trim().lowercase()
+        if (clean.isBlank()) return true
+        val iterator = recentFingerprints.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (nowMs - entry.value > dedupWindowMs) {
+                iterator.remove()
+            }
+        }
+        val prevMs = recentFingerprints[clean]
+        if (prevMs != null && (nowMs - prevMs) <= dedupWindowMs) {
+            return false
+        }
+        recentFingerprints[clean] = nowMs
+        return true
+    }
+
+    @Synchronized
+    fun clear() {
+        recentFingerprints.clear()
+    }
+
+    companion object {
+        const val DEFAULT_DEDUP_WINDOW_MS = 6_000L
+    }
+}
+
+enum class AppInstallAvailability {
+    INSTALLED,
+    PLAY_STORE_ONLY,
+    NOT_FOUND
+}
+
+data class AppPlayStoreResolution(
+    val availability: AppInstallAvailability,
+    val appLabel: String,
+    val packageName: String? = null,
+    val playStoreUrl: String? = null,
+    val explanationBn: String
+)
+
+class ActionEngine(
+    private val context: Context,
+    val nonIdempotentGuard: NonIdempotentActionGuard = NonIdempotentActionGuard()
+) {
 
     fun hasPermission(permission: String): Boolean {
         return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -267,6 +318,56 @@ class ActionEngine(private val context: Context) {
 
         val installedPairs = warmUpLauncherIndex()
         return selectBestLaunchableCandidate(cleanedQuery, installedPairs)
+    }
+
+    /**
+     * Strictly separates installed launchable apps from apps only referenced on Play Store
+     * so AYRA never falsely claims an un-installed Play Store app is installed or launched.
+     */
+    fun resolveAppOrPlayStoreState(rawQuery: String): AppPlayStoreResolution {
+        val clean = cleanAppQueryForMatching(rawQuery)
+        when (val installed = resolveLaunchableAppCandidate(rawQuery)) {
+            is AppLaunchResolution.Matched -> {
+                return AppPlayStoreResolution(
+                    availability = AppInstallAvailability.INSTALLED,
+                    appLabel = installed.appLabel,
+                    packageName = installed.packageName,
+                    explanationBn = "\"${installed.appLabel}\" এই ফোনে ইনস্টল করা আছে।"
+                )
+            }
+            is AppLaunchResolution.Ambiguous -> {
+                val first = installed.candidates.first()
+                return AppPlayStoreResolution(
+                    availability = AppInstallAvailability.INSTALLED,
+                    appLabel = first.first,
+                    packageName = first.second,
+                    explanationBn = "একাধিক মিল পাওয়া গেছে: ${installed.candidates.joinToString(", ") { it.first }}।"
+                )
+            }
+            is AppLaunchResolution.NotFound -> {
+                val canonical = resolveCanonicalAppAliases(rawQuery)
+                val targetPkg = canonical.firstOrNull()
+                if (targetPkg != null || "play store" in rawQuery.lowercase() || "প্লে স্টোর" in rawQuery.lowercase() || "install" in rawQuery.lowercase() || "ইনস্টল" in rawQuery.lowercase()) {
+                    val url = if (targetPkg != null) {
+                        "https://play.google.com/store/apps/details?id=$targetPkg"
+                    } else {
+                        "https://play.google.com/store/search?q=${URLEncoder.encode(clean.ifBlank { rawQuery }, "UTF-8")}&c=apps"
+                    }
+                    return AppPlayStoreResolution(
+                        availability = AppInstallAvailability.PLAY_STORE_ONLY,
+                        appLabel = clean.ifBlank { rawQuery },
+                        packageName = targetPkg,
+                        playStoreUrl = url,
+                        explanationBn = "\"${clean.ifBlank { rawQuery }}\" এই ফোনে ইনস্টল নেই — শুধু Play Store-এ খোঁজার/ইনস্টলের জন্য আছে।"
+                    )
+                }
+                return AppPlayStoreResolution(
+                    availability = AppInstallAvailability.NOT_FOUND,
+                    appLabel = clean.ifBlank { rawQuery },
+                    explanationBn = "\"${clean.ifBlank { rawQuery }}\" অ্যাপটি ফোনে ইনস্টল করা নেই।"
+                )
+            }
+        }
     }
 
     suspend fun launchAppByName(appName: String): ActionOutcome {
@@ -1184,7 +1285,25 @@ class ActionEngine(private val context: Context) {
         }
     }
 
+    fun buildNonIdempotentFingerprint(pending: PendingSensitiveAction): String {
+        return when (pending) {
+            is PendingSensitiveAction.PhoneCall -> "call:${normalizeDigitsTail(pending.phoneNumber)}"
+            is PendingSensitiveAction.SmsCompose -> "sms:${normalizeDigitsTail(pending.phoneNumber)}:${pending.messageBody.trim().hashCode()}"
+            is PendingSensitiveAction.WhatsAppPrepare -> "wa_msg:${pending.recipientName.lowercase()}:${normalizeDigitsTail(pending.phoneNumber)}:${pending.messageBody.trim().hashCode()}"
+            is PendingSensitiveAction.WhatsAppCall -> "wa_call:${pending.recipientName.lowercase()}:${normalizeDigitsTail(pending.phoneNumber)}"
+            is PendingSensitiveAction.LocationShare -> "loc:${pending.viaWhatsApp}:${normalizeDigitsTail(pending.phoneNumber)}:${pending.mapsUrl}"
+            is PendingSensitiveAction.YouTubeUploadDraft -> "yt_draft:${pending.videoTitle.trim()}"
+            is PendingSensitiveAction.MediaDelete -> "del:${pending.mediaUri ?: pending.displayName}"
+        }
+    }
+
     suspend fun executeConfirmedAction(pending: PendingSensitiveAction): ActionOutcome {
+        val fingerprint = buildNonIdempotentFingerprint(pending)
+        if (!nonIdempotentGuard.checkAndMark(fingerprint)) {
+            return ActionOutcome.Failed(
+                "এই কাজটি এইমাত্র একবার চালানো হয়েছে — ডুপ্লিকেট এড়াতে দ্বিতীয়বার পাঠানো হয়নি।"
+            )
+        }
         return when (pending) {
             is PendingSensitiveAction.PhoneCall -> {
                 val uri = Uri.parse("tel:${Uri.encode(pending.phoneNumber)}")
@@ -1995,6 +2114,48 @@ class ActionEngine(private val context: Context) {
                 }
             }
             return sb.toString().replace(Regex("\\s+"), " ").trim()
+        }
+
+        fun findPhoneticUiAliases(rawQuery: String): List<String> {
+            val query = rawQuery.trim()
+            if (query.isBlank()) return emptyList()
+            val lower = query.lowercase()
+            val latin = transliterateBanglaToLatin(lower)
+            val aliases = LinkedHashSet<String>()
+            aliases += query
+
+            val isNextQuery = lower in setOf("next", "নেক্সট", "নেক্স্ট", "নেকস্ট", "nekst", "পরবর্তী", "এগিয়ে যান", "অগ্রসর", "continue", "কন্টিনিউ") ||
+                "next" in lower || "নেক্সট" in lower || "নেক্স্ট" in lower || "nekst" in latin || "next" in latin || "পরবর্তী" in lower
+            if (isNextQuery) {
+                aliases += listOf("Next", "NEXT", "নেক্সট", "নেক্স্ট", "পরবর্তী", "এগিয়ে যান", "Continue", "অগ্রসর")
+            }
+
+            val isSkipQuery = "skip" in lower || "স্কিপ" in lower || "এড়িয়ে" in lower
+            if (isSkipQuery) {
+                aliases += listOf("Skip", "স্কিপ", "এড়িয়ে যান")
+            }
+
+            val isSendQuery = lower == "send" || "সেন্ড" in lower || "পাঠাও" in lower || "পাঠান" in lower
+            if (isSendQuery) {
+                aliases += listOf("Send", "সেন্ড", "পাঠাও", "পাঠান")
+            }
+
+            val isBackQuery = lower == "back" || "ব্যাক" in lower || "পিছনে" in lower || "পেছনে" in lower
+            if (isBackQuery) {
+                aliases += listOf("Back", "ব্যাক", "পিছনে", "পেছনে")
+            }
+
+            return aliases.toList()
+        }
+
+        fun phoneticUiTargetsMatch(query: String, candidateLabel: String): Boolean {
+            val candLower = candidateLabel.trim().lowercase()
+            if (candLower.isBlank()) return false
+            val aliases = findPhoneticUiAliases(query)
+            return aliases.any { alias ->
+                val alLower = alias.lowercase()
+                candLower == alLower || candLower.contains(alLower)
+            }
         }
     }
 }

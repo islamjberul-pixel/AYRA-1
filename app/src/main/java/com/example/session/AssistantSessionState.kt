@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 
 enum class AssistantPhase {
     IDLE,
+    STARTING,
     LISTENING,
     TRANSCRIBING,
     THINKING,
@@ -71,6 +72,8 @@ data class AssistantSessionSnapshot(
     val isTaskRunning: Boolean = false,
     val isVoiceConversationActive: Boolean = false,
     val activeProviderLabel: String = "OpenRouter AI",
+    val activeApiGroupId: Int = 1,
+    val activeDepartmentLabel: String = "Main Brain AI",
     val latestSystemHealthSummary: String = "",
     val floatingOrbAutoActivatedReason: String? = null,
     val queuedCommandsCount: Int = 0,
@@ -110,6 +113,32 @@ class AssistantSessionStateHolder {
             )
         }
         return !wasAlreadyActive
+    }
+
+    fun setStarting(status: String = "ভয়েস সেশন শুরু হচ্ছে...") {
+        finalTranscriptHoldJob?.cancel()
+        updateSnapshot { current ->
+            current.copy(
+                isSessionActive = true,
+                phase = AssistantPhase.STARTING,
+                micRmsNormalized = 0f,
+                speakingEnergy = 0f,
+                isMicrophoneLive = false,
+                isUserMicActive = true,
+                isAiSpeakerActive = false,
+                userMicStatusText = "শুরু হচ্ছে...",
+                aiSpeakerStatusText = "নীরব",
+                isPaused = false,
+                statusText = status,
+                liveCaptionText = "",
+                livePartialTranscript = "",
+                liveFinalTranscript = "",
+                isTranscriptFinal = false,
+                transcriptHeader = "",
+                errorText = null,
+                shutdownComplete = false
+            )
+        }
     }
 
     fun endSession() {
@@ -713,6 +742,8 @@ class AssistantSessionStateHolder {
         isProactiveWatching: Boolean? = null,
         isTaskRunning: Boolean? = null,
         activeProviderLabel: String? = null,
+        activeApiGroupId: Int? = null,
+        activeDepartmentLabel: String? = null,
         isVoiceConversationActive: Boolean? = null,
         primaryAiEnabled: Boolean? = null,
         backupAiEnabled: Boolean? = null
@@ -726,6 +757,8 @@ class AssistantSessionStateHolder {
                 isTaskRunning = isTaskRunning ?: current.isTaskRunning,
                 isVoiceConversationActive = isVoiceConversationActive ?: current.isVoiceConversationActive,
                 activeProviderLabel = activeProviderLabel ?: current.activeProviderLabel,
+                activeApiGroupId = activeApiGroupId ?: current.activeApiGroupId,
+                activeDepartmentLabel = activeDepartmentLabel ?: current.activeDepartmentLabel,
                 primaryAiEnabled = primaryAiEnabled ?: current.primaryAiEnabled,
                 backupAiEnabled = backupAiEnabled ?: current.backupAiEnabled
             )

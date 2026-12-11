@@ -76,7 +76,7 @@ fun AyraAnimatedMicHero(
             animation = tween(
                 durationMillis = when (phase) {
                     AssistantPhase.USER_INTERRUPTING, AssistantPhase.ERROR -> 380
-                    AssistantPhase.LISTENING, AssistantPhase.SPEAKING -> 1150
+                    AssistantPhase.STARTING, AssistantPhase.LISTENING, AssistantPhase.SPEAKING -> 1150
                     AssistantPhase.SLEEPING -> 3400
                     else -> 2100
                 },
@@ -94,7 +94,7 @@ fun AyraAnimatedMicHero(
         animationSpec = infiniteRepeatable(
             animation = tween(
                 durationMillis = when (phase) {
-                    AssistantPhase.THINKING, AssistantPhase.EXECUTING -> 1600
+                    AssistantPhase.STARTING, AssistantPhase.THINKING, AssistantPhase.EXECUTING -> 1600
                     AssistantPhase.RECOVERING, AssistantPhase.TRANSCRIBING -> 1900
                     else -> 5200
                 },
@@ -118,6 +118,7 @@ fun AyraAnimatedMicHero(
     )
 
     val primaryGlow = when (phase) {
+        AssistantPhase.STARTING -> AyraCyanHighlight
         AssistantPhase.LISTENING -> AyraCyanHighlight
         AssistantPhase.SPEAKING -> Color(0xFFD946EF)
         AssistantPhase.USER_INTERRUPTING -> Color(0xFFF43F5E)
@@ -138,7 +139,7 @@ fun AyraAnimatedMicHero(
     val secondaryGlow = when (phase) {
         AssistantPhase.SPEAKING -> AyraSapphireBlue
         AssistantPhase.USER_INTERRUPTING -> AyraMetallicPurple
-        AssistantPhase.LISTENING -> AyraSapphireBlue
+        AssistantPhase.STARTING, AssistantPhase.LISTENING -> AyraSapphireBlue
         AssistantPhase.SUCCESS -> AyraCyanHighlight
         AssistantPhase.ERROR -> Color(0xFF991B1B)
         else -> AyraVioletDeep
@@ -147,6 +148,7 @@ fun AyraAnimatedMicHero(
     val coreDiameter = size * 0.44f
     val micIconSize = size * 0.19f
     val activeEnergy = when (phase) {
+        AssistantPhase.STARTING -> 0.28f
         AssistantPhase.LISTENING -> smoothMicLevel
         AssistantPhase.SPEAKING -> smoothSpeakLevel
         AssistantPhase.USER_INTERRUPTING -> maxOf(smoothMicLevel, 0.55f)

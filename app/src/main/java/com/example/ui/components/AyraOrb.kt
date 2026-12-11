@@ -129,6 +129,7 @@ fun AyraOrb(
         phase == AssistantPhase.USER_INTERRUPTING -> Color(0xFFF43F5E)
         phase == AssistantPhase.INTERRUPTED -> Color(0xFFF59E0B)
         phase == AssistantPhase.RECOVERING -> AyraCyanHighlight
+        phase == AssistantPhase.STARTING -> AyraCyanHighlight
         phase == AssistantPhase.TRANSCRIBING -> AyraMetallicPurple
         !isOnline && phase == AssistantPhase.IDLE -> Color(0xFF56608A)
         phase == AssistantPhase.LISTENING -> AyraCyanHighlight
@@ -141,6 +142,7 @@ fun AyraOrb(
     val secondaryGlow = when (phase) {
         AssistantPhase.ERROR -> Color(0xFF991B1B)
         AssistantPhase.SUCCESS -> AyraCyanHighlight
+        AssistantPhase.STARTING -> AyraSapphireBlue
         AssistantPhase.LISTENING -> AyraSapphireBlue
         AssistantPhase.TRANSCRIBING -> AyraCyanHighlight
         AssistantPhase.THINKING -> AyraCyanHighlight
@@ -182,6 +184,7 @@ fun AyraOrb(
 
             val animatedRadius = when (phase) {
                 AssistantPhase.IDLE -> baseRadius * breath
+                AssistantPhase.STARTING -> baseRadius * (0.96f + (breath - 1f) * 0.4f)
                 AssistantPhase.LISTENING -> baseRadius * (0.95f + smoothMicLevel * 0.24f)
                 AssistantPhase.TRANSCRIBING -> baseRadius * (0.97f + (breath - 1f) * 0.45f)
                 AssistantPhase.THINKING -> baseRadius * 0.99f
@@ -520,6 +523,18 @@ fun AyraOrb(
                         color = AyraCyanHighlight.copy(alpha = 0.85f),
                         startAngle = orbitAngle * 1.4f,
                         sweepAngle = 210f,
+                        useCenter = false,
+                        topLeft = Offset(center.x - outerRingR, center.y - outerRingR),
+                        size = Size(outerRingR * 2f, outerRingR * 2f),
+                        style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+
+                AssistantPhase.STARTING -> {
+                    drawArc(
+                        color = AyraCyanHighlight.copy(alpha = 0.85f),
+                        startAngle = orbitAngle * 1.2f,
+                        sweepAngle = 150f,
                         useCenter = false,
                         topLeft = Offset(center.x - outerRingR, center.y - outerRingR),
                         size = Size(outerRingR * 2f, outerRingR * 2f),

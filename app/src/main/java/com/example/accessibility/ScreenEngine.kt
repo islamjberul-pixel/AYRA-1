@@ -46,7 +46,10 @@ sealed interface ScreenReadResult {
 
 sealed interface ScreenActionResult {
     data class Success(val message: String) : ScreenActionResult
-    data class Failed(val reason: String) : ScreenActionResult
+    data class Failed(
+        val reason: String,
+        val ambiguousCandidates: List<String> = emptyList()
+    ) : ScreenActionResult
 }
 
 data class ScreenChangeSignal(

@@ -31,6 +31,7 @@ import com.example.notification.NotificationBridge
 import com.example.overlay.FloatingOrbService
 import com.example.permissions.PermissionItemState
 import com.example.permissions.PermissionKind
+import com.example.security.SharedAiProvider
 import com.example.session.AssistantSessionSnapshot
 import com.example.session.FileMetadataInfo
 import com.example.session.MissingPermissionPrompt
@@ -38,6 +39,7 @@ import com.example.session.PendingAttachment
 import com.example.session.VoiceCloneUiState
 import com.example.data.repository.TtsProviderType
 import com.example.session.PendingMediaRequest
+import com.example.system.ShizukuDiagnosticsState
 import com.example.voice.AmbientWakeState
 import com.example.voice.AudioDiagnosticSnapshot
 import com.example.voice.CartesiaStatus
@@ -93,6 +95,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val optionalKeyMasked: StateFlow<String> = coordinator.optionalKeyMasked
     val cartesiaKeyMasked: StateFlow<String> = coordinator.cartesiaKeyMasked
     val elevenLabsKeyMasked: StateFlow<String> = coordinator.elevenLabsKeyMasked
+    val apiGroupMaskedKeys: StateFlow<Map<Int, Map<SharedAiProvider, String>>> = coordinator.apiGroupMaskedKeys
     val ambientWakeState: StateFlow<AmbientWakeState> = coordinator.ambientWakeState
     val callCapabilities: StateFlow<CallControlCapabilities> = coordinator.callCapabilities
     val isOrbRunning: StateFlow<Boolean> = FloatingOrbService.isRunning
@@ -113,6 +116,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val actionTimelineEvents: StateFlow<List<ActionTimelineEntity>> = coordinator.actionTimelineEvents
     val voiceMessageDraftState: StateFlow<VoiceMessageDraftState> = coordinator.voiceMessageDraftState
     val systemHealthReport: StateFlow<SystemHealthReport?> = coordinator.systemHealthReport
+    val shizukuStatus: StateFlow<ShizukuDiagnosticsState> = coordinator.shizukuStatus
 
     init {
         coordinator.initializeOnce()
@@ -212,6 +216,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addManualMemory(content: String, category: String) = coordinator.addManualMemory(content, category)
     fun deleteMemory(id: String) = coordinator.deleteMemory(id)
     fun clearConversationHistory() = coordinator.clearConversationHistory()
+    fun clearAllMemories() = coordinator.clearAllMemories()
+    fun clearActionHistoryAndDiagnostics() = coordinator.clearActionHistoryAndDiagnostics()
+    fun clearFeedbackLearningData() = coordinator.clearFeedbackLearningData()
 
     fun setFloatingOrbEnabled(enabled: Boolean): Boolean {
         coordinator.scopeSetFloatingOrb(enabled)
@@ -332,6 +339,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun disconnectBackupOpenRouterApi() =
         coordinator.disconnectBackupOpenRouterApi()
+
+    fun addApiKeyGroup() = coordinator.addApiKeyGroup()
+    fun activateApiKeyGroup(groupId: Int) = coordinator.activateApiKeyGroup(groupId)
+    fun updateGroupProviderEnabled(groupId: Int, provider: SharedAiProvider, enabled: Boolean) =
+        coordinator.updateGroupProviderEnabled(groupId, provider, enabled)
+    fun saveGroupProviderKeyOnly(groupId: Int, provider: SharedAiProvider, rawKey: String) =
+        coordinator.saveGroupProviderKeyOnly(groupId, provider, rawKey)
+    fun connectGroupProviderApi(groupId: Int, provider: SharedAiProvider, rawKey: String) =
+        coordinator.connectGroupProviderApi(groupId, provider, rawKey)
+    fun testGroupProviderConnection(groupId: Int, provider: SharedAiProvider) =
+        coordinator.testGroupProviderConnection(groupId, provider)
+    fun refreshGroupProviderModels(groupId: Int, provider: SharedAiProvider) =
+        coordinator.refreshGroupProviderModels(groupId, provider)
+    fun selectGroupProviderModel(groupId: Int, provider: SharedAiProvider, modelId: String, paidApproved: Boolean = false) =
+        coordinator.selectGroupProviderModel(groupId, provider, modelId, paidApproved)
+    fun updateGroupOpenRouterPaidSwitchApproved(groupId: Int, approved: Boolean) =
+        coordinator.updateGroupOpenRouterPaidSwitchApproved(groupId, approved)
+    fun disconnectGroupProviderApi(groupId: Int, provider: SharedAiProvider) =
+        coordinator.disconnectGroupProviderApi(groupId, provider)
+    fun updateScreenVisionCloudConsent(granted: Boolean) = coordinator.updateScreenVisionCloudConsent(granted)
+    fun updateShizukuModuleEnabled(enabled: Boolean) = coordinator.updateShizukuModuleEnabled(enabled)
+    fun openShizukuApp() = coordinator.openShizukuApp()
     fun updateSilentModeEnabled(enabled: Boolean) = coordinator.updateSilentModeEnabled(enabled)
     fun updateProactiveScreenAwareness(enabled: Boolean) = coordinator.updateProactiveScreenAwareness(enabled)
     fun updateAmbientListeningEnabled(enabled: Boolean) = coordinator.updateAmbientListeningEnabled(enabled)
