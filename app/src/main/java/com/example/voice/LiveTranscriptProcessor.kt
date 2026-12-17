@@ -52,6 +52,13 @@ object LiveTranscriptProcessor {
         return out.replace(MULTISPACE_REGEX, " ").trim()
     }
 
+    private val BENGALI_REDUPLICATED_WORDS = setOf(
+        "না", "হ্যাঁ", "এক", "ধীরে", "আস্তে", "বার", "কখন", "কার", "কে",
+        "কী", "কি", "ভালো", "ছোট", "বড়", "বড়", "সাথে", "পাশে", "মাঝে",
+        "উপরে", "নিচে", "ভেতরে", "বাইরে", "দিন", "রাত", "ফিরে", "ঘুরে",
+        "হয়ে", "হয়ে", "করে", "বলে", "চলে"
+    )
+
     fun deduplicateWordsAndPhrases(raw: String): String {
         val collapsed = raw.replace(MULTISPACE_REGEX, " ").trim()
         if (collapsed.isBlank()) return ""
@@ -59,7 +66,11 @@ object LiveTranscriptProcessor {
         val deduped = ArrayList<String>(words.size)
         for (word in words) {
             val prev = deduped.lastOrNull()
-            if (prev == null || !prev.equals(word, ignoreCase = true)) {
+            val prevPrev = if (deduped.size >= 2) deduped[deduped.size - 2] else null
+            val isSameAsPrev = prev != null && prev.equals(word, ignoreCase = true)
+            val allowPair = word.lowercase() in BENGALI_REDUPLICATED_WORDS &&
+                (prevPrev == null || !prevPrev.equals(word, ignoreCase = true))
+            if (!isSameAsPrev || allowPair) {
                 deduped.add(word)
             }
         }

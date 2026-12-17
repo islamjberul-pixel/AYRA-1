@@ -416,9 +416,10 @@ class GroqClient(
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val msg = mapHttpError(resp.code, raw, apiKey, "Groq Whisper ট্রান্সক্রিপশন ব্যর্থ ($whisperModel)")
-                        lastError = IllegalStateException(msg)
+                        val err = IllegalStateException(msg)
+                        lastError = err
                         if (resp.code == 401 || resp.code == 403) {
-                            return@withContext Result.failure(lastError!!)
+                            return@withContext Result.failure(err)
                         }
                     } else {
                         val transcript = parseWhisperTranscriptionJson(raw)

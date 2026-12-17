@@ -254,10 +254,10 @@ class OpenAiCompatibleProviderClient(
                         )
                     )
                 } else {
-                    lastErr = probe.exceptionOrNull()
-                    val cat = (lastErr as? DedicatedProviderHttpException)?.category
-                    if (cat == ProviderFailureCategory.AUTH_OR_KEY) {
-                        return@withContext Result.failure(lastErr!!)
+                    val err = probe.exceptionOrNull()
+                    lastErr = err
+                    if (err is DedicatedProviderHttpException && err.category == ProviderFailureCategory.AUTH_OR_KEY) {
+                        return@withContext Result.failure(err)
                     }
                 }
             }

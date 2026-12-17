@@ -23,6 +23,7 @@ enum class MicOwner {
 object SharedMicSessionController {
 
     private val mutex = Mutex()
+    private val ownerLock = Any()
     private val _activeOwner = MutableStateFlow(MicOwner.NONE)
     val activeOwner: StateFlow<MicOwner> = _activeOwner.asStateFlow()
 
@@ -40,7 +41,7 @@ object SharedMicSessionController {
         preemptLowerPriority: Boolean = true
     ): Boolean = mutex.withLock {
         if (requester == MicOwner.NONE) return@withLock false
-        val current = _activeOwner.value
+        val current = synchronized(ownerLock) { _activeOwner.value }
         if (current == requester) return@withLock true
         if (current != MicOwner.NONE) {
             if (!preemptLowerPriority && !canPreempt(requester, current)) {
@@ -51,23 +52,31 @@ object SharedMicSessionController {
                 runCatching { hook.invoke() }
             }
         }
-        _activeOwner.value = requester
+        synchronized(ownerLock) {
+            _activeOwner.value = requester
+        }
         true
     }
 
     suspend fun release(owner: MicOwner) = mutex.withLock {
-        if (_activeOwner.value == owner) {
-            _activeOwner.value = MicOwner.NONE
+        synchronized(ownerLock) {
+            if (_activeOwner.value == owner) {
+                _activeOwner.value = MicOwner.NONE
+            }
         }
     }
 
     fun releaseImmediateIfOwner(owner: MicOwner) {
-        if (_activeOwner.value == owner) {
-            _activeOwner.value = MicOwner.NONE
+        synchronized(ownerLock) {
+            if (_activeOwner.value == owner) {
+                _activeOwner.value = MicOwner.NONE
+            }
         }
     }
 
-    fun isOwnedBy(owner: MicOwner): Boolean = _activeOwner.value == owner
+    fun isOwnedBy(owner: MicOwner): Boolean = synchronized(ownerLock) {
+        _activeOwner.value == owner
+    }
 
     fun canPreempt(requester: MicOwner, current: MicOwner): Boolean {
         return priorityOf(requester) >= priorityOf(current)

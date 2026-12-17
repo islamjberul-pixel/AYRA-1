@@ -552,7 +552,7 @@ class CartesiaTtsClient(
         return (listOfNotNull(
             requestedModelId.trim().takeIf { it.isNotBlank() },
             activeTtsModelId.trim().takeIf { it.isNotBlank() }
-        ) + detected + listOf("sonic-3", "sonic-2")).distinct()
+        ) + detected + listOf("sonic-3", "sonic-2", "sonic-multilingual")).distinct()
     }
 
     suspend fun verifyVoiceById(voiceId: String): Result<CartesiaVoiceInfo> = withContext(Dispatchers.IO) {
@@ -726,11 +726,20 @@ class CartesiaTtsClient(
         )
         activeLipSyncTracker = tracker
 
+        var trackStarted = false
         try {
-            track.play()
+            // Defer track.play() until pre-buffer threshold or chunk completion prevents M3 initial underrun pops
             tracker.start()
             val models = resolveCandidateModels(ttsModelId)
             var lastSuccessModel = models.first()
+            var prebufferedBytes = 0
+            val onBytesReadyForPlayback: (Int) -> Unit = { byteCount ->
+                prebufferedBytes += byteCount
+                if (!trackStarted && prebufferedBytes >= PREBUFFER_START_BYTES && !stopRequested && playbackEpoch.get() == sessionEpoch) {
+                    track.play()
+                    trackStarted = true
+                }
+            }
 
             if (chunks.size == 1) {
                 streamFirstChunkDirectly(
@@ -742,8 +751,13 @@ class CartesiaTtsClient(
                     apiKey = apiKey,
                     track = track,
                     tracker = tracker,
-                    expectedEpoch = sessionEpoch
+                    expectedEpoch = sessionEpoch,
+                    onBytesWritten = onBytesReadyForPlayback
                 ).onSuccess { lastSuccessModel = it }.getOrThrow()
+                if (!trackStarted && prebufferedBytes > 0 && !stopRequested && playbackEpoch.get() == sessionEpoch) {
+                    track.play()
+                    trackStarted = true
+                }
             } else {
                 // 2-Stage Pipeline: stream chunk 0 immediately for ultra-low start latency
                 // while concurrently pre-fetching chunks 1..N into a bounded Channel(2) with retry.
@@ -780,8 +794,13 @@ class CartesiaTtsClient(
                             apiKey = apiKey,
                             track = track,
                             tracker = tracker,
-                            expectedEpoch = sessionEpoch
+                            expectedEpoch = sessionEpoch,
+                            onBytesWritten = onBytesReadyForPlayback
                         ).onSuccess { lastSuccessModel = it }.getOrThrow()
+                        if (!trackStarted && prebufferedBytes > 0 && !stopRequested && playbackEpoch.get() == sessionEpoch) {
+                            track.play()
+                            trackStarted = true
+                        }
 
                         for (prefetchedRes in prefetchChannel) {
                             if (stopRequested || playbackEpoch.get() != sessionEpoch || !currentCoroutineContext().isActive) {
@@ -802,20 +821,22 @@ class CartesiaTtsClient(
                 }
             }
 
-            if (!stopRequested) {
-                tracker.awaitDrainAndStop()
-                runCatching {
-                    track.stop()
-                }
-                activeTtsModelId = lastSuccessModel
-                _status.value = CartesiaStatus.Connected(
-                    voiceName = (_status.value as? CartesiaStatus.Connected)?.voiceName ?: "Cartesia Sonic",
-                    voiceId = cleanVoiceId,
-                    ttsModelId = lastSuccessModel,
-                    isCustom = isCustomVoice,
-                    testedAtMs = (_status.value as? CartesiaStatus.Connected)?.testedAtMs
-                )
+            if (stopRequested || playbackEpoch.get() != sessionEpoch || !currentCoroutineContext().isActive) {
+                return@withContext Result.failure(CancellationException("Cartesia speech interrupted by user"))
             }
+
+            if (trackStarted) {
+                tracker.awaitDrainAndStop()
+                runCatching { track.stop() }
+            }
+            activeTtsModelId = lastSuccessModel
+            _status.value = CartesiaStatus.Connected(
+                voiceName = (_status.value as? CartesiaStatus.Connected)?.voiceName ?: "Cartesia Sonic",
+                voiceId = cleanVoiceId,
+                ttsModelId = lastSuccessModel,
+                isCustom = isCustomVoice,
+                testedAtMs = (_status.value as? CartesiaStatus.Connected)?.testedAtMs
+            )
             Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
@@ -841,7 +862,8 @@ class CartesiaTtsClient(
         apiKey: String,
         track: AudioTrack,
         tracker: PlaybackLipSyncTracker,
-        expectedEpoch: Long
+        expectedEpoch: Long,
+        onBytesWritten: (Int) -> Unit = {}
     ): Result<String> {
         var lastErr: Throwable? = null
         for (modelId in models) {
@@ -857,10 +879,12 @@ class CartesiaTtsClient(
                 apiKey = apiKey,
                 track = track,
                 tracker = tracker,
-                expectedEpoch = expectedEpoch
+                expectedEpoch = expectedEpoch,
+                onBytesWritten = onBytesWritten
             )
             if (sseRes.isSuccess) return Result.success(modelId)
             lastErr = sseRes.exceptionOrNull()
+            if (lastErr is CancellationException) throw lastErr
             val msg = lastErr?.message.orEmpty()
             if ("HTTP 401" in msg || "HTTP 403" in msg) {
                 return Result.failure(lastErr!!)
@@ -875,7 +899,8 @@ class CartesiaTtsClient(
             apiKey = apiKey,
             track = track,
             tracker = tracker,
-            expectedEpoch = expectedEpoch
+            expectedEpoch = expectedEpoch,
+            onBytesWritten = onBytesWritten
         )
         return bytesRes.map { models.first() }
             .recoverCatching { throw (lastErr ?: it) }
@@ -942,8 +967,10 @@ class CartesiaTtsClient(
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        return runCatching {
-            client.newCall(request).execute().use { response ->
+        val call = client.newCall(request)
+        activeCall = call
+        return try {
+            call.execute().use { response ->
                 if (!response.isSuccessful) {
                     throw IllegalStateException(mapHttpError(response.code, "Cartesia অডিও তৈরি ব্যর্থ"))
                 }
@@ -953,8 +980,12 @@ class CartesiaTtsClient(
                 if (offset >= wavBytes.size) {
                     throw IllegalStateException("অকার্যকর WAV অডিও ডেটা।")
                 }
-                wavBytes.copyOfRange(offset, wavBytes.size)
+                Result.success(wavBytes.copyOfRange(offset, wavBytes.size))
             }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            if (activeCall === call) activeCall = null
         }
     }
 
@@ -989,7 +1020,8 @@ class CartesiaTtsClient(
         apiKey: String,
         track: AudioTrack,
         tracker: PlaybackLipSyncTracker,
-        expectedEpoch: Long
+        expectedEpoch: Long,
+        onBytesWritten: (Int) -> Unit = {}
     ): Result<Unit> {
         val payload = buildTtsJsonPayload(
             chunk = chunk,
@@ -1021,27 +1053,60 @@ class CartesiaTtsClient(
                     ?: return Result.failure(IllegalStateException("Cartesia SSE স্ট্রিম খালি।"))
 
                 var receivedAudioBytes = 0
+                var firstChunkFadedIn = false
+                var leftoverOddByte: Byte? = null
                 stream.bufferedReader().use { reader ->
                     while (!stopRequested && playbackEpoch.get() == expectedEpoch && currentCoroutineContext().isActive) {
                         val line = reader.readLine() ?: break
                         if (!line.startsWith("data:")) continue
+                        val sseErr = extractSseErrorMessage(line)
+                        if (!sseErr.isNullOrBlank()) {
+                            return Result.failure(IllegalStateException("Cartesia SSE ত্রুটি: $sseErr"))
+                        }
                         val b64 = extractSseAudioBase64(line)
                         if (!b64.isNullOrBlank()) {
-                            val pcm = Base64.decode(b64, Base64.DEFAULT)
-                            if (pcm.isNotEmpty() && !stopRequested && playbackEpoch.get() == expectedEpoch) {
-                                receivedAudioBytes += pcm.size
-                                tracker.registerPcmChunk(pcm)
-                                writePcmToAudioTrack(track, pcm, expectedEpoch)
+                            val rawPcm = Base64.decode(b64, Base64.DEFAULT)
+                            if (rawPcm.isNotEmpty() && !stopRequested && playbackEpoch.get() == expectedEpoch) {
+                                val combined = if (leftoverOddByte != null) {
+                                    ByteArray(rawPcm.size + 1).apply {
+                                        this[0] = leftoverOddByte!!
+                                        System.arraycopy(rawPcm, 0, this, 1, rawPcm.size)
+                                        leftoverOddByte = null
+                                    }
+                                } else {
+                                    rawPcm
+                                }
+                                val alignedLen = if (combined.size % 2 == 1) {
+                                    leftoverOddByte = combined[combined.lastIndex]
+                                    combined.size - 1
+                                } else {
+                                    combined.size
+                                }
+                                if (alignedLen > 0) {
+                                    val aligned = if (alignedLen == combined.size) combined else combined.copyOf(alignedLen)
+                                    if (!firstChunkFadedIn) {
+                                        applyLinearFadeIn(aligned)
+                                        firstChunkFadedIn = true
+                                    }
+                                    receivedAudioBytes += aligned.size
+                                    tracker.registerPcmChunk(aligned)
+                                    writePcmToAudioTrack(track, aligned, expectedEpoch)
+                                    onBytesWritten(aligned.size)
+                                }
                             }
                         }
                     }
                 }
-                if (receivedAudioBytes == 0 && !stopRequested && playbackEpoch.get() == expectedEpoch) {
+                if (stopRequested || playbackEpoch.get() != expectedEpoch || !currentCoroutineContext().isActive) {
+                    Result.failure(CancellationException("Cartesia speech interrupted by user"))
+                } else if (receivedAudioBytes == 0) {
                     Result.failure(IllegalStateException("Cartesia SSE কোনো অডিও চাঙ্ক পাঠায়নি।"))
                 } else {
                     Result.success(Unit)
                 }
             }
+        } catch (ce: CancellationException) {
+            Result.failure(ce)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -1058,7 +1123,8 @@ class CartesiaTtsClient(
         apiKey: String,
         track: AudioTrack,
         tracker: PlaybackLipSyncTracker,
-        expectedEpoch: Long
+        expectedEpoch: Long,
+        onBytesWritten: (Int) -> Unit = {}
     ): Result<Unit> {
         val payload = buildTtsJsonPayload(
             chunk = chunk,
@@ -1091,6 +1157,7 @@ class CartesiaTtsClient(
                     return Result.failure(IllegalStateException("অকার্যকর WAV অডিও ডেটা।"))
                 }
                 var cursor = pcmOffset
+                var fadedIn = false
                 val step = 2400 // ~50ms slices at 24kHz mono 16-bit for crisp lip-sync granularity
                 while (cursor < wavBytes.size &&
                     !stopRequested &&
@@ -1099,12 +1166,23 @@ class CartesiaTtsClient(
                 ) {
                     val end = minOf(cursor + step, wavBytes.size)
                     val slice = wavBytes.copyOfRange(cursor, end)
+                    if (!fadedIn && slice.size >= 2) {
+                        applyLinearFadeIn(slice)
+                        fadedIn = true
+                    }
                     tracker.registerPcmChunk(slice)
                     writePcmToAudioTrack(track, slice, expectedEpoch)
+                    onBytesWritten(slice.size)
                     cursor = end
                 }
-                Result.success(Unit)
+                if (stopRequested || playbackEpoch.get() != expectedEpoch || !currentCoroutineContext().isActive) {
+                    Result.failure(CancellationException("Cartesia speech interrupted by user"))
+                } else {
+                    Result.success(Unit)
+                }
             }
+        } catch (ce: CancellationException) {
+            Result.failure(ce)
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
@@ -1164,7 +1242,16 @@ class CartesiaTtsClient(
             val written = runCatching {
                 track.write(pcm, offset, pcm.size - offset)
             }.getOrDefault(-1)
-            if (written <= 0) break
+            if (written < 0) {
+                if (!stopRequested && playbackEpoch.get() == expectedEpoch) {
+                    throw IllegalStateException("AudioTrack প্লেব্যাক write ব্যর্থ ($written)")
+                }
+                break
+            }
+            if (written == 0) {
+                Thread.sleep(10L)
+                continue
+            }
             offset += written
         }
     }
@@ -1218,8 +1305,26 @@ class CartesiaTtsClient(
         return trackPlaying || mpPlaying
     }
 
+    private val speechFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> stopPlayback()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                activeAudioTrack?.let { runCatching { it.pause() } }
+                activeMediaPlayer?.let { runCatching { if (it.isPlaying) it.pause() } }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> setPlaybackDucked(true)
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                setPlaybackDucked(false)
+                activeAudioTrack?.let { runCatching { it.play() } }
+                activeMediaPlayer?.let { runCatching { if (!it.isPlaying) it.start() } }
+            }
+        }
+    }
+
     private fun requestSpeechAudioFocus(): Boolean {
         val am = audioManager ?: return true
+        // Abandon any previous AudioFocusRequest before requesting a new one (L1)
+        abandonSpeechAudioFocus()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(
@@ -1228,20 +1333,14 @@ class CartesiaTtsClient(
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
-                .setOnAudioFocusChangeListener { change ->
-                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                    ) {
-                        stopPlayback()
-                    }
-                }
+                .setOnAudioFocusChangeListener(speechFocusListener)
                 .build()
             activeFocusRequest = req
             am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } else {
             @Suppress("DEPRECATION")
             am.requestAudioFocus(
-                null,
+                speechFocusListener,
                 AudioManager.STREAM_MUSIC,
                 AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
             ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -1257,7 +1356,7 @@ class CartesiaTtsClient(
             activeFocusRequest = null
         } else {
             @Suppress("DEPRECATION")
-            am.abandonAudioFocus(null)
+            am.abandonAudioFocus(speechFocusListener)
         }
     }
 
@@ -1427,6 +1526,38 @@ class CartesiaTtsClient(
                     put("volume", 1.0)
                 })
             }.toString()
+        }
+
+        private const val PREBUFFER_START_BYTES = 4800
+
+        /**
+         * Applies a gentle ~5ms linear fade-in ramp at PCM-16 start to avoid speaker click/pop (M4).
+         */
+        fun applyLinearFadeIn(pcmBytes: ByteArray, rampSamples: Int = 120) {
+            val totalSamples = pcmBytes.size / 2
+            val n = minOf(rampSamples, totalSamples)
+            if (n <= 1) return
+            for (s in 0 until n) {
+                val idx = s * 2
+                val lo = pcmBytes[idx].toInt() and 0xFF
+                val hi = pcmBytes[idx + 1].toInt()
+                val rawSample = ((hi shl 8) or lo).toShort().toInt()
+                val gain = s.toFloat() / n.toFloat()
+                val faded = (rawSample * gain).toInt().coerceIn(-32768, 32767)
+                pcmBytes[idx] = (faded and 0xFF).toByte()
+                pcmBytes[idx + 1] = ((faded shr 8) and 0xFF).toByte()
+            }
+        }
+
+        fun extractSseErrorMessage(sseLine: String): String? {
+            val raw = sseLine.removePrefix("data:").trim()
+            if (raw.isBlank() || !raw.startsWith("{")) return null
+            val typeMatch = Regex("\"type\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.getOrNull(1)
+            if (typeMatch != "error") return null
+            return runCatching {
+                val obj = JSONObject(raw)
+                obj.optString("error").ifBlank { obj.optString("message") }.ifBlank { "অডিও স্ট্রিম ত্রুটি" }
+            }.getOrDefault("অডিও স্ট্রিম ত্রুটি")
         }
 
         fun extractSseAudioBase64(sseLine: String): String? {

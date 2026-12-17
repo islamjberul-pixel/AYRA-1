@@ -2009,12 +2009,27 @@ class AIEngine(
         onSentenceReady: suspend (String) -> Unit
     ): DualAiStreamResult {
         val backupReady = isBackupOpenRouterReady(settings)
+        var primaryEmitted = false
         val res = arbitrationController.arbitrateStreamingTurn(
             hasBackupReady = backupReady,
             preferBackupAi = preferBackupAi,
             actionId = actionId,
+            hasEmittedOutput = { primaryEmitted },
             runPrimary = {
-                streamConversationalReply(userText, history, memories, settings, onPartialDisplay, onSentenceReady)
+                streamConversationalReply(
+                    userText = userText,
+                    history = history,
+                    memories = memories,
+                    settings = settings,
+                    onPartialDisplay = { partial ->
+                        if (partial.isNotEmpty()) primaryEmitted = true
+                        onPartialDisplay(partial)
+                    },
+                    onSentenceReady = { sentence ->
+                        if (sentence.isNotBlank()) primaryEmitted = true
+                        onSentenceReady(sentence)
+                    }
+                )
             },
             runBackup = {
                 streamBackupOpenRouterReply(userText, history, memories, settings, onPartialDisplay, onSentenceReady)

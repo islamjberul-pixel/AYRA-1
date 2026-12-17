@@ -179,6 +179,25 @@ class VoiceEngine(
     private var firstAudioReportedForTurn: Boolean = false
 
     private var nativeTtsFocusRequest: AudioFocusRequest? = null
+    private val nativeTtsFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                setPlaybackDucked(false)
+                runCatching { tts?.stop() }
+                abandonNativeTtsAudioFocus()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                setPlaybackDucked(false)
+                runCatching { tts?.stop() }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                setPlaybackDucked(true)
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                setPlaybackDucked(false)
+            }
+        }
+    }
     private val audioManager: AudioManager?
         get() = runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
 
@@ -199,6 +218,7 @@ class VoiceEngine(
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build()
                     )
+                    .setOnAudioFocusChangeListener(nativeTtsFocusListener)
                     .setAcceptsDelayedFocusGain(false)
                     .build()
             }
@@ -206,7 +226,7 @@ class VoiceEngine(
         } else {
             @Suppress("DEPRECATION")
             runCatching {
-                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                am.requestAudioFocus(nativeTtsFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             }
         }
     }
@@ -217,7 +237,7 @@ class VoiceEngine(
             nativeTtsFocusRequest?.let { req -> runCatching { am.abandonAudioFocusRequest(req) } }
         } else {
             @Suppress("DEPRECATION")
-            runCatching { am.abandonAudioFocus(null) }
+            runCatching { am.abandonAudioFocus(nativeTtsFocusListener) }
         }
     }
 
@@ -463,8 +483,8 @@ class VoiceEngine(
             onRecognitionEnded?.invoke()
             return
         }
-        if (envCheck.osMicPrivacyBlocked) {
-            val msg = "ডিভাইসের Mic Privacy Toggle / Mute চালু থাকায় মাইক্রোফোন বন্ধ আছে।"
+        if (AudioSessionDiagnostics.isOsSensorPrivacyToggleBlocked(context)) {
+            val msg = "ডিভাইসের Mic Privacy Toggle চালু থাকায় মাইক্রোফোন বন্ধ আছে।"
             lastRecognitionError = msg
             lastRecognitionErrorCategory = AudioErrorCategory.OS_PRIVACY_BLOCKED
             AudioSessionDiagnostics.recordError(AudioErrorCategory.OS_PRIVACY_BLOCKED, msg)
@@ -601,8 +621,11 @@ class VoiceEngine(
                 isRecognitionActive = false
                 recognizerNeedsFreshCreate = true
                 destroyBrokenRecognizer()
+                SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
                 val msg = "মাইক্রোফোন সিস্টেম সাড়া দিচ্ছে না। আবার চেষ্টা করো।"
                 lastRecognitionError = msg
+                lastRecognitionErrorCategory = AudioErrorCategory.TRANSIENT_RECOVERABLE
+                AudioSessionDiagnostics.recordError(AudioErrorCategory.TRANSIENT_RECOVERABLE, msg)
                 _state.value = VoiceUiState.Error(msg)
                 sessionState?.setError(msg)
                 onRecognitionEnded?.invoke()
@@ -624,13 +647,16 @@ class VoiceEngine(
                         SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
                         _state.value = VoiceUiState.Idle
                         if (salvaged.length >= 2) {
+                            lastRecognitionErrorCategory = AudioErrorCategory.NONE
                             sessionState?.finalizeTranscript(salvaged, scheduleHoldClear = true)
                             sessionState?.setIdle()
-                            onRecognitionEnded?.invoke()
                             onFinalSpeechResult?.invoke(salvaged, detectLanguage(salvaged))
+                            onRecognitionEnded?.invoke()
                         } else {
                             val msg = "ভয়েস রেজাল্ট পাওয়া যায়নি, আবার বলো।"
                             lastRecognitionError = msg
+                            lastRecognitionErrorCategory = AudioErrorCategory.TRANSIENT_RECOVERABLE
+                            AudioSessionDiagnostics.recordError(AudioErrorCategory.TRANSIENT_RECOVERABLE, msg)
                             _state.value = VoiceUiState.Error(msg)
                             sessionState?.setError(msg)
                             onRecognitionEnded?.invoke()
@@ -696,7 +722,7 @@ class VoiceEngine(
         val cleanText = sanitizeSpeechText(text)
         if (cleanText.isBlank()) return
         val maxWaitMs = (cleanText.length * 140L).coerceIn(6000L, 45_000L)
-        withTimeoutOrNull(maxWaitMs) {
+        val finished = withTimeoutOrNull(maxWaitMs) {
             suspendCancellableCoroutine<Unit> { cont ->
                 speak(
                     text = cleanText,
@@ -716,6 +742,10 @@ class VoiceEngine(
                     }
                 )
             }
+        } != null
+        if (!finished) {
+            Log.w(TAG, "speakAndAwait timed out after ${maxWaitMs}ms; stopping lingering TTS")
+            stopSpeaking()
         }
     }
 
@@ -803,6 +833,9 @@ class VoiceEngine(
                                 sessionState?.setIdle()
                                 onComplete?.invoke()
                                 return@launch
+                            } else {
+                                val elErr = elRes.exceptionOrNull()
+                                if (elErr is CancellationException) throw elErr
                             }
                         }
                     } else if (ttsChoice == TtsProviderType.CARTESIA && cartesiaClient.isConfigured()) {
@@ -848,6 +881,9 @@ class VoiceEngine(
                                 sessionState?.setIdle()
                                 onComplete?.invoke()
                                 return@launch
+                            } else {
+                                val cartErr = streamRes.exceptionOrNull()
+                                if (cartErr is CancellationException) throw cartErr
                             }
                         }
                     }
@@ -970,7 +1006,8 @@ class VoiceEngine(
             var openTrack: AudioTrack? = null
             var nativeFirstSentence = true
             val pendingNativeUtterances = mutableListOf<CompletableDeferred<Unit>>()
-            val spokenSentenceKeys = HashSet<String>()
+            var lastSpokenStreamKey = ""
+            var cartesiaChunkRetriedOnce = false
 
             try {
                 if (preferredTtsProvider == TtsProviderType.ELEVENLABS &&
@@ -999,7 +1036,9 @@ class VoiceEngine(
                     val clean = sanitizeSpeechText(rawSentence)
                     if (clean.isBlank()) continue
                     val dedupKey = clean.lowercase()
-                    if (!spokenSentenceKeys.add(dedupKey)) continue
+                    // Suppress immediate back-to-back duplicate flush without dropping valid repeated sentences later (L2)
+                    if (dedupKey == lastSpokenStreamKey) continue
+                    lastSpokenStreamKey = dedupKey
                     val preview = clean.take(80)
 
                     var spokenViaRemote = false
@@ -1029,46 +1068,57 @@ class VoiceEngine(
                     }
 
                     if (!spokenViaRemote && cartesiaAvailable && resolvedCartesiaId.isNotBlank()) {
-                        if (openTrack == null) {
-                            openTrack = cartesiaClient.beginStreamingAudioSession(
-                                onEnergyPulse = { energy ->
-                                    markFirstTtsAudioEmitted()
-                                    sessionState?.pulseSpeakingEnergy(energy)
-                                },
-                                onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
-                            )
-                            streamingAudioTrack = openTrack
-                        }
-                        val track = openTrack
-                        if (track != null) {
-                            val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
-                            _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
-                            AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_CARTESIA, "CARTESIA")
-                            sessionState?.setSpeaking(clean, 0.55f)
-                            val chunkRes = cartesiaClient.streamChunkIntoOpenTrack(
-                                track = track,
-                                text = clean,
-                                voiceId = resolvedCartesiaId,
-                                ttsModelId = ttsModelId,
-                                speed = speechSpeed,
-                                languageCode = languageTag,
-                                isCustomVoice = usingCustom,
-                                onEnergyPulse = { energy ->
-                                    markFirstTtsAudioEmitted()
-                                    sessionState?.pulseSpeakingEnergy(energy)
-                                },
-                                onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
-                            )
-                            if (chunkRes.isSuccess) {
-                                spokenViaRemote = true
+                        var attempt = 0
+                        while (!spokenViaRemote && attempt < 2 && streamingSessionEpoch.get() == myEpoch) {
+                            attempt++
+                            if (openTrack == null) {
+                                openTrack = cartesiaClient.beginStreamingAudioSession(
+                                    onEnergyPulse = { energy ->
+                                        markFirstTtsAudioEmitted()
+                                        sessionState?.pulseSpeakingEnergy(energy)
+                                    },
+                                    onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
+                                )
+                                streamingAudioTrack = openTrack
+                            }
+                            val track = openTrack
+                            if (track != null) {
+                                val label = if (usingCustom) "Cartesia ক্লোন ভয়েস" else "Cartesia Sonic ফিমেল"
+                                _state.value = VoiceUiState.Speaking(preview, providerLabel = label)
+                                AudioSessionDiagnostics.recordOutputState(AudioOutputState.SPEAKING_CARTESIA, "CARTESIA")
+                                sessionState?.setSpeaking(clean, 0.55f)
+                                val chunkRes = cartesiaClient.streamChunkIntoOpenTrack(
+                                    track = track,
+                                    text = clean,
+                                    voiceId = resolvedCartesiaId,
+                                    ttsModelId = ttsModelId,
+                                    speed = speechSpeed,
+                                    languageCode = languageTag,
+                                    isCustomVoice = usingCustom,
+                                    onEnergyPulse = { energy ->
+                                        markFirstTtsAudioEmitted()
+                                        sessionState?.pulseSpeakingEnergy(energy)
+                                    },
+                                    onLipSyncFrame = { frame -> sessionState?.pulseLipSyncFrame(frame) }
+                                )
+                                if (chunkRes.isSuccess) {
+                                    spokenViaRemote = true
+                                } else {
+                                    cartesiaClient.finishStreamingAudioSession(openTrack)
+                                    openTrack = null
+                                    streamingAudioTrack = null
+                                    if (!cartesiaChunkRetriedOnce && streamingSessionEpoch.get() == myEpoch) {
+                                        // Allow one fresh-track retry on transient single-chunk glitch (H2)
+                                        cartesiaChunkRetriedOnce = true
+                                    } else {
+                                        cartesiaAvailable = false
+                                        break
+                                    }
+                                }
                             } else {
                                 cartesiaAvailable = false
-                                cartesiaClient.finishStreamingAudioSession(openTrack)
-                                openTrack = null
-                                streamingAudioTrack = null
+                                break
                             }
-                        } else {
-                            cartesiaAvailable = false
                         }
                     }
 
@@ -1125,7 +1175,18 @@ class VoiceEngine(
 
     suspend fun finishStreamingSpeechSession() {
         streamingQueueChannel?.close()
-        streamingConsumerJob?.join()
+        val job = streamingConsumerJob
+        if (job != null) {
+            val completed = withTimeoutOrNull(45_000L) {
+                job.join()
+            } != null
+            if (!completed) {
+                Log.w(TAG, "finishStreamingSpeechSession timed out; cancelling lingering streaming TTS consumer")
+                job.cancel()
+                cartesiaClient.stopPlayback()
+                runCatching { tts?.stop() }
+            }
+        }
         streamingQueueChannel = null
         streamingConsumerJob = null
     }
@@ -1298,13 +1359,15 @@ class VoiceEngine(
                 salvagedPartial.length >= 2
             ) {
                 lastNonBlankPartial = ""
+                lastRecognitionErrorCategory = AudioErrorCategory.NONE
                 SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
                 sessionState?.finalizeTranscript(salvagedPartial, scheduleHoldClear = true)
                 _state.value = VoiceUiState.Idle
                 sessionState?.setIdle()
                 AudioSessionDiagnostics.resetFatalStreak()
+                val lang = detectLanguage(salvagedPartial)
+                onFinalSpeechResult?.invoke(salvagedPartial, lang)
                 onRecognitionEnded?.invoke()
-                onFinalSpeechResult?.invoke(salvagedPartial, detectLanguage(salvagedPartial))
                 return
             }
             if (salvagedPartial.isNotBlank()) {
@@ -1312,7 +1375,9 @@ class VoiceEngine(
             }
 
             SharedMicSessionController.releaseImmediateIfOwner(MicOwner.SPEECH_RECOGNIZER)
-            val privacyBlockedNow = AudioSessionDiagnostics.isOsMicPrivacyBlocked(context)
+            // Treat OS SensorPrivacy toggle strictly as OS_PRIVACY_BLOCKED; software mic mute should stay recoverable
+            // when transient speech timeouts occur unless SensorPrivacy is toggled off (M7).
+            val privacyBlockedNow = AudioSessionDiagnostics.isOsSensorPrivacyToggleBlocked(context)
             val category = classifyRecognitionError(error, privacyBlockedNow)
             lastRecognitionErrorCategory = category
 
@@ -1370,9 +1435,9 @@ class VoiceEngine(
                 sessionState?.finalizeTranscript(best, scheduleHoldClear = true)
                 _state.value = VoiceUiState.Idle
                 sessionState?.setIdle()
-                onRecognitionEnded?.invoke()
                 val lang = detectLanguage(best)
                 onFinalSpeechResult?.invoke(best, lang)
+                onRecognitionEnded?.invoke()
             } else {
                 lastRecognitionErrorCategory = AudioErrorCategory.TRANSIENT_RECOVERABLE
                 val msg = "নীরবতা শনাক্ত, শুনছি..."

@@ -168,18 +168,19 @@ class GeminiClient(
                 .get()
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            NetworkResilience.executeCancellableCall(client, req) { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(
+                    Result.failure(
                         IllegalStateException(mapHttpError(resp.code, body, apiKey, "Gemini মডেল তালিকা লোড ব্যর্থ"))
                     )
+                } else {
+                    Result.success(parseAndFilterModelsJson(body))
                 }
-                Result.success(parseAndFilterModelsJson(body))
             }
         }
 
-    private fun testGenerateContent(apiKey: String, modelId: String): Result<String> {
+    private suspend fun testGenerateContent(apiKey: String, modelId: String): Result<String> {
         val payload = JSONObject().apply {
             put("contents", JSONArray().apply {
                 put(JSONObject().apply {
@@ -203,18 +204,19 @@ class GeminiClient(
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        return NetworkResilience.executeCancellableCall(client, req) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                return Result.failure(
+                Result.failure(
                     IllegalStateException(mapHttpError(resp.code, body, apiKey, "Gemini সংযোগ পরীক্ষা ব্যর্থ ($modelId)"))
                 )
-            }
-            val reply = extractGenerateContentText(body)
-            return if (reply.isNullOrBlank()) {
-                Result.failure(IllegalStateException("Gemini ($modelId) থেকে খালি উত্তর এসেছে।"))
             } else {
-                Result.success(reply)
+                val reply = extractGenerateContentText(body)
+                if (reply.isNullOrBlank()) {
+                    Result.failure(IllegalStateException("Gemini ($modelId) থেকে খালি উত্তর এসেছে।"))
+                } else {
+                    Result.success(reply)
+                }
             }
         }
     }
@@ -306,32 +308,19 @@ class GeminiClient(
 
         var emittedAny = false
         try {
-            client.newCall(streamReq).execute().use { resp ->
+            val outcome = NetworkResilience.executeCancellableCall(client, streamReq) { resp ->
                 if (!resp.isSuccessful) {
                     val errBody = resp.body?.string().orEmpty()
                     if (resp.code == 400 || resp.code == 404) {
-                        // Retry non-streaming compatible request if SSE/system_instruction isn't supported
-                        val fallbackRes = executeGenerateContent(
-                            apiKey = apiKey,
-                            modelId = targetModel,
-                            systemPrompt = systemPrompt,
-                            messages = messages,
-                            bitmap = bitmap,
-                            jsonMode = false,
-                            embedSystemInUserPrompt = true
-                        )
-                        fallbackRes.onSuccess { full ->
-                            if (full.isNotBlank()) onDelta(full)
-                        }
-                        return@withContext fallbackRes
+                        return@executeCancellableCall Result.failure(IllegalStateException("RETRY_NON_STREAM"))
                     }
-                    return@withContext Result.failure(
+                    return@executeCancellableCall Result.failure(
                         IllegalStateException(mapHttpError(resp.code, errBody, apiKey, "Gemini স্ট্রিম ব্যর্থ"))
                     )
                 }
 
                 val stream = resp.body?.byteStream()
-                    ?: return@withContext Result.failure(IllegalStateException("Gemini স্ট্রিম খালি।"))
+                    ?: return@executeCancellableCall Result.failure(IllegalStateException("Gemini স্ট্রিম খালি।"))
 
                 val acc = StringBuilder()
                 stream.bufferedReader().use { reader ->
@@ -352,6 +341,23 @@ class GeminiClient(
                 } else {
                     Result.success(full)
                 }
+            }
+            if (outcome.exceptionOrNull()?.message == "RETRY_NON_STREAM") {
+                val fallbackRes = executeGenerateContent(
+                    apiKey = apiKey,
+                    modelId = targetModel,
+                    systemPrompt = systemPrompt,
+                    messages = messages,
+                    bitmap = bitmap,
+                    jsonMode = false,
+                    embedSystemInUserPrompt = true
+                )
+                fallbackRes.onSuccess { full ->
+                    if (full.isNotBlank()) onDelta(full)
+                }
+                fallbackRes
+            } else {
+                outcome
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -416,18 +422,19 @@ class GeminiClient(
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            NetworkResilience.executeCancellableCall(client, req) { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return@withContext Result.failure(
+                    Result.failure(
                         IllegalStateException(mapHttpError(resp.code, body, apiKey, "Gemini অডিও ট্রান্সক্রিপশন ব্যর্থ"))
                     )
-                }
-                val text = extractGenerateContentText(body)?.trim()
-                if (text.isNullOrBlank()) {
-                    Result.failure(IllegalStateException("অডিও থেকে কোনো স্পষ্ট কথা শনাক্ত হয়নি।"))
                 } else {
-                    Result.success(text)
+                    val text = extractGenerateContentText(body)?.trim()
+                    if (text.isNullOrBlank()) {
+                        Result.failure(IllegalStateException("অডিও থেকে কোনো স্পষ্ট কথা শনাক্ত হয়নি।"))
+                    } else {
+                        Result.success(text)
+                    }
                 }
             }
         } catch (ce: CancellationException) {
@@ -438,7 +445,7 @@ class GeminiClient(
         }
     }
 
-    private fun executeGenerateContent(
+    private suspend fun executeGenerateContent(
         apiKey: String,
         modelId: String,
         systemPrompt: String,
@@ -463,18 +470,19 @@ class GeminiClient(
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
+        return NetworkResilience.executeCancellableCall(client, req) { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                return Result.failure(
+                Result.failure(
                     IllegalStateException(mapHttpError(resp.code, body, apiKey, "Gemini অনুরোধ ব্যর্থ"))
                 )
-            }
-            val text = extractGenerateContentText(body)
-            return if (text.isNullOrBlank()) {
-                Result.failure(IllegalStateException("Gemini থেকে ফাঁকা উত্তর এসেছে।"))
             } else {
-                Result.success(text)
+                val text = extractGenerateContentText(body)
+                if (text.isNullOrBlank()) {
+                    Result.failure(IllegalStateException("Gemini থেকে ফাঁকা উত্তর এসেছে।"))
+                } else {
+                    Result.success(text)
+                }
             }
         }
     }

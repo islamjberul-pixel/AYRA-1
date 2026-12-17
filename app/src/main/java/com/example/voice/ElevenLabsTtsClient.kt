@@ -13,9 +13,11 @@ import com.example.security.ApiProviderKey
 import com.example.security.SecretRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -255,7 +257,7 @@ class ElevenLabsTtsClient(
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -320,7 +322,7 @@ class ElevenLabsTtsClient(
                         if (read <= 0) break
                         val frameBytes = if (leftoverOddByte != null) {
                             val combined = ByteArray(read + 1)
-                            combined[0] = leftoverOddByte!!
+                            combined[0] = leftoverOddByte
                             System.arraycopy(buf, 0, combined, 1, read)
                             leftoverOddByte = null
                             combined
@@ -358,7 +360,11 @@ class ElevenLabsTtsClient(
 
             onEnergyPulse(0f)
             onLipSyncFrame(LipSyncFrame())
-            Result.success(Unit)
+            if (playbackEpoch.get() != myEpoch || !currentCoroutineContext().isActive) {
+                Result.failure(CancellationException("ElevenLabs speech interrupted by user"))
+            } else {
+                Result.success(Unit)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -401,16 +407,39 @@ class ElevenLabsTtsClient(
         abandonPlaybackAudioFocus(focusReq)
     }
 
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> stopPlayback()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                synchronized(lock) { activeTrack }?.let { runCatching { it.pause() } }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> setPlaybackDucked(true)
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                setPlaybackDucked(false)
+                synchronized(lock) { activeTrack }?.let { runCatching { it.play() } }
+            }
+        }
+    }
+
     private fun requestPlaybackAudioFocus(): AudioFocusRequest? {
         val am = runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull() ?: return null
+        val prev = synchronized(lock) {
+            val existing = activeFocusRequest
+            activeFocusRequest = null
+            existing
+        }
+        if (prev != null) {
+            abandonPlaybackAudioFocus(prev)
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
+                .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
             runCatching { am.requestAudioFocus(req) }
             synchronized(lock) { activeFocusRequest = req }
@@ -418,7 +447,7 @@ class ElevenLabsTtsClient(
         } else {
             @Suppress("DEPRECATION")
             runCatching {
-                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                am.requestAudioFocus(focusChangeListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             }
             null
         }
@@ -426,11 +455,14 @@ class ElevenLabsTtsClient(
 
     private fun abandonPlaybackAudioFocus(req: AudioFocusRequest?) {
         val am = runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull() ?: return
+        synchronized(lock) {
+            if (activeFocusRequest === req) activeFocusRequest = null
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && req != null) {
             runCatching { am.abandonAudioFocusRequest(req) }
         } else {
             @Suppress("DEPRECATION")
-            runCatching { am.abandonAudioFocus(null) }
+            runCatching { am.abandonAudioFocus(focusChangeListener) }
         }
     }
 

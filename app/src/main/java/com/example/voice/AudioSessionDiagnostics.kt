@@ -152,26 +152,29 @@ object AudioSessionDiagnostics {
         return _snapshot.value
     }
 
-    fun isOsMicPrivacyBlocked(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val blocked = runCatching {
-                val spm = context.getSystemService(SensorPrivacyManager::class.java)
-                if (spm != null && spm.supportsSensorToggle(SensorPrivacyManager.Sensors.MICROPHONE)) {
-                    // Use documented public reflection/API check without assuming OEM hidden values
-                    val method = spm.javaClass.methods.firstOrNull {
-                        it.name == "isSensorPrivacyEnabled" && it.parameterTypes.size == 2
-                    }
-                    if (method != null) {
-                        method.invoke(spm, 1, SensorPrivacyManager.Sensors.MICROPHONE) as? Boolean ?: false
-                    } else {
-                        false
-                    }
+    fun isOsSensorPrivacyToggleBlocked(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return runCatching {
+            val spm = context.getSystemService(SensorPrivacyManager::class.java)
+            if (spm != null && spm.supportsSensorToggle(SensorPrivacyManager.Sensors.MICROPHONE)) {
+                val method = spm.javaClass.methods.firstOrNull {
+                    it.name == "isSensorPrivacyEnabled" && it.parameterTypes.size == 2
+                }
+                if (method != null) {
+                    method.invoke(spm, 1, SensorPrivacyManager.Sensors.MICROPHONE) as? Boolean ?: false
                 } else {
                     false
                 }
-            }.getOrDefault(false)
-            if (blocked) return true
-        }
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    fun isOsMicPrivacyBlocked(context: Context): Boolean {
+        if (isOsSensorPrivacyToggleBlocked(context)) return true
+        // AudioManager.isMicrophoneMute is software mute; still surface for diagnostics,
+        // while callers distinguish hardware SensorPrivacy toggle vs software mute recovery.
         return runCatching {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             am?.isMicrophoneMute == true

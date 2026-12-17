@@ -427,12 +427,20 @@ class AssistantCoordinator(
             aiEngine.recordTtsStartLatency(firstAudioMs)
         }
         voiceEngine.onRecognitionEnded = {
+            // Fix C3: Always unpause ambient/wake monitor once SpeechRecognizer finishes its turn
+            ambientWakeAudioEngine.resumeAfterRecognition()
             syncAmbientAndWakeWordMonitor(settings.value)
+
             val errState = voiceEngine.state.value
+            val cat = voiceEngine.lastRecognitionErrorCategory
+            val snapNow = sessionState.snapshot.value
+            val isTransientRecovering = errState !is VoiceUiState.Error && (
+                cat == AudioErrorCategory.TRANSIENT_RECOVERABLE ||
+                    snapNow.phase == AssistantPhase.RECOVERING
+                )
+
             if (errState is VoiceUiState.Error) {
                 systemHealthMonitor?.recordError("SpeechRecognizer", errState.message)
-                val cat = voiceEngine.lastRecognitionErrorCategory
-                val snapNow = sessionState.snapshot.value
                 // Root-cause fix: NEVER treat active THINKING or SPEAKING as permanent voice-loop blockers;
                 // maybeResumeVoiceLoopAfterReply() will restart listening right after the active reply finishes.
                 val blockedForever = cat in setOf(
@@ -460,7 +468,7 @@ class AssistantCoordinator(
                         voiceEngine.markRecoveryCycleStarted()
                         sessionState.setRecovering("মাইক্রোফোন পুনরায় চালু হচ্ছে...")
                         scope.launch {
-                            delay(if (cat == AudioErrorCategory.AUDIO_HARDWARE) 35L else 20L)
+                            delay(if (cat == AudioErrorCategory.AUDIO_HARDWARE) 80L else 45L)
                             val latest = sessionState.snapshot.value
                             if (voiceConversationLoopActive &&
                                 !settings.value.silentModeEnabled &&
@@ -471,6 +479,43 @@ class AssistantCoordinator(
                                 !voiceEngine.isCurrentlyListening
                             ) {
                                 startVoiceListeningLoopTurn(forceRestart = true)
+                            }
+                        }
+                    }
+                }
+            } else if (isTransientRecovering &&
+                voiceConversationLoopActive &&
+                !_isThinking.value &&
+                !voiceEngine.isCurrentlySpeaking
+            ) {
+                // Fix C2: Silent idle/no-match/timeout recovery when VoiceUiState stayed Idle
+                val loopInactive = snapNow.shutdownComplete ||
+                    snapNow.phase in setOf(AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) ||
+                    settings.value.silentModeEnabled
+                if (loopInactive) {
+                    voiceConversationLoopActive = false
+                    sessionState.setVoiceConversationActive(false)
+                } else {
+                    consecutiveVoiceLoopErrors++
+                    if (consecutiveVoiceLoopErrors >= 8) {
+                        voiceConversationLoopActive = false
+                        sessionState.setVoiceConversationActive(false)
+                        sessionState.setIdle()
+                    } else {
+                        voiceEngine.markRecoveryCycleStarted()
+                        scope.launch {
+                            val backoffMs = (40L * consecutiveVoiceLoopErrors).coerceAtMost(320L)
+                            delay(backoffMs)
+                            val latest = sessionState.snapshot.value
+                            if (voiceConversationLoopActive &&
+                                !settings.value.silentModeEnabled &&
+                                !latest.shutdownComplete &&
+                                latest.phase !in setOf(AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) &&
+                                !_isThinking.value &&
+                                !voiceEngine.isCurrentlySpeaking &&
+                                !voiceEngine.isCurrentlyListening
+                            ) {
+                                startVoiceListeningLoopTurn(forceRestart = false)
                             }
                         }
                     }
@@ -1829,6 +1874,9 @@ class AssistantCoordinator(
                     )) {
                         StreamingChatResult.Success -> {
                             firebaseManager.reportAiResult(success = true)
+                            // Fix C1: Clear _isThinking & _streamingText BEFORE maybeResumeVoiceLoopAfterReply()!
+                            _isThinking.value = false
+                            _streamingText.value = null
                             if (commandQueue.isNotEmpty()) {
                                 drainCommandQueueIfReady()
                             } else {

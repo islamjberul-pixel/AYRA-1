@@ -712,21 +712,6 @@ class SystemHealthMonitor(
     }
 
     fun buildBatteryOptimizationDirectIntent(): Intent {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            val hasDirectPerm = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasDirectPerm && pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName)) {
-                return Intent(
-                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    android.net.Uri.parse("package:${context.packageName}")
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            }
-        }
         return permissionManager.buildSettingsIntent(PermissionKind.BATTERY_OPTIMIZATION_SETTINGS)
     }
 

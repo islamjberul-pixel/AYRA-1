@@ -1,6 +1,7 @@
 package com.example.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -91,7 +92,9 @@ class AYRAAccessibilityService : AccessibilityService() {
                 val label = listOfNotNull(
                     node.text?.toString()?.trim()?.takeIf { it.isNotBlank() },
                     node.contentDescription?.toString()?.trim()?.takeIf { it.isNotBlank() },
-                    node.hintText?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        node.hintText?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    } else null
                 ).firstOrNull()
 
                 if (node.isEditable) {

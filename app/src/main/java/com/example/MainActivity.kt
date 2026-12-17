@@ -156,6 +156,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        if (!isChangingConfigurations && !FloatingOrbService.isRunning.value) {
+            val app = application as? AYRAAIApplication
+            val st = viewModel.settings.value
+            if (!st.floatingOrbEnabled) {
+                app?.assistantCoordinator?.voiceEngine?.stopListening()
+                app?.assistantCoordinator?.voiceEngine?.stopSpeaking()
+            }
+        }
+        super.onDestroy()
+    }
+
     private fun isVoiceLaunchIntent(intent: Intent?): Boolean {
         if (intent == null) return false
         return intent.action == ACTION_START_VOICE_SESSION ||

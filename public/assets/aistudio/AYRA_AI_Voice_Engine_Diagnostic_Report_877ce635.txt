@@ -1,0 +1,212 @@
+AYRA AI — Voice Engine Technical Diagnostic Report
+
+প্রজেক্ট: AYRA AI (com.aistudio.ayraai.k7m2px), ZIP থেকে সব ১৪৬টি ফাইল ও ৪৮,৭৫৯ লাইন Kotlin/XML/Gradle কোড পরীক্ষা করা হয়েছে। কোনো কোড পরিবর্তন, Build বা APK তৈরি করা হয়নি।
+
+সারসংক্ষেপ
+
+মোট ২০টি সমস্যা পাওয়া গেছে: ৪টি Critical, ৫টি High, ৭টি Medium, ৪টি Low। আপনার বলা ১২টি সমস্যার সবগুলোর কারণ কোডে পাওয়া গেছে। বেশিরভাগ "মাইক বন্ধ হয়ে যায়" সমস্যার মূল কারণ ৩টি নিশ্চিত লজিক বাগ।
+
+- সবচেয়ে গুরুতর (নিশ্চিত প্রমাণিত): (C1) AI-র স্ট্রিমিং উত্তরের পর _isThinking ফ্ল্যাগ true থেকে যায়, তাই মাইক রিস্টার্টই হয় না। (C2) অস্থায়ী Recognizer ত্রুটিতে (নীরবতা/No-match) পুনরায় শোনার কোড চলে না, অবস্থা RECOVERING-এ আটকে থাকে। (C3) Barge-in মনিটরের pausedForRecognition ফ্ল্যাগ আর কখনো false হয় না, তাই প্রথম শোনার পর Barge-in মনিটর আর চালু হয় না।
+- আর্কিটেকচারের মূল তথ্য: প্রজেক্টে Gemini Live / কোনো রিয়েল-টাইম Audio Protocol নেই (কোডে WebSocket বা BidiGenerateContent নেই)। Voice পাইপলাইন হলো: Android SpeechRecognizer (Google STT) → টেক্সট LLM (Gemini/Groq/OpenRouter, SSE স্ট্রিম) → বাক্য ধরে Cartesia TTS (/tts/sse) → AudioTrack। এটি স্বভাবতই Half-duplex; সত্যিকারের Full-duplex এই কাঠামোয় সম্ভব নয়।
+- Provider পরিবর্তন: Voice Session LLM Provider-এর উপর নির্ভরশীল নয়, তাই Provider বদলালে Session নষ্ট হয় না। তবে ১৬ সেকেন্ডের সময়সীমা ও প্রথম টোকেনের পর Failover বন্ধ থাকায় লম্বা উত্তরে কথা কেটে যায় (H3)।
+
+প্রমাণের স্তর: নিশ্চিত = কোড পড়ে লজিক ট্রেস করে প্রমাণিত; সন্দেহজনক = কোডে ঝুঁকি আছে কিন্তু বাস্তব ডিভাইস/লগ ছাড়া নিশ্চিত করা যায় না।
+
+সব সমস্যার তালিকা
+
+| ID | সমস্যা | Priority | প্রমাণ | মূল ফাইল |
+| C1 | স্ট্রিমিং উত্তরের পর _isThinking রিসেট হয় না, মাইক রিস্টার্ট হয় না | Critical | নিশ্চিত | AssistantCoordinator.kt |
+| C2 | অস্থায়ী Recognizer ত্রুটিতে রিস্টার্ট লজিক চলে না, RECOVERING-এ আটকে থাকে | Critical | নিশ্চিত | VoiceEngine.kt, AssistantCoordinator.kt |
+| C3 | pausedForRecognition কখনো রিসেট হয় না, Barge-in মনিটর মৃত | Critical | নিশ্চিত | AmbientWakeAudioEngine.kt, AssistantCoordinator.kt |
+| C4 | Half-duplex আর্কিটেকচার, কোনো প্রকৃত Echo Cancellation/Full-duplex নেই | Critical | নিশ্চিত (ডিজাইন) | VoiceEngine.kt, AmbientWakeAudioEngine.kt |
+| H1 | Audio Focus হারালে Cartesia প্লেব্যাক পুরো টার্নের জন্য বন্ধ হয় | High | নিশ্চিত প্রক্রিয়া, ট্রিগার সন্দেহজনক | CartesiaTtsClient.kt, VoiceEngine.kt |
+| H2 | অডিও চাঙ্ক নীরবে বাদ পড়ে, একটি ব্যর্থতায় পুরো টার্নে Cartesia বন্ধ | High | নিশ্চিত | CartesiaTtsClient.kt, VoiceEngine.kt |
+| H3 | ১৬ সেকেন্ডের পূর্ণ-উত্তর ডেডলাইনে লম্বা উত্তর কেটে যায় | High | নিশ্চিত | DualAiArbitrationController.kt, AIEngine.kt |
+| H4 | Foreground Service-এর Mic টাইপ বারবার বদলায়, WakeLock নেই | High | সন্দেহজনক | FloatingOrbService.kt |
+| H5 | Google SpeechRecognizer: ঠান্ডা শুরু, শুরুর শব্দ হারানো, সিস্টেম Beep | High | সন্দেহজনক (শক্ত ভিত্তি) | VoiceEngine.kt |
+| M1 | Transcript ডিডুপ বৈধ পুনরাবৃত্ত শব্দ মুছে দেয় | Medium | নিশ্চিত | LiveTranscriptProcessor.kt |
+| M2 | বাংলা ভয়েসের মান: মডেল ফলব্যাক, ভয়েস নির্বাচন, বাক্য-ভিত্তিক সিন্থেসিস | Medium | সন্দেহজনক | CartesiaTtsClient.kt, AIEngine.kt |
+| M3 | প্রতি বাক্যে নতুন HTTP, AudioTrack প্রি-বাফার নেই, ফাঁক/আটকে যাওয়া | Medium | নিশ্চিত প্রক্রিয়া | CartesiaTtsClient.kt |
+| M4 | Fade ছাড়া Play/Flush/Release, তাই Click/Pop | Medium | সন্দেহজনক | CartesiaTtsClient.kt |
+| M5 | Gemini স্ট্রিম বাতিল করা যায় না | Medium | নিশ্চিত | GeminiClient.kt |
+| M6 | speakAndAwait টাইমআউটে বন্ধ করে না; finishStreamingSpeechSession টাইমআউটহীন | Medium | নিশ্চিত | VoiceEngine.kt |
+| M7 | Mic Privacy শনাক্তকরণে ভুল ধনাত্মক হলে লুপ স্থায়ীভাবে বন্ধ | Medium | সন্দেহজনক | AudioSessionDiagnostics.kt |
+| L1 | Audio Focus লিক ও ElevenLabs-এ ভুল Usage | Low | নিশ্চিত | CartesiaTtsClient.kt, ElevenLabsTtsClient.kt |
+| L2 | স্ট্রিমিংয়ে একই বাক্য দ্বিতীয়বার বাদ পড়ে | Low | নিশ্চিত | VoiceEngine.kt |
+| L3 | Ambient লুপে পুরনো অডিও ও রেস কন্ডিশন | Low | সন্দেহজনক | AmbientWakeAudioEngine.kt, SharedMicSessionController.kt |
+| L4 | Service বন্ধ হলে Voice Engine রিলিজ/রিকভারি নেই | Low | সন্দেহজনক | FloatingOrbService.kt, MainActivity.kt |
+
+Critical সমস্যা
+
+C1 — স্ট্রিমিং উত্তরের পর মাইক রিস্টার্ট হয় না
+
+- কোথায়: AssistantCoordinator.kt — processTurnExecution (লাইন ~1788, ~1830–1837, ~1895), runStreamingConversationalChat (~1933–2014), maybeResumeVoiceLoopAfterReply (~3202–3228, শর্ত লাইন ~3219)।
+- কেন: টার্ন শুরুতে _isThinking = true সেট হয় (১৭৮৮)। সাধারণ কথোপকথন runStreamingConversationalChat পথে যায়; সেখানে কোথাও _isThinking false করা হয় না। Success শাখা maybeResumeVoiceLoopAfterReply() ডাকে, কিন্তু সেই ফাংশন _isThinking.value == true দেখে সঙ্গে সঙ্গে return করে। _isThinking শুধু পরে finally ব্লকে (১৮৯৫) false হয় — তখন আর কেউ মাইক চালু করে না।
+- প্রমাণ: নিশ্চিত (কোড-ট্রেস)। অ-স্ট্রিমিং পথে (saveAndSpeakAssistantReply) _isThinking আগে false করা হয় (৩১৬৬), তাই সেখানে সমস্যা নেই — এ কারণেই সমস্যাটি "কখনো হয়, কখনো হয় না" মনে হতে পারে।
+- সমাধান: স্ট্রিমিং Success শাখায় maybeResumeVoiceLoopAfterReply ডাকার আগে _isThinking = false ও _streamingText = null সেট করা; আদর্শভাবে একটি কেন্দ্রীয় finishTurn() ফাংশনে সব শেষ-পথ (Success, PartialFailure, Cancel) একত্র করা।
+- ফাইল: AssistantCoordinator.kt
+- Priority: Critical
+
+C2 — অস্থায়ী Recognizer ত্রুটিতে মাইক পুনরায় চালু হয় না; RECOVERING-এ আটকে থাকা
+
+- কোথায়: VoiceEngine.kt — onError (~১২৬৬–১৩৫১, বিশেষ করে ১৩৪১–১৩৫০), onResults খালি শাখা (~১৩৭৬–১৩৮৩); AssistantCoordinator.kt — onRecognitionEnded হ্যান্ডলার (~৪২৯–৪৮০)।
+- কেন: নীরবতা/No-match/Timeout/Busy/Client ত্রুটি TRANSIENT_RECOVERABLE হিসেবে ধরা হয়। এই অবস্থায় VoiceEngine অবস্থা Idle রাখে (Error নয়) এবং ফেজ RECOVERING করে। কিন্তু onRecognitionEnded হ্যান্ডলারে রিস্টার্ট কোড কেবল if (errState is VoiceUiState.Error) শাখার ভেতরে আছে। Idle হলে else শাখায় শুধু consecutiveVoiceLoopErrors = 0 হয় — কোনো রিস্টার্ট নেই। RECOVERING ফেজ থেকে বের হওয়ার কোনো Watchdog/Timeout-ও নেই। ফলে ব্যবহারকারী ৪–৫ সেকেন্ড চুপ থাকলেই (Speech Timeout) মাইক বন্ধ হয়ে অ্যাপ "মাইক্রোফোন পুনরায় সংযোগ হচ্ছে" দেখিয়ে থেমে থাকে।
+- প্রমাণ: নিশ্চিত (কোড-ট্রেস)।
+- সমাধান: (১) onRecognitionEnded-এ ত্রুটির ধরন Boolean/Enum হিসেবে পাঠানো ও Transient হলে বিলম্বসহ রিস্টার্ট চালানো; (২) RECOVERING/IDLE-তে voiceConversationLoopActive == true থাকলে ২–৩ সেকেন্ডের Watchdog যা লুপ পুনরায় শুরু করে; (৩) ক্রমাগত ব্যর্থতায় Backoff (৩৫ms-এর পরিবর্তে ধাপে বাড়ানো)।
+- ফাইল: VoiceEngine.kt, AssistantCoordinator.kt
+- Priority: Critical
+
+C3 — Barge-in মনিটর প্রথম শোনার পর আর কখনো চালু হয় না
+
+- কোথায়: AmbientWakeAudioEngine.kt — pauseForRecognition (৭৯–৯৬), startMonitoringInternal (১৪১), stopMonitoring (২৯৩); AssistantCoordinator.kt — syncAmbientAndWakeWordMonitor (~৬৬৩–৭১৪, আগাম রিটার্ন ~৬৮৪)।
+- কেন: প্রতিবার শোনা শুরুর আগে pauseForRecognition() ডাকা হয় এবং pausedForRecognition = true হয়। এই ফ্ল্যাগ শুধু startMonitoringInternal বা stopMonitoring এ false হয়। কিন্তু syncAmbientAndWakeWordMonitor শুরুতেই if (isPausedForRecognition() || isCurrentlyListening) return করে — অর্থাৎ startMonitoring কখনো পৌঁছায়ই না। ভয়েস লুপ সক্রিয় থাকলে wantFullDuplexBargeIn সবসময় true, তাই stopMonitoring (যেটি ফ্ল্যাগ রিসেট করত) ও ডাকা হয় না। ফল: প্রথম টার্নের পর AI কথা বলার সময় কোনো মাইক মনিটর নেই, Barge-in কাজ করে না।
+- প্রমাণ: নিশ্চিত (pausedForRecognition = false পুরো প্রজেক্টে মাত্র দুই জায়গায়)।
+- সমাধান: onRecognitionEnded/TTS শুরুর সময় স্পষ্টভাবে resumeAfterRecognition() দিয়ে ফ্ল্যাগ ক্লিয়ার করা, এবং sync ফাংশনে isPausedForRecognition() শর্ত বাদ দিয়ে !voiceEngine.isCurrentlyListening ভিত্তিক শর্ত রাখা।
+- ফাইল: AmbientWakeAudioEngine.kt, AssistantCoordinator.kt
+- Priority: Critical
+
+C4 — Full-duplex আর্কিটেকচারে নেই; Echo Cancellation কার্যকর নয়
+
+- কোথায়: VoiceEngine.speak() (~৭৫২–৭৫৬), beginStreamingSpeechSession() (~৯৫০–৯৫৩), AssistantCoordinator.handleAmbientOrWakeSpeechOnset (~৭১৬–৭৯৬), AmbientWakeAudioEngine.kt (১৭৪–২৩৩, ৩১১–৩১৫), CartesiaTtsClient.createStreamingAudioTrack (~১১৩৪–১১৫৯)।
+- কেন: (১) TTS শুরুর সময় কোড ইচ্ছাকৃতভাবে stopListening() ডাকে (“Never listen while speaking”)। (২) “Barge-in” মানে হলো আলাদা AudioRecord-এ RMS শক্তি ≥ ০.১৩৫ পরপর ৩ ফ্রেম (~০.৪৫ সেকেন্ড) হলে TTS থামিয়ে তারপর নতুন SpeechRecognizer তৈরি করা — ততক্ষণে ব্যবহারকারীর শুরুর শব্দ হারিয়ে যায়। (৩) Echo: AudioRecord VOICE_COMMUNICATION উৎস ব্যবহার করে, কিন্তু AudioManager.MODE_IN_COMMUNICATION সেট করা হয় না এবং TTS-এর AudioTrack USAGE_ASSISTANT — সুতরাং বহু ডিভাইসে হার্ডওয়্যার AEC TTS-কে রেফারেন্স হিসেবে পায় না। ফলে স্পিকারের আওয়াজ মাইকে ঢুকে ভুয়া Barge-in ঘটাতে পারে, আবার নিচু কণ্ঠ ধরা পড়ে না। (৪) একই সময়ে দুটি রেকর্ডার (AudioRecord + Google SpeechRecognizer) মাইক শেয়ার করতে পারে না, তাই কোড বারবার একটি বন্ধ করে অন্যটি চালায় (SharedMicSessionController)। (৫) টেক্সট-মিল (isLikelyOwnTtsEcho) দিয়ে Echo আটকানো একটি ভঙ্গুর হিউরিস্টিক।
+- প্রমাণ: নিশ্চিত (ডিজাইন)। এই কাঠামোতে নির্ভরযোগ্য Full-duplex সম্ভব নয়; C3 ঠিক করলে Barge-in আংশিক কাজ করবে, কিন্তু শুরুর শব্দ হারানো থাকবে।
+- সমাধান (বিকল্প): (ক) ন্যূনতম: Barge-in-এর সময় AudioRecord-এর প্রাথমিক ~১ সেকেন্ড বাফার করে রাখা ও STT-তে পাঠানো; MODE_IN_COMMUNICATION + TTS USAGE_VOICE_COMMUNICATION ও একই audioSessionId-এ AEC/NS সংযুক্ত করা। (খ) সঠিক সমাধান: নিজস্ব একটি AudioRecord (16kHz) সবসময় চালু রেখে VAD → স্ট্রিমিং STT (যেমন Gemini audio/অন্য কোনো স্ট্রিমিং STT) — একটি মাত্র মাইক মালিক, SpeechRecognizer বাদ। এটি স্থাপত্য পরিবর্তন, তাই আপনার অনুমতি ছাড়া করা হবে না।
+- ফাইল: VoiceEngine.kt, AmbientWakeAudioEngine.kt, CartesiaTtsClient.kt, AssistantCoordinator.kt
+- Priority: Critical
+
+High সমস্যা
+
+H1 — Audio Focus হারালে পুরো উত্তরের Cartesia প্লেব্যাক বন্ধ
+
+- কোথায়: CartesiaTtsClient.requestSpeechAudioFocus (~1231–1236), streamChunkIntoOpenTrack (~304–311), VoiceEngine.beginStreamingSpeechSession কনজিউমার (~964–1115)।
+- কেন: AUDIOFOCUS_LOSS বা LOSS_TRANSIENT এলেই stopPlayback() চলে (stopRequested = true)। চলমান স্ট্রিমিং লুপ তখন CancellationException("Speech interrupted by user") ছোড়ে। কনজিউমার কোরুটিন সেটি ধরে পুরো সেশন শেষ করে দেয় — বাকি বাক্যগুলো বাদ পড়ে, কোনো পুনরায় চেষ্টা বা রিজিউম নেই। টেক্সট LLM থেকে পুরোটাই UI-তে আসে, কিন্তু ভয়েস ১–২ শব্দ বলেই থেমে যায়। নোটিফিকেশন, অন্য অ্যাপ, বা Google Recognizer শুরু হলে Focus হারাতে পারে।
+- প্রমাণ: প্রক্রিয়াটি নিশ্চিত (কোড-ট্রেস)। কতবার ট্রিগার হয় তা ডিভাইস লগ ছাড়া নিশ্চিত নয় — সন্দেহজনক ট্রিগার।
+- সমাধান: LOSS_TRANSIENT/CAN_DUCK এ থামানো নয়, ডাকিং বা পজ-রিজিউম; শুধু স্থায়ী LOSS-এ থামানো। Focus-জনিত থামা আর ব্যবহারকারী-ইন্টারাপ্টকে আলাদা কারণ হিসেবে ট্র্যাক করা।
+- ফাইল: CartesiaTtsClient.kt, VoiceEngine.kt
+- Priority: High (ব্যবহারকারীর সমস্যা #3, #5)
+
+H2 — অডিও চাঙ্ক নীরবে বাদ পড়ে; একটি ব্যর্থতায় পুরো টার্নে Cartesia বন্ধ
+
+- কোথায়: CartesiaTtsClient.writePcmToAudioTrack (~1161–1170), extractSseAudioBase64 (~1432–1440), streamSingleChunkViaSse (~1039), VoiceEngine (~1062–1072)।
+- কেন: (১) track.write() ০ বা ঋণাত্মক ফেরত দিলে লুপ break করে — অবশিষ্ট PCM নীরবে হারায়, কোনো ত্রুটি রিপোর্ট হয় না। (২) SSE-তে type: error ইভেন্ট নীরবে উপেক্ষা হয়; কিছু অডিও এসে থাকলে আংশিক অডিওকেই সফল ধরা হয়। (৩) একটি বাক্যে ব্যর্থ হলে cartesiaAvailable = false হয়ে বাকি পুরো টার্ন Native TTS-এ যায়; Native ফিমেল ভয়েস না থাকলে enqueueNativeFemaleSentence null ফেরত দেয় — ফলে বাকি উত্তর সম্পূর্ণ নীরব।
+- প্রমাণ: নিশ্চিত।
+- সমাধান: write() ফলাফল পরীক্ষা ও ত্রুটি রিপোর্ট; SSE error ইভেন্ট ব্যর্থতা ধরা; বাক্য-ভিত্তিক পুনরায় চেষ্টা (১ বার) এবং শুধু ওই বাক্যের জন্য ফলব্যাক, পুরো টার্নের জন্য নয়।
+- ফাইল: CartesiaTtsClient.kt, VoiceEngine.kt
+- Priority: High (#3, #5)
+
+H3 — ১৬ সেকেন্ডের পূর্ণ-উত্তর ডেডলাইনে লম্বা উত্তর কেটে যায়
+
+- কোথায়: DualAiArbitrationController.kt — primaryDeadlineMs = 16_000L (লাইন ~41, arbitrateStreamingTurn ~200); AIEngine.streamConversationalReply (~2137–2370, টাইমআউট ২৪/৩০ সে.); AssistantCoordinator.runStreamingConversationalChat (~2000–2012)।
+- কেন: ডেডলাইন শুধু "প্রথম টোকেন" নয়, পুরো স্ট্রিম (সব টোকেন) ঢেকে রাখে। ধীর মডেল (বিশেষত ফ্রি OpenRouter) বা লম্বা বাংলা উত্তরে ১৬ সে. পেরোলে withTimeoutOrNull null দেয় → “Primary AI সময়সীমা অতিক্রম করেছে” সাধারণ ব্যর্থতা (AlreadyStreamed নয়) → Backup থাকলে দ্বিতীয় উত্তর শুরু (ডুপ্লিকেট কথা), না থাকলে Coordinator PreStreamFailure ধরে stopSpeaking() ডাকে (চলমান ভয়েস মাঝপথে কাটে) এবং আবার নতুন করে উত্তর তৈরি করে। এছাড়া ভেতরের TimeoutCancellationException (টোকেন আসার পর) throw ce হয়ে টার্ন কোরুটিন নীরবে শেষ করতে পারে, TTS চ্যানেল বন্ধ হয় না এবং ভয়েস লুপ আর চলে না।
+- প্রমাণ: নিশ্চিত (কোড-ট্রেস)। কতবার ঘটে তা মডেলের গতির উপর নির্ভর।
+- সমাধান: টাইমআউটকে "প্রথম টোকেন পর্যন্ত" (যেমন ১০–১২ সে.) এবং "টোকেনের মাঝে নিষ্ক্রিয়তা" (যেমন ১৫ সে.)-তে ভাগ করা; প্রথম টোকেনের পর ডেডলাইন Failover-এ না গিয়ে শুধু ব্যতিক্রম ছাড়াই শেষ করা; সব CancellationException/Timeout পথে TTS সেশন বন্ধ ও মাইক রিজিউম নিশ্চিত করা।
+- ফাইল: DualAiArbitrationController.kt, AIEngine.kt, AssistantCoordinator.kt
+- Priority: High (#3, #5, #11, #12)
+
+H4 — Foreground Service: Mic টাইপ বারবার বদলায়, WakeLock নেই
+
+- কোথায়: FloatingOrbService.syncForegroundTypeAndNotification (~240–287), tryPromoteToMicrophoneForeground (~207–238), AndroidManifest.xml (service টাইপ specialUse|microphone)।
+- কেন: wantMic শুধু isMicrophoneLive || isAmbientListening || isWakeWordActive-এর উপর নির্ভর করে। AI চিন্তা/কথা বলার সময় এগুলো false, তাই সার্ভিস microphone টাইপ ছেড়ে শুধু specialUse হয়। পরের টার্নে আবার microphone টাইপে startForeground() ডাকলে Android 12–14+ ব্যাকগ্রাউন্ড থেকে SecurityException/ForegroundServiceStartNotAllowed দিতে পারে। কোড runCatching দিয়ে নীরবে specialUse-এ ফিরে যায় — ফলে ব্যাকগ্রাউন্ডে মাইক সাইলেন্ট/বন্ধ হয়ে যায়। কোথাও PowerManager.WakeLock নেই, তাই স্ক্রিন বন্ধে CPU ঘুমালে ভয়েস লুপ থামতে পারে। নোটিফিকেশন চ্যানেল তৈরি আছে (AYRAAIApplication.kt), এটি ঠিক।
+- প্রমাণ: সন্দেহজনক (শক্ত যুক্তি) — Android 12/13/14/15 বাস্তব ডিভাইসে যাচাই দরকার।
+- সমাধান: ভয়েস সেশন সক্রিয় থাকা পর্যন্ত FGS টাইপ microphone স্থির রাখা (Phase বদলের সাথে নয়); টাইপ কমানো/বাড়ানো বন্ধ; সেশনভিত্তিক Partial WakeLock; onTaskRemoved ও START_STICKY পুনরুদ্ধার যাচাই।
+- ফাইল: FloatingOrbService.kt, AndroidManifest.xml, AssistantSessionState.kt
+- Priority: High (#6, #8)
+
+H5 — Google SpeechRecognizer-এর সীমাবদ্ধতা: ঠান্ডা শুরু, শব্দ হারানো, Beep
+
+- কোথায়: VoiceEngine.launchRecognizerInternal (~531–593), startListening (~436–529), stopListening (~651–680)।
+- কেন: (১) প্রতিটি টার্নে startListening() → onReadyForSpeech-এর আগের সময়ের কথা হারায়। (২) EXTRA_SPEECH_INPUT_*_SILENCE_LENGTH_MILLIS কেবল পরামর্শ; Google Recognizer প্রায়ই ~১–২ সেকেন্ড বিরতিতে বাক্য শেষ ধরে — মাঝের বিরতিতে পরের অংশ কাটা পড়ে। (৩) Android-এর Recognizer প্রতিবার শুরুতে সিস্টেম Earcon (বিপ) বাজায়; কোডের মন্তব্যে cancel() এড়ানোর চেষ্টা আছে, কিন্তু Earcon বন্ধ করার কোনো ব্যবস্থা (যেমন Stream মিউট বা নিজস্ব AudioRecord) নেই। (৪) onEndOfSpeech পরে ফাইনাল ফল না এলে ৪.২ সেকেন্ড অপেক্ষা করে আংশিক টেক্সট দিয়ে চালায় — তাই কখনো অসম্পূর্ণ বাক্য যায়।
+- প্রমাণ: সন্দেহজনক (প্ল্যাটফর্ম-আচরণ ভিত্তিক); কোডে কোনো প্রতিরোধ নেই — নিশ্চিত।
+- সমাধান: নিজস্ব AudioRecord + স্ট্রিমিং STT-এ যাওয়া (C4-এর সাথে একই কাজ)। স্বল্পমেয়াদে: EXTRA_AUDIO_SOURCE/অফলাইন পছন্দ, Earcon-এর সময় সিস্টেম/মিউজিক স্ট্রিম সংক্ষেপে মিউট (ঝুঁকি যাচাই সাপেক্ষে)।
+- ফাইল: VoiceEngine.kt
+- Priority: High (#4, #9)
+
+Medium সমস্যা
+
+M1 — Transcript ডিডুপ বৈধ পুনরাবৃত্ত শব্দ মুছে দেয়
+
+- কোথায়: LiveTranscriptProcessor.deduplicateWordsAndPhrases (পাশাপাশি একই শব্দ ও “a b a b” ফ্রেজ সরায়), processFinal ও AssistantSessionState.normalizePartialTranscript এটি ব্যবহার করে।
+- কেন: "না না", "হ্যাঁ হ্যাঁ", "খুব খুব ভালো" বা "আস্তে আস্তে" জাতীয় বৈধ পুনরাবৃত্তি চূড়ান্ত কমান্ড থেকেও বাদ পড়ে। ASR নিয়মে "গরম খোলো" → “Chrome” ধরনের ঝুঁকিপূর্ণ প্রতিস্থাপনও আছে।
+- প্রমাণ: নিশ্চিত। সমাধান: শুধু পার্শিয়াল ডিসপ্লেতে ডিডুপ; ফাইনালে রিকগনাইজারের আউটপুট অক্ষত রাখা। ফাইল: LiveTranscriptProcessor.kt। Priority: Medium (#4)
+
+M2 — বাংলা ভয়েসের মান (Cartesia মডেল ফলব্যাক, ভয়েস নির্বাচন, বাক্য-ভিত্তিক সিন্থেসিস)
+
+- কোথায়: CartesiaTtsClient.resolveCandidateModels (~550–556), connectAndAutoDetect প্রোব তালিকা (~441–445), FemaleVoicePolicy.selectBestCartesiaFemaleVoice, AIEngine.SentenceStreamSplitter (৮ অক্ষর পরেই কাটে)।
+- কেন: ভাষা কোড bn পাঠানো হয়, কিন্তু মডেল তালিকায় sonic-2 ও sonic-multilingual ফলব্যাক আছে; বাংলা সমর্থন মডেলভেদে আলাদা — ভুল মডেলে চুপচাপ ফলব্যাকে উচ্চারণ/স্বর অস্বাভাবিক হতে পারে (Cartesia-র বর্তমান ডকুমেন্টেশন যাচাই করে নিশ্চিত হতে হবে)। ভয়েস নির্বাচন নাম-তালিকা ও স্কোর দিয়ে হয়; বাংলা ট্যাগ না থাকলে ইংরেজি/হিন্দি ভয়েস বাংলা পড়ে। ৮–১২ অক্ষরে কাটা ছোট বাক্যে প্রসোডি ভেঙে যায়।
+- প্রমাণ: সন্দেহজনক (শোনার পরীক্ষা ও API লগ দরকার)। Native Android TTS ফলব্যাকে মেয়ে-ভয়েস না থাকলে নীরব থাকে (H2)।
+- সমাধান: বাংলা-সমর্থিত মডেল পিন করা ও অন্য মডেলে নামলে ব্যবহারকারীকে জানানো; যাচাইকৃত বাংলা ভয়েস ID ডিফল্ট; ন্যূনতম বাক্য-দৈর্ঘ্য ও অনুচ্ছেদ/কমা-ভিত্তিক গ্রুপিং; speed/উচ্চারণ নিয়ম পরীক্ষা। ফাইল: CartesiaTtsClient.kt, AIEngine.kt। Priority: Medium (#10)
+
+M3 — প্রতি বাক্যে নতুন HTTP অনুরোধ; AudioTrack প্রি-বাফার নেই
+
+- কোথায়: streamChunkIntoOpenTrack (~272–366), beginStreamingAudioSession (~246–270), createStreamingAudioTrack (~1134–1159)।
+- কেন: প্রতি বাক্য আলাদা /tts/sse কল; track.play() ডেটা আসার আগেই ডাকা হয়; বাফার মাত্র minBuf*4। নেটওয়ার্ক ধীর হলে বাক্যের মাঝে ফাঁক/আটকে যাওয়া (Underrun)।
+- প্রমাণ: প্রক্রিয়াটি নিশ্চিত; ফাঁকের পরিমাণ ডিভাইস-নির্ভর। সমাধান: ~৩০০–৫০০ms ডেটা জমে তবে play(); একটানা কনটেক্সট (Cartesia WebSocket/context continuation) বা বাক্য প্রি-ফেচ; বড় বাফার। ফাইল: CartesiaTtsClient.kt। Priority: Medium (#3, #5, #10)
+
+M4 — Click/Pop শব্দ
+
+- কোথায়: releaseAudioTrack (pause()+flush()+release() সরাসরি), setPlaybackDucked (হঠাৎ ভলিউম ০.১২), beginStreamingAudioSession (খালি বাফারে play())।
+- কেন: ফেড-ইন/ফেড-আউট নেই, তাই ওয়েভফর্মের মাঝখানে কাটলে Pop শোনা যায়। মাইকের বিপ আলাদা — H5 দেখুন।
+- প্রমাণ: সন্দেহজনক। সমাধান: ১০–২০ms ফেড; থামানোর আগে ভলিউম ০। ফাইল: CartesiaTtsClient.kt। Priority: Medium (#9)
+
+M5 — Gemini স্ট্রিম বাতিল করা যায় না
+
+- কোথায়: GeminiClient.streamChatCompletion (~309) সরাসরি client.newCall(...).execute() ব্যবহার করে; Groq ও OpenAI-compatible ক্লায়েন্ট NetworkResilience.executeCancellableCall ব্যবহার করে।
+- কেন: activeAiTurnJob.cancel() (Barge-in/টাইমআউট) Gemini-র ব্লকিং readLine() থামায় না; সর্বোচ্চ ৪০ সেকেন্ড (readTimeout) পর্যন্ত আগের অনুরোধ চলে ও টোকেন পাঠাতে থাকে।
+- প্রমাণ: নিশ্চিত। সমাধান: Gemini-তেও executeCancellableCall। ফাইল: GeminiClient.kt। Priority: Medium (#11, #12)
+
+M6 — speakAndAwait ও finishStreamingSpeechSession টাইমআউট সমস্যা
+
+- কোথায়: VoiceEngine.speakAndAwait (~682–720), finishStreamingSpeechSession (~1126–1131)।
+- কেন: speakAndAwait টাইমআউট হলে কেবল অপেক্ষা বাতিল হয়, TTS চলতে থাকে — কলার এগিয়ে যায় (ওভারল্যাপ/ভুল মাইক চালু)। finishStreamingSpeechSession কনজিউমার join() করে টাইমআউট ছাড়া; Cartesia/Native TTS আটকালে টার্ন ও _isThinking আটকে থাকে।
+- প্রমাণ: নিশ্চিত। সমাধান: টাইমআউটে stopSpeaking(); join-এ নিরাপত্তা টাইমআউট। ফাইল: VoiceEngine.kt। Priority: Medium (#5, #7)
+
+M7 — Mic Privacy শনাক্তকরণে ভুল ধনাত্মক
+
+- কোথায়: AudioSessionDiagnostics.isOsMicPrivacyBlocked (~149–178), VoiceEngine.classifyRecognitionError ও AssistantCoordinator blockedForever (~438–448)।
+- কেন: হিডেন SensorPrivacyManager মেথড রিফ্লেকশনে ও isMicrophoneMute দিয়ে যাচাই। কোনো অ্যাপ/কল মাইক মিউট ফ্ল্যাগ রেখে দিলে যেকোনো ত্রুটি OS_PRIVACY_BLOCKED ধরা হয় এবং ভয়েস লুপ স্থায়ীভাবে বন্ধ (blockedForever)।
+- প্রমাণ: সন্দেহজনক। সমাধান: পুনরায় যাচাই করে স্বয়ংক্রিয় রিকভারি; শুধু স্পষ্ট ERROR_INSUFFICIENT_PERMISSIONS-এ স্থায়ী ব্লক। ফাইল: AudioSessionDiagnostics.kt, VoiceEngine.kt, AssistantCoordinator.kt। Priority: Medium (#6)
+
+Low সমস্যা
+
+- L1 — Audio Focus লিক ও ভুল Usage: requestSpeechAudioFocus প্রতিবার নতুন রিকোয়েস্ট বানিয়ে আগেরটি abandon না করেই activeFocusRequest ওভাররাইট করে (CartesiaTtsClient.kt ~1221–1240); ElevenLabs ট্র্যাকে USAGE_ASSISTANCE_NAVIGATION_GUIDANCE (ফোকাস অনুরোধের Usage-এর সাথে অমিল); Native TTS ফোকাসে লিসেনার নেই। ফল: মিউজিক অ্যাপ ডাকড/পজ থেকে যেতে পারে। নিশ্চিত।
+- L2 — স্ট্রিমিংয়ে একই বাক্য ডুপ্লিকেট কী দিয়ে বাদ: spokenSentenceKeys (VoiceEngine.kt ~1001) — "হ্যাঁ।"-র মতো পুনরাবৃত্ত বৈধ বাক্য দ্বিতীয়বার বলা হয় না। নিশ্চিত, ছোট প্রভাব।
+- L3 — Ambient মনিটরে পুরনো অডিও/রেস: সাপ্রেশন চলাকালীন read() না করে delay (AmbientWakeAudioEngine.kt ~243–247), consecutiveVoiceFrames পুরনো থাকে; AudioRecord মাইক অধিকারের আগে তৈরি; SharedMicSessionController.releaseImmediateIfOwner মিউটেক্সের বাইরে। সন্দেহজনক।
+- L4 — Service/Engine লাইফসাইকেল: FloatingOrbService.onDestroy VoiceEngine/মাইক রিলিজ বা রিকভারি করে না, onTaskRemoved নেই; MainActivity-তে ভয়েস লাইফসাইকেল হুক নেই। সন্দেহজনক।
+
+সমস্যাগুলোর সম্পর্ক ও আপনার ১২টি সমস্যার ম্যাপিং
+
+তিনটি পরিবারে সব সমস্যা ভাগ করা যায়: (ক) লুপ/মাইক লজিক (C1, C2, C3, M6, M7, L3), (খ) প্লেব্যাক/TTS (H1, H2, H3, M2, M3, M4, M5, L1, L2), (গ) প্ল্যাটফর্ম/আর্কিটেকচার (C4, H4, H5, M1, L4)। পরস্পর প্রভাব:
+
+- C1 + C2 একসাথে থাকলে মাইক প্রায় নিশ্চিতভাবে থেমে যাবে — উত্তরের পর (C1) এবং নীরবতার পর (C2)। এরা সবচেয়ে বড় কারণ।
+- C3 + C4: Barge-in মৃত (C3), আর চালু হলেও শুরুর শব্দ হারায় (C4/H5)।
+- H1 + H2 + H3: তিনটি আলাদা উৎসের কারণে একই লক্ষণ: টেক্সট পুরো দেখায়, ভয়েস ১–২ শব্দ বলে থামে।
+- H3 → C1: টাইমআউটে টার্ন অসম্পূর্ণ শেষ হলে মাইক রিজিউমও হয় না।
+- H4 → ব্যাকগ্রাউন্ডে C2-এর মতো লক্ষণ (মাইক পুনরায় চালু হয় না) তৈরি করতে পারে।
+
+| আপনার সমস্যা | মূল কারণ (ID) |
+| ১. উত্তরের পর মাইক বন্ধ | C1, C2, M6, M7 |
+| ২. AI কথা বলার সময় শোনে না (Full-duplex/Barge-in) | C3, C4, H5 |
+| ৩. টেক্সট পুরো, ভয়েস ১–২ শব্দ | H1, H2, H3, M3 |
+| ৪. ব্যবহারকারীর শব্দ বাদ পড়া | H5, C4, M1 |
+| ৫. প্লেব্যাক মাঝপথে বন্ধ | H1, H2, H3, M3, M6 |
+| ৬. মাইক বারবার বন্ধ/Recovering-এ আটকা | C2, H4, M7 |
+| ৭. উত্তরের পর আবার Listening শুরু হয় না | C1, C2, H3, M6 |
+| ৮. Background/Foreground Service/Notification | H4, L4 |
+| ৯. অপ্রয়োজনীয় Click/Beep | H5 (সিস্টেম Earcon), M4 (Pop) |
+| ১০. বাংলা ভয়েস/Cartesia | M2, M3, M4 (বিস্তারিত যাচাইয়ে শোনার পরীক্ষা দরকার) |
+| ১১. Gemini/Groq/OpenRouter Integration ও Fallback | সাধারণভাবে ঠিক (স্ট্রিমিং, রুটিং, কুলডাউন আছে); সমস্যা: H3, M5 |
+| ১২. Provider বদলালে Voice Session নষ্ট | সরাসরি নয় (সেশন Provider-স্বাধীন); পরোক্ষ: H3, M5 |
+
+সরাসরি পরীক্ষিত ও ঠিক থাকা অংশ: লগে API Key রেড্যাকশন, Provider Cooldown/Reliability স্কোরিং (MultiAiProviderManager), SSE পার্সিং, Groq/OpenAI-compatible-এ বাতিলযোগ্য কল, Manifest-এ RECORD_AUDIO, FOREGROUND_SERVICE_MICROPHONE ও নোটিফিকেশন চ্যানেল।
+
+ধাপে ধাপে সমাধান পরিকল্পনা
+
+1. ধাপ ১ — লুপ বাগ (দ্রুত, কম ঝুঁকি): C1, C2, C3, M6, M7। পরিবর্তন শুধু AssistantCoordinator.kt, VoiceEngine.kt, AmbientWakeAudioEngine.kt, AudioSessionDiagnostics.kt। ফল: উত্তরের পর মাইক আবার চালু, Recovering আটকা বন্ধ, Barge-in মনিটর পুনরায় সক্রিয়।
+2. ধাপ ২ — প্লেব্যাক স্থিরতা: H1, H2, H3, M5, L1, L2। পরিবর্তন: CartesiaTtsClient.kt, VoiceEngine.kt, DualAiArbitrationController.kt, AIEngine.kt, GeminiClient.kt, ElevenLabsTtsClient.kt। ফল: পুরো উত্তর বলা, মাঝপথে থামা কমা, লম্বা উত্তরে কথা কাটা বন্ধ।
+3. ধাপ ৩ — Background স্থিরতা: H4, L4। পরিবর্তন: FloatingOrbService.kt, সম্ভবত AssistantSessionState.kt, Manifest। Android 12–15 বাস্তব ডিভাইসে পরীক্ষা প্রয়োজন।
+4. ধাপ ৪ — আওয়াজের মান ও গুঞ্জন কমানো: M1, M2, M3, M4। বাংলা ভয়েস/মডেল পিন, বাক্য গ্রুপিং, প্রি-বাফার, ফেড। শোনার পরীক্ষা সহ যাচাই।
+5. ধাপ ৫ — সত্যিকারের Full-duplex (স্থাপত্য পরিবর্তন, আপনার সিদ্ধান্ত দরকার): C4, H5। একটি মাত্র মাইক মালিক (নিজস্ব AudioRecord + VAD + স্ট্রিমিং STT), AEC-সহ প্লেব্যাক, বাক্য স্তরে স্বয়ংক্রিয় Barge-in। বড় কাজ; প্রথম তিন ধাপের পর সিদ্ধান্ত নেওয়া উচিত।
+
+সিস্টেমের সীমাবদ্ধতা: কোড পড়ে বিশ্লেষণ করা হয়েছে; Build, বাস্তব ডিভাইস বা লগ চালানো হয়নি। তাই সন্দেহজনক চিহ্নিত সমস্যাগুলো (H1 ট্রিগার, H4, H5, M2, M4, M7) পরীক্ষায় বদলাতে পারে। ধাপ ১ থেকে শুরু করার পরামর্শ দিচ্ছি।
+
+আপনার স্পষ্ট অনুমতির অপেক্ষায় আছি — আপনি বললে তবেই কোনো পরিবর্তন করব।

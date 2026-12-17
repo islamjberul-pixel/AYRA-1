@@ -672,7 +672,10 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setGeminiEnabled(enabled: Boolean) {
-        context.ayraDataStore.edit { it[Keys.GEMINI_ENABLED] = enabled }
+        context.ayraDataStore.edit {
+            it[Keys.GEMINI_ENABLED] = enabled
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GEMINI)
+        }
     }
 
     suspend fun saveGeminiConnectionMetadata(
@@ -695,15 +698,18 @@ class SettingsRepository(private val context: Context) {
         context.ayraDataStore.edit {
             it[Keys.GEMINI_MODEL_ID] = modelId.trim()
             it[Keys.GEMINI_MODEL_NAME] = displayName.trim()
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GEMINI)
         }
     }
 
     suspend fun clearGeminiConnectionMetadata() {
         context.ayraDataStore.edit {
+            it[Keys.GEMINI_ENABLED] = false
             it[Keys.GEMINI_MODEL_ID] = ""
             it[Keys.GEMINI_MODEL_NAME] = ""
             it[Keys.GEMINI_MODELS_JSON] = "[]"
             it[Keys.GEMINI_CONNECTED] = false
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GEMINI)
         }
     }
 
@@ -728,7 +734,10 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setGroqEnabled(enabled: Boolean) {
-        context.ayraDataStore.edit { it[Keys.GROQ_ENABLED] = enabled }
+        context.ayraDataStore.edit {
+            it[Keys.GROQ_ENABLED] = enabled
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GROQ)
+        }
     }
 
     suspend fun saveGroqConnectionMetadata(
@@ -746,7 +755,10 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setGroqModelId(modelId: String) {
-        context.ayraDataStore.edit { it[Keys.GROQ_MODEL_ID] = modelId.trim() }
+        context.ayraDataStore.edit {
+            it[Keys.GROQ_MODEL_ID] = modelId.trim()
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GROQ)
+        }
     }
 
     suspend fun clearGroqConnectionMetadata() {
@@ -755,6 +767,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.GROQ_MODEL_ID] = ""
             it[Keys.GROQ_MODELS_JSON] = "[]"
             it[Keys.GROQ_CONNECTED] = false
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.GROQ)
         }
     }
 
@@ -769,6 +782,7 @@ class SettingsRepository(private val context: Context) {
                 AiProviderType.ZAI -> prefs[Keys.ZAI_ENABLED] = enabled
                 AiProviderType.OPTIONAL -> prefs[Keys.OPTIONAL_ENABLED] = enabled
             }
+            toSharedProvider(provider)?.let { syncTopLevelSharedProviderToActiveGroup(prefs, it) }
         }
     }
 
@@ -843,6 +857,7 @@ class SettingsRepository(private val context: Context) {
                 AiProviderType.ZAI -> prefs[Keys.ZAI_MODEL_ID] = clean
                 AiProviderType.OPTIONAL -> prefs[Keys.OPTIONAL_MODEL_ID] = clean
             }
+            toSharedProvider(provider)?.let { syncTopLevelSharedProviderToActiveGroup(prefs, it) }
         }
     }
 
@@ -850,6 +865,7 @@ class SettingsRepository(private val context: Context) {
         context.ayraDataStore.edit { prefs ->
             when (provider) {
                 AiProviderType.GEMINI -> {
+                    prefs[Keys.GEMINI_ENABLED] = false
                     prefs[Keys.GEMINI_MODEL_ID] = ""
                     prefs[Keys.GEMINI_MODEL_NAME] = ""
                     prefs[Keys.GEMINI_MODELS_JSON] = "[]"
@@ -892,6 +908,7 @@ class SettingsRepository(private val context: Context) {
                     prefs[Keys.OPTIONAL_CONNECTED] = false
                 }
             }
+            toSharedProvider(provider)?.let { syncTopLevelSharedProviderToActiveGroup(prefs, it) }
         }
     }
 
@@ -1006,11 +1023,15 @@ class SettingsRepository(private val context: Context) {
             if (primaryModelId.isNotBlank()) it[Keys.OPENROUTER_MODEL_ID] = primaryModelId.trim()
             it[Keys.OPENROUTER_SECONDARY_MODEL_ID] = secondaryModelId.trim()
             it[Keys.OPENROUTER_BACKUP_MODEL_ID] = backupModelId.trim()
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.OPENROUTER)
         }
     }
 
     suspend fun setOpenRouterPaidSwitchApproved(approved: Boolean) {
-        context.ayraDataStore.edit { it[Keys.OPENROUTER_PAID_SWITCH_APPROVED] = approved }
+        context.ayraDataStore.edit {
+            it[Keys.OPENROUTER_PAID_SWITCH_APPROVED] = approved
+            syncTopLevelSharedProviderToActiveGroup(it, SharedAiProvider.OPENROUTER)
+        }
     }
 
     suspend fun saveOpenRouterBackupKeyDiscoveryMetadata(

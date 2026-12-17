@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
@@ -72,6 +73,7 @@ class FloatingOrbService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
     private var activeForegroundType: Int = -1
+    private var voiceWakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -239,9 +241,16 @@ class FloatingOrbService : Service() {
 
     private fun syncForegroundTypeAndNotification(snapshot: AssistantSessionSnapshot) {
         val notif = buildNotification(snapshot)
-        val wantMic = (snapshot.isMicrophoneLive || snapshot.isAmbientListening || snapshot.isWakeWordActive) &&
+        // Fix H4: Keep MICROPHONE FGS type throughout the entire active voice conversation loop
+        // (LISTENING -> THINKING -> SPEAKING -> LISTENING) so Android 14+ never rejects FGS re-promotion!
+        val wantMic = (snapshot.isVoiceConversationActive ||
+            snapshot.isMicrophoneLive ||
+            snapshot.isAmbientListening ||
+            snapshot.isWakeWordActive) &&
             !snapshot.shutdownComplete &&
+            snapshot.phase !in setOf(AssistantPhase.PAUSED, AssistantPhase.SLEEPING, AssistantPhase.SHUTDOWN) &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        syncVoiceWakeLock(wantMic)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val desiredType = if (wantMic) {
@@ -658,11 +667,48 @@ class FloatingOrbService : Service() {
         AudioSessionDiagnostics.recordServiceStatus(floatingOrbAttached = false)
     }
 
+    private fun syncVoiceWakeLock(active: Boolean) {
+        if (active) {
+            val wl = voiceWakeLock ?: runCatching {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ayra:voice_fgs")?.apply {
+                    setReferenceCounted(false)
+                }
+            }.getOrNull().also { voiceWakeLock = it }
+            if (wl != null && !wl.isHeld) {
+                runCatching { wl.acquire(10L * 60L * 1000L) }
+            }
+        } else {
+            releaseVoiceWakeLock()
+        }
+    }
+
+    private fun releaseVoiceWakeLock() {
+        voiceWakeLock?.let { wl ->
+            runCatching { if (wl.isHeld) wl.release() }
+        }
+        voiceWakeLock = null
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val app = application as? AYRAAIApplication
+        val snap = app?.sessionStateHolder?.snapshot?.value ?: AssistantSessionSnapshot()
+        if (!snap.isSessionActive || snap.shutdownComplete || snap.phase == AssistantPhase.SHUTDOWN) {
+            releaseVoiceWakeLock()
+            detachOrbOverlay()
+            stopSelf()
+        } else {
+            syncForegroundTypeAndNotification(snap)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         isDestroyedBySystem = true
         observerJob?.cancel()
         observerJob = null
         serviceScope.cancel()
+        releaseVoiceWakeLock()
         detachOrbOverlay()
         _isRunning.value = false
         AudioSessionDiagnostics.recordServiceStatus(

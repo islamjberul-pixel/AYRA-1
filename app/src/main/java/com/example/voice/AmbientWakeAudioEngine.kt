@@ -95,6 +95,10 @@ class AmbientWakeAudioEngine(
         delay(45L)
     }
 
+    fun resumeAfterRecognition() {
+        pausedForRecognition = false
+    }
+
     fun isPausedForRecognition(): Boolean = pausedForRecognition
 
     @SuppressLint("MissingPermission")
@@ -165,41 +169,6 @@ class AmbientWakeAudioEngine(
             return true
         }
 
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3200)
-
-        // Prefer VOICE_COMMUNICATION (hardware AEC-friendly for full-duplex barge-in), fallback to VOICE_RECOGNITION
-        val audioRecord = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            ).takeIf { it.state == AudioRecord.STATE_INITIALIZED }
-        }.getOrNull() ?: runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        }.getOrNull()
-
-        if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { audioRecord?.release() }
-            _state.value = _state.value.copy(
-                isActive = false,
-                statusLabel = "মাইক্রোফোন হার্ডওয়্যার ব্যস্ত বা অপ্রাপ্ত"
-            )
-            return false
-        }
-        activeAudioRecord = audioRecord
-
         _state.value = _state.value.copy(
             isActive = true,
             isAmbientMode = ambientMode,
@@ -215,15 +184,57 @@ class AmbientWakeAudioEngine(
                 requester = MicOwner.AMBIENT_WAKE,
                 preemptLowerPriority = false
             )
-            if (!acquired) {
-                runCatching { audioRecord.release() }
-                if (activeAudioRecord === audioRecord) activeAudioRecord = null
+            if (!acquired || pausedForRecognition) {
+                if (acquired) {
+                    SharedMicSessionController.releaseImmediateIfOwner(MicOwner.AMBIENT_WAKE)
+                }
                 _state.value = _state.value.copy(
                     isActive = false,
-                    statusLabel = "মাইক্রোফোন অন্য কাজে ব্যবহৃত হচ্ছে"
+                    isAmbientMode = false,
+                    isWakeWordMode = false,
+                    statusLabel = if (pausedForRecognition) "ভয়েস ইনপুটের জন্য বিরতি" else "মাইক্রোফোন অন্য কাজে ব্যবহৃত হচ্ছে"
                 )
                 return@launch
             }
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
+
+            // Acquire ownership BEFORE opening hardware AudioRecord (prevents Mic contention / L3)
+            val audioRecord = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                ).takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+            }.getOrNull() ?: runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            }.getOrNull()
+
+            if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { audioRecord?.release() }
+                SharedMicSessionController.releaseImmediateIfOwner(MicOwner.AMBIENT_WAKE)
+                _state.value = _state.value.copy(
+                    isActive = false,
+                    isAmbientMode = false,
+                    isWakeWordMode = false,
+                    statusLabel = "মাইক্রোফোন হার্ডওয়্যার ব্যস্ত বা অপ্রাপ্ত"
+                )
+                return@launch
+            }
+            activeAudioRecord = audioRecord
+
             val sessionId = audioRecord.audioSessionId
             val ns = runCatching {
                 if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId)?.apply { enabled = true } else null
@@ -240,14 +251,17 @@ class AmbientWakeAudioEngine(
                 while (isActive && !pausedForRecognition && SharedMicSessionController.isOwnedBy(MicOwner.AMBIENT_WAKE)) {
                     val now = System.currentTimeMillis()
                     val ayraSpeaking = isSpeakingProvider()
+                    val read = audioRecord.read(buffer, 0, buffer.size)
+
+                    // Drain audio frames continuously even while suppressed so kernel ring buffer never delivers stale spikes
                     if ((!ayraSpeaking && isSpeakingOrBusy()) || now < suppressTriggersUntilMs) {
                         consecutiveVoiceFrames = 0
-                        delay(160L)
+                        onLiveRms(0f)
+                        delay(if (read > 0) 30L else 120L)
                         continue
                     }
 
                     val threshold = if (ayraSpeaking) SPEAKING_BARGE_IN_THRESHOLD else SPEECH_ONSET_THRESHOLD
-                    val read = audioRecord.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         val rms = computeAudioFrameRms(buffer, read)
                         onLiveRms((rms * 4.5f).coerceIn(0f, 1f))
@@ -264,7 +278,7 @@ class AmbientWakeAudioEngine(
                     } else {
                         delay(100L)
                     }
-                    delay(45L)
+                    delay(35L)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Ambient VAD monitor stopped cleanly", e)
